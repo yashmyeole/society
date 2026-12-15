@@ -1,45 +1,68 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { useRouter, useParams } from "next/navigation";
 import { signOut } from "firebase/auth";
-import { ref, get, set } from "firebase/database";
+import { ref, get, set, update } from "firebase/database";
+import ExcelJS from "exceljs";
 import { auth, db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
 import { ProtectedRoute } from "@/components/ProtectedRoute";
 import { HeaderActions } from "@/components/HeaderActions";
 import { SearchableSelect } from "@/components/SearchableSelect";
-import ExcelJS, { Alignment } from "exceljs";
 import { formatDate } from "@/lib/dateFormat";
-import { saveAs } from "file-saver";
+import {
+  type BillingCycle,
+  type DuesMember,
+  type DuesTransaction,
+  type MaintenanceSettings,
+  type MemberDuesRecord,
+  type MemberStatement,
+  ADVANCE_REFUND_EXPENSE_TYPE,
+  BILLING_CYCLE_OPTIONS,
+  MAINTENANCE_INCOME_TYPES,
+  balanceStatus,
+  buildYearStatements,
+  cycleMonths,
+  decodeDbKey,
+  encodeDbKey,
+  formatDueBalance,
+  formatMemberLocation,
+  formatMemberOptionLabel,
+  getFinancialYearStart,
+  isFormerMember,
+  isMemberActiveInYear,
+  isStatementRelevant,
+  membershipLabel,
+  normaliseSettings,
+  orderMembersByFlat,
+} from "@/lib/memberDues";
+import {
+  addDuesSummarySheet,
+  addMemberStatementSheet,
+  addSimpleLedgerSheet,
+  downloadWorkbook,
+  uniqueSheetName,
+} from "@/lib/ledgerExcel";
 
-interface Transaction {
-  id: string;
-  date: number;
-  receiptNumber?: string;
+interface LedgerTransaction extends DuesTransaction {
   memberName: string;
-  type: "debit" | "credit";
-  paymentMethod: string;
-  amount: number;
-  reason?: string;
-  transactionType: "income" | "expense";
-  chequeNumber?: string;
-  incomeType?: string;
-  expenseType?: string;
+  userId?: string;
 }
 
-interface Member {
-  id: string;
-  name: string;
-}
-
-interface ExpensePerson {
-  id: string;
-  name: string;
-}
-
-interface FinancialYear {
+interface FinancialYearRecord {
   year: string;
+  societyId?: string;
+  userId?: string;
+  createdAt?: number;
+  maintenance?: Partial<MaintenanceSettings>;
+  memberDues?: Record<string, MemberDuesRecord>;
+  /** Opening balances for non-member ledgers, keyed by encoded name. */
+  personOpeningBalances?: Record<string, number>;
+}
+
+interface FinancialYearEntry extends FinancialYearRecord {
+  id: string;
 }
 
 interface Society {
@@ -47,10 +70,43 @@ interface Society {
   address: string;
 }
 
-interface PersonOpeningBalance {
-  personName: string;
-  openingBalance: number;
+interface MemberRecord {
+  name?: string;
+  wing?: string;
+  flatNumber?: string;
+  societyId?: string;
+  userId?: string;
+  joinDate?: number | null;
+  exitDate?: number | null;
+  previousMemberId?: string | null;
+  nextMemberId?: string | null;
+  transferBalance?: DuesMember["transferBalance"];
 }
+
+type LegacyBalances = Record<string, Record<string, number>>;
+
+const MEMBER_PREFIX = "m:";
+const PERSON_PREFIX = "p:";
+
+const money = (n: number) => `₹${n.toFixed(2)}`;
+
+const balanceClass = (balance: number) => {
+  const status = balanceStatus(balance);
+  if (status === "due") return "text-red-600";
+  if (status === "advance") return "text-emerald-600";
+  return "text-gray-600";
+};
+
+const normaliseName = (name?: string) =>
+  (name || "").trim().replace(/\s+/g, " ").toLowerCase();
+
+/** Income adds (a debit-type income is a reversal), expense subtracts. */
+const signedAmount = (t: DuesTransaction) =>
+  t.transactionType === "income"
+    ? t.type === "debit"
+      ? -t.amount
+      : t.amount
+    : -t.amount;
 
 const transactionHeadOptions = (
   heads: Array<{ head: string; type: "income" | "expense" }>,
@@ -65,25 +121,40 @@ export default function LedgerPage() {
   const societyId = params.id as string;
   const yearId = params.yearId as string;
   const [society, setSociety] = useState<Society | null>(null);
-  const [year, setYear] = useState<FinancialYear | null>(null);
-  const [members, setMembers] = useState<Member[]>([]);
-  const [expensePersons, setExpensePersons] = useState<ExpensePerson[]>([]);
-  const [allTransactions, setAllTransactions] = useState<Transaction[]>([]);
-  const [filteredTransactions, setFilteredTransactions] = useState<
-    Transaction[]
+  const [year, setYear] = useState<FinancialYearRecord | null>(null);
+  const [societyYears, setSocietyYears] = useState<FinancialYearEntry[]>([]);
+  const [members, setMembers] = useState<DuesMember[]>([]);
+  const [societyTransactions, setSocietyTransactions] = useState<
+    LedgerTransaction[]
   >([]);
+  const [legacyBalances, setLegacyBalances] = useState<LegacyBalances>({});
   const [loading, setLoading] = useState(true);
   const [selectedPerson, setSelectedPerson] = useState<string>("");
   const [selectedTransactionHead, setSelectedTransactionHead] =
     useState<string>("");
   const [fetched, setFetched] = useState(false);
-  const [personOpeningBalances, setPersonOpeningBalances] = useState<
-    Map<string, number>
-  >(new Map());
-  const [editingOpeningBalance, setEditingOpeningBalance] = useState<
-    string | null
-  >(null);
+  const [saving, setSaving] = useState(false);
+
+  // Maintenance settings editor
+  const [editingSettings, setEditingSettings] = useState(false);
+  const [settingsForm, setSettingsForm] = useState({
+    monthlyCharge: "",
+    billingCycle: "monthly" as BillingCycle,
+  });
+
+  // Member opening balance / charge editor
+  const [editingDues, setEditingDues] = useState(false);
+  const [duesForm, setDuesForm] = useState({
+    openingAmount: "",
+    openingType: "arrears" as "arrears" | "advance",
+    monthlyCharge: "",
+  });
+
+  // Non-member opening balance editor
+  const [editingOpeningBalance, setEditingOpeningBalance] = useState(false);
   const [tempOpeningBalance, setTempOpeningBalance] = useState<string>("");
+
+  const resultsRef = useRef<HTMLDivElement>(null);
   const { user } = useAuth();
   const router = useRouter();
 
@@ -97,92 +168,114 @@ export default function LedgerPage() {
     try {
       setLoading(true);
 
-      // Fetch society
-      const societyRef = ref(db, `societies/${societyId}`);
-      const societySnapshot = await get(societyRef);
+      const societySnapshot = await get(ref(db, `societies/${societyId}`));
       if (societySnapshot.exists()) {
         setSociety(societySnapshot.val() as Society);
       }
 
-      // Fetch financial year
-      const yearRef = ref(db, `financialYears/${yearId}`);
-      const yearSnapshot = await get(yearRef);
+      const yearSnapshot = await get(ref(db, `financialYears/${yearId}`));
       if (yearSnapshot.exists()) {
-        setYear(yearSnapshot.val() as FinancialYear);
+        setYear(yearSnapshot.val() as FinancialYearRecord);
       }
 
-      // Fetch members
-      const membersRef = ref(db, "members");
-      const membersSnapshot = await get(membersRef);
-      const membersData: Member[] = [];
+      // Members (including former members of transferred flats)
+      const membersSnapshot = await get(ref(db, "members"));
+      const membersData: DuesMember[] = [];
       if (membersSnapshot.exists()) {
-        const allMembers = membersSnapshot.val();
-        Object.entries(allMembers).forEach(([key, value]: [string, any]) => {
+        const allMembers = membersSnapshot.val() as Record<
+          string,
+          MemberRecord
+        >;
+        Object.entries(allMembers).forEach(([key, value]) => {
           if (value.societyId === societyId && value.userId === user.uid) {
             membersData.push({
               id: key,
-              name: value.name,
+              name: value.name || "",
+              wing: value.wing || "",
+              flatNumber: value.flatNumber || "",
+              joinDate: value.joinDate ?? null,
+              exitDate: value.exitDate ?? null,
+              previousMemberId: value.previousMemberId ?? null,
+              nextMemberId: value.nextMemberId ?? null,
+              transferBalance: value.transferBalance ?? null,
             });
           }
         });
       }
-      setMembers(membersData);
+      setMembers(orderMembersByFlat(membersData));
 
-      // Fetch transactions
-      const transRef = ref(db, "transactions");
-      const transSnapshot = await get(transRef);
-      const transData: Transaction[] = [];
+      // Transactions of this society (all years; previous year is needed to
+      // carry closing balances forward)
+      const transSnapshot = await get(ref(db, "transactions"));
+      const transData: LedgerTransaction[] = [];
       if (transSnapshot.exists()) {
-        const allTransactions = transSnapshot.val();
-        Object.entries(allTransactions).forEach(
-          ([key, value]: [string, any]) => {
-            if (value.yearId === yearId && value.userId === user.uid) {
-              transData.push({
-                id: key,
-                ...value,
-                date: value.date || Date.now(),
-              });
-            }
-          },
-        );
+        const allTransactions = transSnapshot.val() as Record<
+          string,
+          Omit<LedgerTransaction, "id">
+        >;
+        Object.entries(allTransactions).forEach(([key, value]) => {
+          if (
+            value.userId === user.uid &&
+            (value.societyId === societyId || value.yearId === yearId)
+          ) {
+            transData.push({
+              ...value,
+              id: key,
+              memberName: value.memberName || "",
+              amount: Number(value.amount) || 0,
+              date: value.date || Date.now(),
+            });
+          }
+        });
       }
-      // Sort by date ascending
       transData.sort((a, b) => a.date - b.date);
-      setAllTransactions(transData);
+      setSocietyTransactions(transData);
 
-      // Extract unique expense persons (from reason field) and members
-      const expensePersonSet = new Set<string>();
-      transData.forEach((trans) => {
-        if (trans.transactionType === "expense" && trans.reason) {
-          expensePersonSet.add(trans.reason);
+      // Other financial years of this society (for carry forward)
+      try {
+        const yearsSnapshot = await get(ref(db, "financialYears"));
+        const years: FinancialYearEntry[] = [];
+        if (yearsSnapshot.exists()) {
+          const allYears = yearsSnapshot.val() as Record<
+            string,
+            FinancialYearRecord
+          >;
+          Object.entries(allYears).forEach(([key, value]) => {
+            if (value.societyId === societyId && value.userId === user.uid) {
+              years.push({ ...value, id: key });
+            }
+          });
         }
-      });
-
-      const uniqueExpensePersons: ExpensePerson[] = Array.from(
-        expensePersonSet,
-      ).map((name, index) => ({
-        id: `expense-${index}`,
-        name,
-      }));
-
-      setExpensePersons(uniqueExpensePersons);
-
-      // Fetch opening balances for this year
-      const openingBalancesRef = ref(
-        db,
-        `personOpeningBalances/${societyId}/${yearId}`,
-      );
-      const openingBalancesSnapshot = await get(openingBalancesRef);
-      const balancesMap = new Map<string, number>();
-      if (openingBalancesSnapshot.exists()) {
-        const balancesData = openingBalancesSnapshot.val();
-        Object.entries(balancesData).forEach(
-          ([personName, balance]: [string, any]) => {
-            balancesMap.set(personName, balance || 0);
-          },
-        );
+        setSocietyYears(years);
+      } catch (error) {
+        console.error("Error fetching financial years:", error);
+        setSocietyYears([]);
       }
-      setPersonOpeningBalances(balancesMap);
+
+      // Legacy per-name opening balances (old storage location)
+      try {
+        const legacySnapshot = await get(
+          ref(db, `personOpeningBalances/${societyId}`),
+        );
+        const legacy: LegacyBalances = {};
+        if (legacySnapshot.exists()) {
+          const raw = legacySnapshot.val() as Record<
+            string,
+            Record<string, number>
+          >;
+          Object.entries(raw).forEach(([yId, byName]) => {
+            legacy[yId] = {};
+            Object.entries(byName || {}).forEach(([name, value]) => {
+              legacy[yId][decodeDbKey(name)] = Number(value) || 0;
+            });
+          });
+        }
+        setLegacyBalances(legacy);
+      } catch (error) {
+        // Not readable with the current database rules: nothing to migrate.
+        console.warn("Legacy opening balances not available:", error);
+        setLegacyBalances({});
+      }
     } catch (error) {
       console.error("Error fetching data:", error);
     } finally {
@@ -190,310 +283,420 @@ export default function LedgerPage() {
     }
   };
 
+  // ---------------------------------------------------------------------
+  // Derived data
+  // ---------------------------------------------------------------------
+
+  const yearLabel = year?.year || "";
+  const settings = useMemo(
+    () => normaliseSettings(year?.maintenance),
+    [year],
+  );
+  const memberDues = useMemo(() => year?.memberDues || {}, [year]);
+
+  const yearTransactions = useMemo(
+    () => societyTransactions.filter((t) => t.yearId === yearId),
+    [societyTransactions, yearId],
+  );
+
+  const statements = useMemo(
+    () =>
+      buildYearStatements({
+        members,
+        yearLabel,
+        settings,
+        memberDues,
+        legacyOpeningByName: legacyBalances[yearId],
+        transactions: yearTransactions,
+      }),
+    [members, yearLabel, settings, memberDues, legacyBalances, yearId, yearTransactions],
+  );
+
+  const summaryStatements = useMemo(
+    () =>
+      members
+        .map((m) => statements.get(m.id))
+        .filter(
+          (s): s is MemberStatement => !!s && isStatementRelevant(s, yearLabel),
+        ),
+    [members, statements, yearLabel],
+  );
+
+  const summaryTotals = useMemo(() => {
+    let demand = 0;
+    let paid = 0;
+    let due = 0;
+    let advance = 0;
+    summaryStatements.forEach((s) => {
+      demand += s.demandTotal;
+      paid += s.netPaid;
+      if (s.closingDue > 0) due += s.closingDue;
+      else advance += -s.closingDue;
+    });
+    return { demand, paid, due, advance };
+  }, [summaryStatements]);
+
+  const memberNameSet = useMemo(
+    () => new Set(members.map((m) => normaliseName(m.name))),
+    [members],
+  );
+
+  // Expense "persons" are the free-text notes of expenses (vendors etc.).
+  const expensePersons = useMemo(() => {
+    const names = new Set<string>();
+    yearTransactions.forEach((t) => {
+      if (
+        t.transactionType === "expense" &&
+        t.reason &&
+        !memberNameSet.has(normaliseName(t.reason))
+      ) {
+        names.add(t.reason);
+      }
+    });
+    return Array.from(names).sort((a, b) => a.localeCompare(b));
+  }, [yearTransactions, memberNameSet]);
+
+  const transactionHeads = useMemo(() => {
+    const seen = new Set<string>();
+    const heads: Array<{ head: string; type: "income" | "expense" }> = [];
+    yearTransactions.forEach((t) => {
+      if (t.transactionType === "income" && t.incomeType) {
+        if (!seen.has(`income-${t.incomeType}`)) {
+          seen.add(`income-${t.incomeType}`);
+          heads.push({ head: t.incomeType, type: "income" });
+        }
+      } else if (t.transactionType === "expense" && t.expenseType) {
+        if (!seen.has(`expense-${t.expenseType}`)) {
+          seen.add(`expense-${t.expenseType}`);
+          heads.push({ head: t.expenseType, type: "expense" });
+        }
+      }
+    });
+    return heads.sort((a, b) => a.head.localeCompare(b.head));
+  }, [yearTransactions]);
+
+  const selectedMember = selectedPerson.startsWith(MEMBER_PREFIX)
+    ? members.find((m) => m.id === selectedPerson.slice(MEMBER_PREFIX.length))
+    : undefined;
+  const selectedOtherName = selectedPerson.startsWith(PERSON_PREFIX)
+    ? selectedPerson.slice(PERSON_PREFIX.length)
+    : "";
+  const selectedStatement = selectedMember
+    ? statements.get(selectedMember.id)
+    : undefined;
+
+  const otherOpeningBalance = useCallback(
+    (name: string): number => {
+      const saved = year?.personOpeningBalances?.[encodeDbKey(name)];
+      if (typeof saved === "number") return saved;
+      return legacyBalances[yearId]?.[name] || 0;
+    },
+    [year, legacyBalances, yearId],
+  );
+
+  // Plain income/expense ledger for a transaction head or non-member person
+  const simpleLedger = useMemo(() => {
+    if (selectedTransactionHead) {
+      return {
+        title: selectedTransactionHead,
+        opening: 0,
+        transactions: yearTransactions.filter((t) =>
+          t.transactionType === "income"
+            ? t.incomeType === selectedTransactionHead
+            : t.expenseType === selectedTransactionHead,
+        ),
+      };
+    }
+    if (selectedOtherName) {
+      return {
+        title: selectedOtherName,
+        opening: otherOpeningBalance(selectedOtherName),
+        transactions: yearTransactions.filter((t) =>
+          t.transactionType === "income"
+            ? t.memberName === selectedOtherName
+            : t.reason === selectedOtherName,
+        ),
+      };
+    }
+    return null;
+  }, [selectedTransactionHead, selectedOtherName, yearTransactions, otherOpeningBalance]);
+
+  const previousYear = useMemo(() => {
+    const currentStart = getFinancialYearStart(yearLabel);
+    const others = societyYears.filter((y) => y.id !== yearId);
+    if (currentStart) {
+      const match = others.find(
+        (y) =>
+          getFinancialYearStart(y.year)?.getFullYear() ===
+          currentStart.getFullYear() - 1,
+      );
+      if (match) return match;
+    }
+    const currentCreated = year?.createdAt ?? Number.POSITIVE_INFINITY;
+    return others
+      .filter((y) => (y.createdAt ?? 0) < currentCreated)
+      .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))[0];
+  }, [societyYears, yearId, yearLabel, year]);
+
+  // ---------------------------------------------------------------------
+  // Actions
+  // ---------------------------------------------------------------------
+
+  const selectPerson = (value: string) => {
+    setSelectedPerson(value);
+    setSelectedTransactionHead("");
+    setFetched(false);
+    setEditingDues(false);
+    setEditingOpeningBalance(false);
+  };
+
+  const selectHead = (value: string) => {
+    setSelectedTransactionHead(value);
+    setSelectedPerson("");
+    setFetched(false);
+    setEditingDues(false);
+    setEditingOpeningBalance(false);
+  };
+
   const handleFetchLedger = () => {
     if (!selectedPerson && !selectedTransactionHead) {
       alert("Please select either a person or a transaction head");
       return;
     }
-
-    // Filter transactions based on selected person or transaction head
-    let filtered: Transaction[] = [];
-
-    if (selectedTransactionHead) {
-      // Filter by transaction head
-      filtered = allTransactions.filter((trans) => {
-        if (trans.transactionType === "income") {
-          return trans.incomeType === selectedTransactionHead;
-        } else {
-          return trans.expenseType === selectedTransactionHead;
-        }
-      });
-    } else if (selectedPerson) {
-      // Filter by person (original logic)
-      filtered = allTransactions.filter((trans) => {
-        if (trans.transactionType === "income") {
-          return trans.memberName === selectedPerson;
-        } else {
-          return trans.reason === selectedPerson;
-        }
-      });
-    }
-
-    setFilteredTransactions(filtered);
     setFetched(true);
   };
 
-  const getUniqueTransactionHeads = (): Array<{
-    head: string;
-    type: "income" | "expense";
-  }> => {
-    const heads = new Set<string>();
-    const headWithType: Array<{ head: string; type: "income" | "expense" }> =
-      [];
-
-    allTransactions.forEach((trans) => {
-      if (trans.transactionType === "income" && trans.incomeType) {
-        if (!heads.has(`income-${trans.incomeType}`)) {
-          heads.add(`income-${trans.incomeType}`);
-          headWithType.push({ head: trans.incomeType, type: "income" });
-        }
-      } else if (trans.transactionType === "expense" && trans.expenseType) {
-        if (!heads.has(`expense-${trans.expenseType}`)) {
-          heads.add(`expense-${trans.expenseType}`);
-          headWithType.push({ head: trans.expenseType, type: "expense" });
-        }
-      }
-    });
-
-    return headWithType.sort((a, b) => a.head.localeCompare(b.head));
-  };
-
-  const calculateTotalIncome = (): number => {
-    return filteredTransactions
-      .filter((t) => t.transactionType === "income")
-      .reduce((sum, t) => sum + t.amount, 0);
-  };
-
-  const calculateTotalExpense = (): number => {
-    return filteredTransactions
-      .filter((t) => t.transactionType === "expense")
-      .reduce((sum, t) => sum + t.amount, 0);
-  };
-
-  const getOpeningBalance = (): number => {
-    if (selectedTransactionHead) {
-      // No opening balance for transaction head filtering
-      return 0;
-    }
-    return personOpeningBalances.get(selectedPerson) || 0;
-  };
-
-  const handleEditOpeningBalance = (personName: string) => {
-    setEditingOpeningBalance(personName);
-    setTempOpeningBalance(
-      (personOpeningBalances.get(personName) || 0).toString(),
+  const openMemberLedger = (memberId: string) => {
+    selectPerson(`${MEMBER_PREFIX}${memberId}`);
+    setFetched(true);
+    setTimeout(
+      () => resultsRef.current?.scrollIntoView({ behavior: "smooth" }),
+      50,
     );
   };
 
-  const handleSaveOpeningBalance = async () => {
-    if (editingOpeningBalance === null) return;
+  const startEditSettings = () => {
+    setSettingsForm({
+      monthlyCharge: settings.monthlyCharge ? String(settings.monthlyCharge) : "",
+      billingCycle: settings.billingCycle,
+    });
+    setEditingSettings(true);
+  };
 
+  const handleSaveSettings = async () => {
+    const monthlyCharge = settingsForm.monthlyCharge
+      ? parseFloat(settingsForm.monthlyCharge)
+      : 0;
+    if (isNaN(monthlyCharge) || monthlyCharge < 0) {
+      alert("Please enter a valid monthly maintenance amount");
+      return;
+    }
+    const next: MaintenanceSettings = {
+      monthlyCharge,
+      billingCycle: settingsForm.billingCycle,
+    };
+    setSaving(true);
     try {
-      const balanceValue = parseFloat(tempOpeningBalance);
-      if (isNaN(balanceValue)) {
-        alert("Please enter a valid number");
-        return;
-      }
+      await set(ref(db, `financialYears/${yearId}/maintenance`), next);
+      setYear((prev) => (prev ? { ...prev, maintenance: next } : prev));
+      setEditingSettings(false);
+    } catch (error) {
+      console.error("Error saving maintenance settings:", error);
+      alert("Error saving maintenance settings");
+    } finally {
+      setSaving(false);
+    }
+  };
 
-      const updatedBalances = new Map(personOpeningBalances);
-      updatedBalances.set(editingOpeningBalance, balanceValue);
-      setPersonOpeningBalances(updatedBalances);
+  const startEditDues = () => {
+    if (!selectedMember || !selectedStatement) return;
+    const opening = selectedStatement.openingDue;
+    const override = memberDues[selectedMember.id]?.monthlyCharge;
+    setDuesForm({
+      openingAmount: opening ? String(Math.abs(opening)) : "",
+      openingType: opening < 0 ? "advance" : "arrears",
+      monthlyCharge: typeof override === "number" ? String(override) : "",
+    });
+    setEditingDues(true);
+  };
 
-      // Save to Firebase
-      const balanceRef = ref(
-        db,
-        `personOpeningBalances/${societyId}/${yearId}/${editingOpeningBalance}`,
+  const handleSaveDues = async () => {
+    if (!selectedMember) return;
+    const amount = duesForm.openingAmount
+      ? parseFloat(duesForm.openingAmount)
+      : 0;
+    if (isNaN(amount) || amount < 0) {
+      alert("Please enter the opening balance as a positive amount");
+      return;
+    }
+    const charge =
+      duesForm.monthlyCharge.trim() === ""
+        ? null
+        : parseFloat(duesForm.monthlyCharge);
+    if (charge !== null && (isNaN(charge) || charge < 0)) {
+      alert("Please enter a valid monthly charge, or leave it empty");
+      return;
+    }
+    const record: MemberDuesRecord = {
+      openingDue: duesForm.openingType === "advance" ? -amount : amount,
+      monthlyCharge: charge,
+    };
+    setSaving(true);
+    try {
+      await set(
+        ref(db, `financialYears/${yearId}/memberDues/${selectedMember.id}`),
+        record,
       );
-      await set(balanceRef, balanceValue);
+      setYear((prev) =>
+        prev
+          ? {
+              ...prev,
+              memberDues: { ...(prev.memberDues || {}), [selectedMember.id]: record },
+            }
+          : prev,
+      );
+      setEditingDues(false);
+    } catch (error) {
+      console.error("Error saving member dues:", error);
+      alert("Error saving opening balance");
+    } finally {
+      setSaving(false);
+    }
+  };
 
-      setEditingOpeningBalance(null);
-      setTempOpeningBalance("");
+  const handleSaveOtherOpening = async () => {
+    if (!selectedOtherName) return;
+    const value = parseFloat(tempOpeningBalance);
+    if (isNaN(value)) {
+      alert("Please enter a valid number");
+      return;
+    }
+    const key = encodeDbKey(selectedOtherName);
+    setSaving(true);
+    try {
+      await set(
+        ref(db, `financialYears/${yearId}/personOpeningBalances/${key}`),
+        value,
+      );
+      setYear((prev) =>
+        prev
+          ? {
+              ...prev,
+              personOpeningBalances: {
+                ...(prev.personOpeningBalances || {}),
+                [key]: value,
+              },
+            }
+          : prev,
+      );
+      setEditingOpeningBalance(false);
     } catch (error) {
       console.error("Error saving opening balance:", error);
       alert("Error saving opening balance");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleCarryForward = async () => {
+    if (!previousYear) return;
+    const prevSettings = normaliseSettings(previousYear.maintenance);
+    const prevDues = previousYear.memberDues || {};
+    const hasOverride = Object.values(prevDues).some(
+      (d) => typeof d?.monthlyCharge === "number",
+    );
+    if (!prevSettings.monthlyCharge && !hasOverride) {
+      alert(
+        `Maintenance demand is not set for FY ${previousYear.year}. Open that year's ledger and set it first, otherwise every payment would look like an advance.`,
+      );
+      return;
+    }
+
+    const prevStatements = buildYearStatements({
+      members,
+      yearLabel: previousYear.year,
+      settings: prevSettings,
+      memberDues: prevDues,
+      legacyOpeningByName: legacyBalances[previousYear.id],
+      transactions: societyTransactions.filter(
+        (t) => t.yearId === previousYear.id,
+      ),
+    });
+
+    const updates: Record<string, number> = {};
+    let count = 0;
+    let arrears = 0;
+    let advance = 0;
+    members.forEach((m) => {
+      const closing = prevStatements.get(m.id)?.closingDue ?? 0;
+      if (!isMemberActiveInYear(m, yearLabel) && closing === 0) return;
+      updates[`${m.id}/openingDue`] = closing;
+      count++;
+      if (closing > 0) arrears += closing;
+      else advance += -closing;
+    });
+
+    if (count === 0) {
+      alert("No members to update.");
+      return;
+    }
+    const ok = window.confirm(
+      `Set opening balances of FY ${yearLabel} from the closing balances of FY ${previousYear.year}?\n\n` +
+        `${count} members\nArrears brought forward: ${money(arrears)}\nAdvance brought forward: ${money(advance)}\n\n` +
+        "This replaces opening balances already entered for these members.",
+    );
+    if (!ok) return;
+
+    setSaving(true);
+    try {
+      await update(ref(db, `financialYears/${yearId}/memberDues`), updates);
+      setYear((prev) => {
+        if (!prev) return prev;
+        const nextDues = { ...(prev.memberDues || {}) };
+        Object.entries(updates).forEach(([path, value]) => {
+          const memberId = path.split("/")[0];
+          nextDues[memberId] = { ...(nextDues[memberId] || {}), openingDue: value };
+        });
+        return { ...prev, memberDues: nextDues };
+      });
+      alert("Opening balances brought forward.");
+    } catch (error) {
+      console.error("Error carrying balances forward:", error);
+      alert("Error carrying balances forward");
+    } finally {
+      setSaving(false);
     }
   };
 
   const downloadAllMembersExcel = async () => {
     try {
-      if (allTransactions.length === 0) {
-        alert("No transactions to download");
+      if (summaryStatements.length === 0) {
+        alert("No members to download");
         return;
       }
-
       const workbook = new ExcelJS.Workbook();
-
-      const center: Partial<Alignment> = {
-        horizontal: "center",
-        vertical: "middle",
-        wrapText: true,
-      };
-      const verticalBorder = {
-        top: { style: "thin" as const },
-        left: { style: "thin" as const },
-        bottom: { style: "thin" as const },
-        right: { style: "thin" as const },
-      };
-      const headerBorder = {
-        top: { style: "thin" as const, color: { argb: "FF000000" } },
-        left: { style: "thin" as const, color: { argb: "FF000000" } },
-        bottom: { style: "thin" as const, color: { argb: "FF000000" } },
-        right: { style: "thin" as const, color: { argb: "FF000000" } },
-      };
-
-      // Get all unique members (from income transactions) and expense persons
-      const allPeople = new Set<string>();
-      allTransactions.forEach((trans) => {
-        if (trans.transactionType === "income") {
-          allPeople.add(trans.memberName);
-        } else {
-          allPeople.add(trans.reason || "");
-        }
+      const used = new Set<string>(["dues summary"]);
+      addDuesSummarySheet(workbook, {
+        societyName: society?.name || "",
+        yearLabel,
+        statements: summaryStatements,
       });
-
-      const peopleArray = Array.from(allPeople)
-        .filter((p) => p !== "")
-        .sort();
-
-      // Create a sheet for each person
-      peopleArray.forEach((personName) => {
-        const sheet = workbook.addWorksheet(personName.substring(0, 31)); // Excel has 31 char limit
-
-        sheet.columns = [
-          { width: 12 },
-          { width: 12 },
-          { width: 30 },
-          { width: 12 },
-          { width: 12 },
-          { width: 12 },
-        ];
-
-        const titleRow = sheet.addRow([`${society?.name}`]);
-        titleRow.getCell(1).font = {
-          bold: true,
-          size: 16,
-          color: { argb: "FF1F4E78" },
-        };
-        titleRow.getCell(1).alignment = center;
-        sheet.mergeCells("A1:F1");
-
-        const subtitleRow = sheet.addRow([`LEDGER - ${personName}`]);
-        subtitleRow.getCell(1).font = {
-          bold: true,
-          size: 12,
-          color: { argb: "FF1F4E78" },
-        };
-        subtitleRow.getCell(1).alignment = center;
-        sheet.mergeCells("A2:F2");
-
-        const yearRow = sheet.addRow([`FINANCIAL YEAR: ${year?.year}`]);
-        yearRow.getCell(1).font = {
-          bold: true,
-          size: 12,
-          color: { argb: "FF1F4E78" },
-        };
-        yearRow.getCell(1).alignment = center;
-        sheet.mergeCells("A3:F3");
-
-        sheet.addRow([]);
-
-        const headerRow = sheet.addRow([
-          "Date",
-          "Receipt No",
-          "Details",
-          "Income (₹)",
-          "Expense (₹)",
-          "Balance (₹)",
-        ]);
-
-        headerRow.eachCell((c) => {
-          c.border = headerBorder;
-          c.font = { bold: true };
-          c.alignment = center;
-          c.fill = {
-            type: "pattern" as const,
-            pattern: "solid",
-            fgColor: { argb: "FF366092" },
-          };
-          c.font = { bold: true, color: { argb: "FFFFFFFF" } };
-        });
-
-        // Filter transactions for this person
-        const personTransactions = allTransactions.filter((trans) => {
-          if (trans.transactionType === "income") {
-            return trans.memberName === personName;
-          } else {
-            return trans.reason === personName;
-          }
-        });
-
-        const openingBalance = personOpeningBalances.get(personName) || 0;
-        let runningBalance = openingBalance;
-        const totalIncome = personTransactions
-          .filter((t) => t.transactionType === "income")
-          .reduce((sum, t) => sum + t.amount, 0);
-        const totalExpense = personTransactions
-          .filter((t) => t.transactionType === "expense")
-          .reduce((sum, t) => sum + t.amount, 0);
-
-        personTransactions.forEach((transaction) => {
-          if (transaction.transactionType === "income") {
-            runningBalance += transaction.amount;
-          } else {
-            runningBalance -= transaction.amount;
-          }
-
-          let details =
-            transaction.transactionType === "income"
-              ? `Income from ${transaction.memberName}`
-              : `Expense: ${transaction.reason}`;
-
-          if (
-            transaction.paymentMethod === "cheque" &&
-            transaction.chequeNumber
-          ) {
-            details += ` (Cheque: ${transaction.chequeNumber})`;
-          }
-
-          const row = sheet.addRow([
-            formatDate(transaction.date),
-            transaction.receiptNumber || "",
-            details,
-            transaction.transactionType === "income" ? transaction.amount : "",
-            transaction.transactionType === "expense" ? transaction.amount : "",
-            runningBalance,
-          ]);
-
-          row.getCell(4).numFmt = "0.00";
-          row.getCell(5).numFmt = "0.00";
-          row.getCell(6).numFmt = "0.00";
-          row.eachCell((c) => (c.border = verticalBorder));
-        });
-
-        const totalRow = sheet.addRow([
-          "",
-          "",
-          "TOTAL",
-          totalIncome,
-          totalExpense,
-          openingBalance + totalIncome - totalExpense,
-        ]);
-
-        totalRow.getCell(4).numFmt = "0.00";
-        totalRow.getCell(5).numFmt = "0.00";
-        totalRow.getCell(6).numFmt = "0.00";
-        totalRow.eachCell((c) => {
-          c.border = verticalBorder;
-          c.font = { bold: true };
-          c.fill = {
-            type: "pattern" as const,
-            pattern: "solid",
-            fgColor: { argb: "FFE7E6E6" },
-          };
+      summaryStatements.forEach((statement) => {
+        const location = formatMemberLocation(statement.member);
+        addMemberStatementSheet(workbook, {
+          sheetName: uniqueSheetName(
+            `${location ? `${location} ` : ""}${statement.member.name}`,
+            used,
+          ),
+          societyName: society?.name || "",
+          yearLabel,
+          statement,
         });
       });
-
-      await workbook.xlsx.writeBuffer().then((buffer) => {
-        const blob = new Blob([buffer], {
-          type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        });
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement("a");
-        link.href = url;
-        link.download = `${society?.name}-All-Members-Ledger-${year?.year}.xlsx`;
-        link.click();
-        URL.revokeObjectURL(url);
-      });
+      await downloadWorkbook(
+        workbook,
+        `${society?.name}-All-Members-Ledger-${yearLabel}.xlsx`,
+      );
     } catch (error) {
       console.error("Download Error:", error);
       alert(`Error: ${(error as Error).message}`);
@@ -502,164 +705,36 @@ export default function LedgerPage() {
 
   const downloadExcel = async () => {
     try {
-      if (filteredTransactions.length === 0) {
+      const workbook = new ExcelJS.Workbook();
+      if (selectedStatement) {
+        addMemberStatementSheet(workbook, {
+          sheetName: "Ledger",
+          societyName: society?.name || "",
+          yearLabel,
+          statement: selectedStatement,
+        });
+        await downloadWorkbook(
+          workbook,
+          `${society?.name}-${selectedStatement.member.name}-Ledger-${yearLabel}.xlsx`,
+        );
+        return;
+      }
+      if (!simpleLedger || simpleLedger.transactions.length === 0) {
         alert("No transactions to download");
         return;
       }
-
-      const workbook = new ExcelJS.Workbook();
-      const sheet = workbook.addWorksheet("Ledger");
-
-      const center: Partial<Alignment> = {
-        horizontal: "center",
-        vertical: "middle",
-        wrapText: true,
-      };
-      const verticalBorder = {
-        top: { style: "thin" as const },
-        left: { style: "thin" as const },
-        bottom: { style: "thin" as const },
-        right: { style: "thin" as const },
-      };
-      const headerBorder = {
-        top: { style: "thin" as const, color: { argb: "FF000000" } },
-        left: { style: "thin" as const, color: { argb: "FF000000" } },
-        bottom: { style: "thin" as const, color: { argb: "FF000000" } },
-        right: { style: "thin" as const, color: { argb: "FF000000" } },
-      };
-
-      sheet.columns = [
-        { width: 12 },
-        { width: 12 },
-        { width: 30 },
-        { width: 12 },
-        { width: 12 },
-        { width: 12 },
-      ];
-
-      const titleRow = sheet.addRow([`${society?.name}`]);
-      titleRow.getCell(1).font = {
-        bold: true,
-        size: 16,
-        color: { argb: "FF1F4E78" },
-      };
-      titleRow.getCell(1).alignment = center;
-      sheet.mergeCells("A1:F1");
-
-      const subtitleRow = sheet.addRow([
-        `LEDGER - ${selectedTransactionHead || selectedPerson}`,
-      ]);
-      subtitleRow.getCell(1).font = {
-        bold: true,
-        size: 12,
-        color: { argb: "FF1F4E78" },
-      };
-      subtitleRow.getCell(1).alignment = center;
-      sheet.mergeCells("A2:F2");
-
-      const yearRow = sheet.addRow([`FINANCIAL YEAR: ${year?.year}`]);
-      yearRow.getCell(1).font = {
-        bold: true,
-        size: 12,
-        color: { argb: "FF1F4E78" },
-      };
-      yearRow.getCell(1).alignment = center;
-      sheet.mergeCells("A3:F3");
-
-      sheet.addRow([]);
-
-      const headerRow = sheet.addRow([
-        "Date",
-        "Receipt No",
-        "Details",
-        "Income (₹)",
-        "Expense (₹)",
-        "Balance (₹)",
-      ]);
-
-      headerRow.eachCell((c) => {
-        c.border = headerBorder;
-        c.font = { bold: true };
-        c.alignment = center;
-        c.fill = {
-          type: "pattern" as const,
-          pattern: "solid",
-          fgColor: { argb: "FF366092" },
-        };
-        c.font = { bold: true, color: { argb: "FFFFFFFF" } };
+      addSimpleLedgerSheet(workbook, {
+        sheetName: "Ledger",
+        societyName: society?.name || "",
+        yearLabel,
+        title: simpleLedger.title,
+        openingBalance: simpleLedger.opening,
+        transactions: simpleLedger.transactions,
       });
-
-      let runningBalance = getOpeningBalance();
-      const totalIncome = calculateTotalIncome();
-      const totalExpense = calculateTotalExpense();
-
-      filteredTransactions.forEach((transaction) => {
-        if (transaction.transactionType === "income") {
-          runningBalance += transaction.amount;
-        } else {
-          runningBalance -= transaction.amount;
-        }
-
-        let details =
-          transaction.transactionType === "income"
-            ? `Income from ${transaction.memberName}`
-            : `Expense: ${transaction.reason}`;
-
-        if (
-          transaction.paymentMethod === "cheque" &&
-          transaction.chequeNumber
-        ) {
-          details += ` (Cheque: ${transaction.chequeNumber})`;
-        }
-
-        const row = sheet.addRow([
-          formatDate(transaction.date),
-          transaction.receiptNumber || "",
-          details,
-          transaction.transactionType === "income" ? transaction.amount : "",
-          transaction.transactionType === "expense" ? transaction.amount : "",
-          runningBalance,
-        ]);
-
-        row.getCell(4).numFmt = "0.00";
-        row.getCell(5).numFmt = "0.00";
-        row.getCell(6).numFmt = "0.00";
-        row.eachCell((c) => (c.border = verticalBorder));
-      });
-
-      const totalRow = sheet.addRow([
-        "",
-        "",
-        "TOTAL",
-        totalIncome,
-        totalExpense,
-        getOpeningBalance() + totalIncome - totalExpense,
-      ]);
-
-      totalRow.getCell(4).numFmt = "0.00";
-      totalRow.getCell(5).numFmt = "0.00";
-      totalRow.getCell(6).numFmt = "0.00";
-      totalRow.eachCell((c) => {
-        c.border = verticalBorder;
-        c.font = { bold: true };
-        c.fill = {
-          type: "pattern" as const,
-          pattern: "solid",
-          fgColor: { argb: "FFE7E6E6" },
-        };
-      });
-
-      await workbook.xlsx.writeBuffer().then((buffer) => {
-        const blob = new Blob([buffer], {
-          type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        });
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement("a");
-        link.href = url;
-        link.download = `${society?.name}-${selectedTransactionHead || selectedPerson}-Ledger-${year?.year}.xlsx`;
-        link.click();
-        URL.revokeObjectURL(url);
-      });
+      await downloadWorkbook(
+        workbook,
+        `${society?.name}-${simpleLedger.title}-Ledger-${yearLabel}.xlsx`,
+      );
     } catch (error) {
       console.error("Download Error:", error);
       alert(`Error: ${(error as Error).message}`);
@@ -676,23 +751,509 @@ export default function LedgerPage() {
     );
   }
 
-  const allPersons = [
-    ...members.map((m) => ({ id: m.id, name: m.name, type: "member" })),
-    ...expensePersons.map((ep) => ({
-      id: ep.id,
-      name: ep.name,
-      type: "expense",
+  const personOptions = [
+    ...members.map((m) => ({
+      value: `${MEMBER_PREFIX}${m.id}`,
+      label: `${formatMemberOptionLabel(m)}${isFormerMember(m) ? " – former" : ""}`,
+    })),
+    ...expensePersons.map((name) => ({
+      value: `${PERSON_PREFIX}${name}`,
+      label: `${name} (expense)`,
     })),
   ];
 
-  // Remove duplicates
-  const uniquePersons = Array.from(
-    new Map(allPersons.map((p) => [p.name, p])).values(),
-  );
+  const annualDemand = settings.monthlyCharge * 12;
+  const cycleLabel =
+    BILLING_CYCLE_OPTIONS.find((c) => c.value === settings.billingCycle)
+      ?.label || "Monthly";
 
-  const totalIncome = calculateTotalIncome();
-  const totalExpense = calculateTotalExpense();
-  const netBalance = getOpeningBalance() + totalIncome - totalExpense;
+  // ---------------------------------------------------------------------
+  // Render helpers
+  // ---------------------------------------------------------------------
+
+  const renderMemberLedger = (statement: MemberStatement) => {
+    const { member } = statement;
+    const seller = members.find((m) => m.id === member.previousMemberId);
+    const buyer = members.find((m) => m.id === member.nextMemberId);
+    const period = membershipLabel(member);
+    const closingStatus = balanceStatus(statement.closingDue);
+
+    return (
+      <>
+        {(period || statement.transferredIn || statement.transferredOut) && (
+          <div className="rounded-xl border border-blue-200 bg-blue-50 p-4 mb-4 text-sm text-blue-900 space-y-1">
+            {period && (
+              <p>
+                <span className="font-semibold">{member.name}</span> is
+                charged maintenance {period}.
+              </p>
+            )}
+            {seller && member.joinDate && (
+              <p>
+                Bought the flat from{" "}
+                <button
+                  className="font-semibold underline"
+                  onClick={() => openMemberLedger(seller.id)}
+                >
+                  {seller.name}
+                </button>{" "}
+                on {formatDate(member.joinDate)}
+                {member.transferBalance === "carry"
+                  ? " and took over the seller's balance."
+                  : "; the seller settles their own balance."}
+              </p>
+            )}
+            {member.exitDate && (
+              <p>
+                {buyer ? (
+                  <>
+                    Transferred the flat to{" "}
+                    <button
+                      className="font-semibold underline"
+                      onClick={() => openMemberLedger(buyer.id)}
+                    >
+                      {buyer.name}
+                    </button>{" "}
+                    on {formatDate(member.exitDate)}.
+                  </>
+                ) : (
+                  <>Left the society on {formatDate(member.exitDate)}.</>
+                )}
+                {statement.transferredOut &&
+                  !statement.transferredOut.carry &&
+                  closingStatus !== "nil" && (
+                    <>
+                      {" "}
+                      Balance to settle with this member:{" "}
+                      <span className="font-semibold">
+                        {formatDueBalance(statement.closingDue)}
+                      </span>
+                      .
+                    </>
+                  )}
+              </p>
+            )}
+          </div>
+        )}
+
+        {statement.monthlyCharge === 0 && (
+          <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 mb-4 text-sm text-amber-800">
+            No maintenance demand is set for this member, so the ledger only
+            shows payments. Set the monthly maintenance in &quot;Maintenance
+            Demand&quot; above to see dues and advances.
+          </div>
+        )}
+
+        {/* Summary Cards */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 mb-6">
+          <div className="kpi-card p-6">
+            <h3 className="text-sm font-semibold text-gray-600 mb-2">
+              Opening Balance
+            </h3>
+            <p className={`text-2xl font-bold ${balanceClass(statement.openingDue)}`}>
+              {formatDueBalance(statement.openingDue)}
+            </p>
+            <p className="text-xs text-gray-500 mt-1">
+              {balanceStatus(statement.openingDue) === "due"
+                ? "Arrears from previous year"
+                : balanceStatus(statement.openingDue) === "advance"
+                  ? "Advance from previous year"
+                  : "Nothing brought forward"}
+            </p>
+          </div>
+          <div className="kpi-card p-6">
+            <h3 className="text-sm font-semibold text-gray-600 mb-2">
+              Demand (This Year)
+            </h3>
+            <p className="text-2xl font-bold text-slate-800">
+              {money(statement.demandTotal)}
+            </p>
+            <p className="text-xs text-gray-500 mt-1">
+              {money(statement.monthlyCharge)} / month
+              {statement.chargeIsOverride ? " (member rate)" : ""}
+            </p>
+          </div>
+          <div className="kpi-card p-6">
+            <h3 className="text-sm font-semibold text-gray-600 mb-2">
+              Paid (Actual)
+            </h3>
+            <p className="text-2xl font-bold text-blue-600">
+              {money(statement.netPaid)}
+            </p>
+            <p className="text-xs text-gray-500 mt-1">
+              {statement.reversalTotal > 0
+                ? `After ${money(statement.reversalTotal)} reversed/refunded`
+                : "Maintenance receipts"}
+            </p>
+          </div>
+          <div
+            className={`kpi-card p-6 ${
+              closingStatus === "due"
+                ? "ring-2 ring-red-200"
+                : closingStatus === "advance"
+                  ? "ring-2 ring-emerald-200"
+                  : ""
+            }`}
+          >
+            <h3 className="text-sm font-semibold text-gray-600 mb-2">
+              Closing Balance
+            </h3>
+            <p className={`text-2xl font-bold ${balanceClass(statement.closingDue)}`}>
+              {formatDueBalance(statement.closingDue)}
+            </p>
+            <p className="text-xs text-gray-500 mt-1">
+              {closingStatus === "due"
+                ? "Member owes the society"
+                : closingStatus === "advance"
+                  ? "Paid more than demand – adjusted next year"
+                  : "Fully settled"}
+            </p>
+            {statement.hasUpcomingDemand && (
+              <p className="text-xs text-gray-600 mt-1">
+                As of today:{" "}
+                <span className={`font-semibold ${balanceClass(statement.dueAsOfToday)}`}>
+                  {formatDueBalance(statement.dueAsOfToday)}
+                </span>
+              </p>
+            )}
+            {statement.transferNet !== 0 && (
+              <p className="text-xs text-gray-600 mt-1">
+                Includes {money(Math.abs(statement.transferNet))}{" "}
+                {statement.transferNet > 0 ? "taken over" : "handed over"} on
+                transfer
+              </p>
+            )}
+          </div>
+        </div>
+
+        {/* Statement Table */}
+        <div
+          id="ledger-content"
+          className="bg-white rounded-lg shadow-md overflow-hidden mb-6"
+        >
+          <div className="bg-gray-50 border-b border-gray-200 p-4">
+            <h3 className="text-xl font-bold text-gray-900">
+              Maintenance Ledger – {member.name}
+            </h3>
+            <p className="text-sm text-gray-600">
+              {[formatMemberLocation(member), `FY ${yearLabel}`]
+                .filter(Boolean)
+                .join(" · ")}
+            </p>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-175">
+              <thead className="bg-gray-100 border-b border-gray-200">
+                <tr>
+                  <th className="px-4 py-3 text-left text-sm font-semibold text-gray-900">
+                    Date
+                  </th>
+                  <th className="px-4 py-3 text-left text-sm font-semibold text-gray-900">
+                    Particulars
+                  </th>
+                  <th className="px-4 py-3 text-left text-sm font-semibold text-gray-900">
+                    Receipt
+                  </th>
+                  <th className="px-4 py-3 text-right text-sm font-semibold text-gray-900">
+                    Demand (₹)
+                  </th>
+                  <th className="px-4 py-3 text-right text-sm font-semibold text-gray-900">
+                    Paid (₹)
+                  </th>
+                  <th className="px-4 py-3 text-right text-sm font-semibold text-gray-900">
+                    Balance
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr className="border-b border-gray-200 bg-slate-50">
+                  <td className="px-4 py-3 text-sm text-gray-500">—</td>
+                  <td className="px-4 py-3 text-sm font-medium text-gray-900">
+                    Opening balance brought forward
+                  </td>
+                  <td className="px-4 py-3 text-sm text-gray-500">—</td>
+                  <td className="px-4 py-3 text-sm text-right text-gray-500">—</td>
+                  <td className="px-4 py-3 text-sm text-right text-gray-500">—</td>
+                  <td
+                    className={`px-4 py-3 text-sm text-right font-bold ${balanceClass(statement.openingDue)}`}
+                  >
+                    {formatDueBalance(statement.openingDue)}
+                  </td>
+                </tr>
+                {statement.rows.map((row) => (
+                  <tr
+                    key={row.key}
+                    className={`border-b border-gray-200 hover:bg-gray-50 ${
+                      row.upcoming ? "text-gray-400" : ""
+                    } ${
+                      row.kind === "transfer-in" || row.kind === "transfer-out"
+                        ? "bg-violet-50"
+                        : ""
+                    }`}
+                  >
+                    <td className="px-4 py-3 text-sm">
+                      {row.date === null ? "—" : formatDate(row.date)}
+                    </td>
+                    <td className="px-4 py-3 text-sm">
+                      {row.particulars}
+                      {row.upcoming && (
+                        <span className="ml-2 rounded bg-gray-100 px-1.5 py-0.5 text-xs text-gray-500">
+                          upcoming
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 text-sm">
+                      {row.receiptNumber || "—"}
+                    </td>
+                    <td className="px-4 py-3 text-sm text-right font-medium">
+                      {row.debit ? (
+                        <span className={row.upcoming ? "" : "text-slate-800"}>
+                          {money(row.debit)}
+                        </span>
+                      ) : (
+                        <span className="text-gray-400">—</span>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 text-sm text-right font-medium">
+                      {row.credit ? (
+                        <span className="text-green-600">{money(row.credit)}</span>
+                      ) : (
+                        <span className="text-gray-400">—</span>
+                      )}
+                    </td>
+                    <td
+                      className={`px-4 py-3 text-sm text-right font-bold ${
+                        row.upcoming ? "" : balanceClass(row.balance)
+                      }`}
+                    >
+                      {formatDueBalance(row.balance)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+              <tfoot className="bg-gray-50 border-t-2 border-gray-200 font-bold">
+                <tr>
+                  <td colSpan={3} className="px-4 py-3 text-sm">
+                    TOTAL / CLOSING BALANCE
+                  </td>
+                  <td className="px-4 py-3 text-sm text-right text-slate-800">
+                    {money(statement.debitTotal)}
+                  </td>
+                  <td className="px-4 py-3 text-sm text-right text-green-600">
+                    {money(statement.creditTotal)}
+                  </td>
+                  <td
+                    className={`px-4 py-3 text-sm text-right ${balanceClass(statement.closingDue)}`}
+                  >
+                    {formatDueBalance(statement.closingDue)}
+                  </td>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        </div>
+
+        {statement.otherEntries.length > 0 && (
+          <div className="surface-card p-4 sm:p-6 mb-6">
+            <h3 className="text-lg font-bold text-gray-900 mb-1">
+              Other entries for {member.name}
+            </h3>
+            <p className="text-sm text-gray-600 mb-3">
+              Not adjusted against maintenance (e.g. transfer fee, donation).
+            </p>
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <tbody>
+                  {statement.otherEntries.map((t) => (
+                    <tr key={t.id} className="border-b border-gray-100">
+                      <td className="py-2 pr-4">{formatDate(t.date)}</td>
+                      <td className="py-2 pr-4">
+                        {t.transactionType === "income"
+                          ? `Received – ${t.incomeType || "Income"}`
+                          : `Paid – ${t.expenseType || "Expense"}`}
+                      </td>
+                      <td className="py-2 pr-4">{t.receiptNumber || "—"}</td>
+                      <td
+                        className={`py-2 text-right font-medium ${
+                          t.transactionType === "income"
+                            ? "text-green-600"
+                            : "text-red-600"
+                        }`}
+                      >
+                        {money(t.amount)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </>
+    );
+  };
+
+  const renderSimpleLedger = (ledger: NonNullable<typeof simpleLedger>) => {
+    let running = ledger.opening;
+    const totalIncome = ledger.transactions
+      .filter((t) => t.transactionType === "income")
+      .reduce((sum, t) => sum + signedAmount(t), 0);
+    const totalExpense = ledger.transactions
+      .filter((t) => t.transactionType === "expense")
+      .reduce((sum, t) => sum + t.amount, 0);
+    const netBalance = ledger.opening + totalIncome - totalExpense;
+
+    return (
+      <>
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 mb-6">
+          <div className="kpi-card p-6">
+            <h3 className="text-sm font-semibold text-gray-600 mb-2">
+              Opening Balance
+            </h3>
+            <p className="text-3xl font-bold text-gray-600">
+              {money(ledger.opening)}
+            </p>
+          </div>
+          <div className="kpi-card p-6">
+            <h3 className="text-sm font-semibold text-gray-600 mb-2">
+              Total Income
+            </h3>
+            <p className="text-3xl font-bold text-green-600">
+              {money(totalIncome)}
+            </p>
+          </div>
+          <div className="kpi-card p-6">
+            <h3 className="text-sm font-semibold text-gray-600 mb-2">
+              Total Expense
+            </h3>
+            <p className="text-3xl font-bold text-red-600">
+              {money(totalExpense)}
+            </p>
+          </div>
+          <div className="kpi-card p-6">
+            <h3 className="text-sm font-semibold text-gray-600 mb-2">
+              Net Balance
+            </h3>
+            <p
+              className={`text-3xl font-bold ${
+                netBalance >= 0 ? "text-blue-600" : "text-red-600"
+              }`}
+            >
+              {money(netBalance)}
+            </p>
+          </div>
+        </div>
+
+        <div
+          id="ledger-content"
+          className="bg-white rounded-lg shadow-md overflow-hidden mb-6"
+        >
+          <div className="bg-gray-50 border-b border-gray-200 p-4">
+            <h3 className="text-xl font-bold text-gray-900">
+              Ledger - {ledger.title}
+            </h3>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-175">
+              <thead className="bg-gray-100 border-b border-gray-200">
+                <tr>
+                  <th className="px-6 py-3 text-left text-sm font-semibold text-gray-900">
+                    Date
+                  </th>
+                  <th className="px-6 py-3 text-left text-sm font-semibold text-gray-900">
+                    Details
+                  </th>
+                  <th className="px-6 py-3 text-right text-sm font-semibold text-gray-900">
+                    Income (₹)
+                  </th>
+                  <th className="px-6 py-3 text-right text-sm font-semibold text-gray-900">
+                    Expense (₹)
+                  </th>
+                  <th className="px-6 py-3 text-right text-sm font-semibold text-gray-900">
+                    Balance (₹)
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {ledger.opening !== 0 && (
+                  <tr className="border-b border-gray-200 bg-slate-50">
+                    <td className="px-6 py-3 text-sm text-gray-500">—</td>
+                    <td className="px-6 py-3 text-sm font-medium text-gray-900">
+                      Opening balance
+                    </td>
+                    <td className="px-6 py-3 text-sm text-right text-gray-500">—</td>
+                    <td className="px-6 py-3 text-sm text-right text-gray-500">—</td>
+                    <td className="px-6 py-3 text-sm text-right font-bold text-blue-600">
+                      {money(ledger.opening)}
+                    </td>
+                  </tr>
+                )}
+                {ledger.transactions.map((transaction) => {
+                  running += signedAmount(transaction);
+                  return (
+                    <tr
+                      key={transaction.id}
+                      className="border-b border-gray-200 hover:bg-gray-50"
+                    >
+                      <td className="px-6 py-3 text-sm text-gray-900">
+                        {formatDate(transaction.date)}
+                      </td>
+                      <td className="px-6 py-3 text-sm text-gray-900">
+                        {transaction.transactionType === "income"
+                          ? `Income from ${transaction.memberName}`
+                          : `Expense: ${transaction.reason || transaction.expenseType || ""}`}
+                      </td>
+                      <td className="px-6 py-3 text-sm text-right font-medium">
+                        {transaction.transactionType === "income" ? (
+                          <span className="text-green-600">
+                            {money(signedAmount(transaction))}
+                          </span>
+                        ) : (
+                          <span className="text-gray-500">-</span>
+                        )}
+                      </td>
+                      <td className="px-6 py-3 text-sm text-right font-medium">
+                        {transaction.transactionType === "expense" ? (
+                          <span className="text-red-600">
+                            {money(transaction.amount)}
+                          </span>
+                        ) : (
+                          <span className="text-gray-500">-</span>
+                        )}
+                      </td>
+                      <td className="px-6 py-3 text-sm text-right font-bold text-blue-600">
+                        {money(running)}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+              <tfoot className="bg-gray-50 border-t-2 border-gray-200 font-bold">
+                <tr>
+                  <td colSpan={2} className="px-6 py-3 text-sm">
+                    TOTAL
+                  </td>
+                  <td className="px-6 py-3 text-sm text-right text-green-600">
+                    {money(totalIncome)}
+                  </td>
+                  <td className="px-6 py-3 text-sm text-right text-red-600">
+                    {money(totalExpense)}
+                  </td>
+                  <td className="px-6 py-3 text-sm text-right text-blue-600">
+                    {money(netBalance)}
+                  </td>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        </div>
+      </>
+    );
+  };
+
+  const hasResults = selectedStatement
+    ? true
+    : !!simpleLedger && simpleLedger.transactions.length > 0;
 
   return (
     <ProtectedRoute>
@@ -728,7 +1289,145 @@ export default function LedgerPage() {
             <p className="text-gray-600 mb-1 wrap-break-word">
               Address: {society?.address}
             </p>
-            <p className="text-gray-600">Financial Year: {year?.year}</p>
+            <p className="text-gray-600">Financial Year: {yearLabel}</p>
+          </div>
+
+          {/* Maintenance Demand Settings */}
+          <div className="surface-card p-4 sm:p-6 mb-6">
+            <div className="flex flex-wrap items-start justify-between gap-3 mb-3">
+              <div>
+                <h3 className="text-xl font-bold text-gray-900">
+                  Maintenance Demand
+                </h3>
+                <p className="text-sm text-gray-600">
+                  What each flat is charged in FY {yearLabel}. Dues and
+                  advances are worked out against this.
+                </p>
+              </div>
+              {!editingSettings && (
+                <button
+                  onClick={startEditSettings}
+                  className="px-3 py-1.5 btn-primary text-white rounded-md font-medium text-sm"
+                >
+                  {settings.monthlyCharge ? "Edit" : "Set Demand"}
+                </button>
+              )}
+            </div>
+
+            {editingSettings ? (
+              <div className="flex flex-col sm:flex-row gap-3 sm:items-end">
+                <div className="flex-1">
+                  <label className="block text-sm font-semibold text-gray-700 mb-1">
+                    Maintenance per flat per month (₹)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    value={settingsForm.monthlyCharge}
+                    onChange={(e) =>
+                      setSettingsForm({
+                        ...settingsForm,
+                        monthlyCharge: e.target.value,
+                      })
+                    }
+                    className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    placeholder="e.g. 1000"
+                    autoFocus
+                  />
+                </div>
+                <div className="sm:w-48">
+                  <label className="block text-sm font-semibold text-gray-700 mb-1">
+                    Billed
+                  </label>
+                  <select
+                    value={settingsForm.billingCycle}
+                    onChange={(e) =>
+                      setSettingsForm({
+                        ...settingsForm,
+                        billingCycle: e.target.value as BillingCycle,
+                      })
+                    }
+                    className="w-full px-3 py-2 border border-gray-300 rounded-md"
+                  >
+                    {BILLING_CYCLE_OPTIONS.map((c) => (
+                      <option key={c.value} value={c.value}>
+                        {c.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="flex gap-2">
+                  <button
+                    onClick={handleSaveSettings}
+                    disabled={saving}
+                    className="px-4 py-2 btn-success text-white rounded-md font-medium text-sm disabled:opacity-50"
+                  >
+                    Save
+                  </button>
+                  <button
+                    onClick={() => setEditingSettings(false)}
+                    className="px-4 py-2 btn-neutral rounded-md font-medium text-sm"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            ) : settings.monthlyCharge ? (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="surface-card-soft p-3">
+                  <p className="text-xs text-gray-500">Per flat per month</p>
+                  <p className="text-lg font-bold text-gray-900">
+                    {money(settings.monthlyCharge)}
+                  </p>
+                </div>
+                <div className="surface-card-soft p-3">
+                  <p className="text-xs text-gray-500">Bill raised</p>
+                  <p className="text-lg font-bold text-gray-900">
+                    {cycleLabel} ·{" "}
+                    {money(
+                      settings.monthlyCharge * cycleMonths(settings.billingCycle),
+                    )}
+                  </p>
+                </div>
+                <div className="surface-card-soft p-3">
+                  <p className="text-xs text-gray-500">Per flat per year</p>
+                  <p className="text-lg font-bold text-gray-900">
+                    {money(annualDemand)}
+                  </p>
+                </div>
+              </div>
+            ) : (
+              <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">
+                Not set yet. Until it is set, member ledgers only show what
+                was paid, not what is due or paid in advance.
+              </p>
+            )}
+
+            <p className="text-xs text-gray-500 mt-3">
+              Counted as maintenance paid: {MAINTENANCE_INCOME_TYPES.join(", ")}.
+              An &quot;{ADVANCE_REFUND_EXPENSE_TYPE}&quot; expense with the
+              member&apos;s name in its notes is treated as a refund of their
+              advance. Flats with a different rate can be set per member
+              below.
+            </p>
+
+            {previousYear && (
+              <div className="mt-4 flex flex-col sm:flex-row sm:items-center gap-2 border-t border-gray-200 pt-4">
+                <p className="text-sm text-gray-700 flex-1">
+                  Bring each member&apos;s closing balance of FY{" "}
+                  {previousYear.year} in as this year&apos;s opening balance
+                  (arrears or advance).
+                </p>
+                <button
+                  onClick={handleCarryForward}
+                  disabled={saving}
+                  className="px-4 py-2 btn-primary text-white rounded-md font-medium text-sm disabled:opacity-50"
+                >
+                  Carry Forward from FY {previousYear.year}
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Filter and Fetch Section */}
@@ -742,19 +1441,15 @@ export default function LedgerPage() {
                 </label>
                 <SearchableSelect
                   value={selectedTransactionHead}
-                  onChange={(value) => {
-                    setSelectedTransactionHead(value);
-                    setSelectedPerson("");
-                  }}
-                  options={transactionHeadOptions(getUniqueTransactionHeads())}
+                  onChange={selectHead}
+                  options={transactionHeadOptions(transactionHeads)}
                   placeholder="-- Select transaction head --"
                   searchPlaceholder="Search transaction heads..."
                   emptyText="No transaction heads found"
                 />
               </div>
 
-              {/* OR Divider */}
-              {getUniqueTransactionHeads().length > 0 && (
+              {transactionHeads.length > 0 && (
                 <div className="flex items-center gap-4">
                   <div className="flex-1 border-t border-gray-300"></div>
                   <span className="text-sm text-gray-500">OR</span>
@@ -765,20 +1460,14 @@ export default function LedgerPage() {
               {/* Person Filter */}
               <div>
                 <label className="block text-sm font-semibold text-gray-700 mb-2">
-                  Person
+                  Member / Person
                 </label>
                 <SearchableSelect
                   value={selectedPerson}
-                  onChange={(value) => {
-                    setSelectedPerson(value);
-                    setSelectedTransactionHead("");
-                  }}
-                  options={uniquePersons.map((person) => ({
-                    value: person.name,
-                    label: person.name,
-                  }))}
-                  placeholder="-- Select a person --"
-                  searchPlaceholder="Search people..."
+                  onChange={selectPerson}
+                  options={personOptions}
+                  placeholder="-- Select a member or person --"
+                  searchPlaceholder="Search by name or flat..."
                   emptyText="No people found"
                 />
               </div>
@@ -790,64 +1479,171 @@ export default function LedgerPage() {
                 Fetch Ledger
               </button>
 
-              {/* Opening Balance Section */}
-              {selectedPerson && !selectedTransactionHead && (
+              {/* Member opening balance + rate */}
+              {selectedMember && selectedStatement && (
                 <div className="surface-card-soft p-4">
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <p className="text-sm font-semibold text-gray-700 mb-2">
-                        Opening Balance for {selectedPerson}
-                      </p>
-                      {editingOpeningBalance === selectedPerson ? (
-                        <div className="flex flex-col sm:flex-row gap-2">
-                          <input
-                            type="number"
-                            step="0.01"
-                            value={tempOpeningBalance}
-                            onChange={(e) =>
-                              setTempOpeningBalance(e.target.value)
-                            }
-                            className="flex-1 px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
-                            placeholder="Enter amount"
-                            autoFocus
-                          />
-                          <button
-                            onClick={handleSaveOpeningBalance}
-                            className="px-4 py-2 btn-success text-white rounded-md font-medium text-sm transition-colors"
-                          >
-                            Save
-                          </button>
-                          <button
-                            onClick={() => setEditingOpeningBalance(null)}
-                            className="px-4 py-2 btn-neutral rounded-md font-medium text-sm transition-colors"
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      ) : (
-                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                          <p className="text-2xl font-bold text-blue-600">
-                            ₹{getOpeningBalance().toFixed(2)}
-                          </p>
-                          <button
-                            onClick={() =>
-                              handleEditOpeningBalance(selectedPerson)
-                            }
-                            className="px-3 py-1 btn-primary text-white rounded-md font-medium text-sm transition-colors"
-                          >
-                            Edit
-                          </button>
-                        </div>
-                      )}
-                      <p className="text-xs text-gray-600 mt-2">
-                        {getOpeningBalance() > 0
-                          ? "Positive: Amount owed to member"
-                          : getOpeningBalance() < 0
-                            ? "Negative: Member owes amount"
-                            : "Zero: No opening balance"}
-                      </p>
+                  <p className="text-sm font-semibold text-gray-700 mb-2">
+                    Opening balance &amp; rate for {selectedMember.name}
+                  </p>
+                  {editingDues ? (
+                    <div className="flex flex-col gap-3">
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          value={duesForm.openingAmount}
+                          onChange={(e) =>
+                            setDuesForm({
+                              ...duesForm,
+                              openingAmount: e.target.value,
+                            })
+                          }
+                          className="flex-1 px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
+                          placeholder="Opening amount (0 if none)"
+                          autoFocus
+                        />
+                        <select
+                          value={duesForm.openingType}
+                          onChange={(e) =>
+                            setDuesForm({
+                              ...duesForm,
+                              openingType: e.target.value as
+                                | "arrears"
+                                | "advance",
+                            })
+                          }
+                          className="sm:w-72 px-3 py-2 border border-gray-300 rounded-md"
+                        >
+                          <option value="arrears">
+                            Arrears – member owes the society
+                          </option>
+                          <option value="advance">
+                            Advance – member paid extra
+                          </option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-gray-600 mb-1">
+                          Monthly maintenance for this member (leave empty to
+                          use {money(settings.monthlyCharge)})
+                        </label>
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          value={duesForm.monthlyCharge}
+                          onChange={(e) =>
+                            setDuesForm({
+                              ...duesForm,
+                              monthlyCharge: e.target.value,
+                            })
+                          }
+                          className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
+                          placeholder={`Default ${money(settings.monthlyCharge)}`}
+                        />
+                      </div>
+                      <div className="flex gap-2">
+                        <button
+                          onClick={handleSaveDues}
+                          disabled={saving}
+                          className="px-4 py-2 btn-success text-white rounded-md font-medium text-sm disabled:opacity-50"
+                        >
+                          Save
+                        </button>
+                        <button
+                          onClick={() => setEditingDues(false)}
+                          className="px-4 py-2 btn-neutral rounded-md font-medium text-sm"
+                        >
+                          Cancel
+                        </button>
+                      </div>
                     </div>
-                  </div>
+                  ) : (
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div>
+                        <p
+                          className={`text-2xl font-bold ${balanceClass(selectedStatement.openingDue)}`}
+                        >
+                          {formatDueBalance(selectedStatement.openingDue)}
+                        </p>
+                        <p className="text-xs text-gray-600 mt-1">
+                          {balanceStatus(selectedStatement.openingDue) === "due"
+                            ? "Arrears: member owes from last year"
+                            : balanceStatus(selectedStatement.openingDue) ===
+                                "advance"
+                              ? "Advance: member paid extra last year"
+                              : "No opening balance"}
+                          {selectedStatement.openingIsLegacy
+                            ? " (from the old opening balance; save to confirm)"
+                            : ""}
+                          {" · "}
+                          {money(selectedStatement.monthlyCharge)} / month
+                          {selectedStatement.chargeIsOverride
+                            ? " (member rate)"
+                            : ""}
+                        </p>
+                      </div>
+                      <button
+                        onClick={startEditDues}
+                        className="px-3 py-1 btn-primary text-white rounded-md font-medium text-sm transition-colors"
+                      >
+                        Edit
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Non-member opening balance */}
+              {selectedOtherName && (
+                <div className="surface-card-soft p-4">
+                  <p className="text-sm font-semibold text-gray-700 mb-2">
+                    Opening Balance for {selectedOtherName}
+                  </p>
+                  {editingOpeningBalance ? (
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="number"
+                        step="0.01"
+                        value={tempOpeningBalance}
+                        onChange={(e) => setTempOpeningBalance(e.target.value)}
+                        className="flex-1 px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        placeholder="Enter amount"
+                        autoFocus
+                      />
+                      <button
+                        onClick={handleSaveOtherOpening}
+                        disabled={saving}
+                        className="px-4 py-2 btn-success text-white rounded-md font-medium text-sm transition-colors disabled:opacity-50"
+                      >
+                        Save
+                      </button>
+                      <button
+                        onClick={() => setEditingOpeningBalance(false)}
+                        className="px-4 py-2 btn-neutral rounded-md font-medium text-sm transition-colors"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <p className="text-2xl font-bold text-blue-600">
+                        {money(otherOpeningBalance(selectedOtherName))}
+                      </p>
+                      <button
+                        onClick={() => {
+                          setTempOpeningBalance(
+                            String(otherOpeningBalance(selectedOtherName)),
+                          );
+                          setEditingOpeningBalance(true);
+                        }}
+                        className="px-3 py-1 btn-primary text-white rounded-md font-medium text-sm transition-colors"
+                      >
+                        Edit
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -861,183 +1657,145 @@ export default function LedgerPage() {
           </div>
 
           {/* Ledger Results */}
-          {fetched && (
-            <>
-              {filteredTransactions.length === 0 ? (
-                <div className="bg-yellow-50 border border-yellow-200 rounded-lg p-6 mb-6">
-                  <p className="text-yellow-800 text-center">
-                    No transactions found for {selectedPerson}
-                  </p>
-                </div>
-              ) : (
-                <>
-                  {/* Summary Cards */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 mb-6">
-                    <div className="kpi-card p-6">
-                      <h3 className="text-sm font-semibold text-gray-600 mb-2">
-                        Opening Balance
-                      </h3>
-                      <p
-                        className={`text-3xl font-bold ${
-                          getOpeningBalance() > 0
-                            ? "text-purple-600"
-                            : getOpeningBalance() < 0
-                              ? "text-orange-600"
-                              : "text-gray-600"
-                        }`}
+          <div ref={resultsRef}>
+            {fetched && (
+              <>
+                {!hasResults ? (
+                  <div className="bg-yellow-50 border border-yellow-200 rounded-lg p-6 mb-6">
+                    <p className="text-yellow-800 text-center">
+                      No transactions found for{" "}
+                      {selectedTransactionHead || selectedOtherName}
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    {selectedStatement
+                      ? renderMemberLedger(selectedStatement)
+                      : simpleLedger && renderSimpleLedger(simpleLedger)}
+
+                    <div className="flex justify-center gap-4 mb-8">
+                      <button
+                        onClick={downloadExcel}
+                        className="px-6 py-2.5 btn-success text-white rounded-md font-semibold transition-colors flex items-center justify-center gap-2 text-sm"
                       >
-                        ₹{getOpeningBalance().toFixed(2)}
-                      </p>
+                        📊 Download Excel
+                      </button>
                     </div>
-                    <div className="kpi-card p-6">
-                      <h3 className="text-sm font-semibold text-gray-600 mb-2">
-                        Total Income
-                      </h3>
-                      <p className="text-3xl font-bold text-green-600">
-                        ₹{totalIncome.toFixed(2)}
-                      </p>
-                    </div>
-                    <div className="kpi-card p-6">
-                      <h3 className="text-sm font-semibold text-gray-600 mb-2">
-                        Total Expense
-                      </h3>
-                      <p className="text-3xl font-bold text-red-600">
-                        ₹{totalExpense.toFixed(2)}
-                      </p>
-                    </div>
-                    <div className="kpi-card p-6">
-                      <h3 className="text-sm font-semibold text-gray-600 mb-2">
-                        Net Balance
-                      </h3>
-                      <p
-                        className={`text-3xl font-bold ${
-                          netBalance >= 0 ? "text-blue-600" : "text-red-600"
-                        }`}
-                      >
-                        ₹{netBalance.toFixed(2)}
-                      </p>
-                    </div>
-                  </div>
+                  </>
+                )}
+              </>
+            )}
+          </div>
 
-                  {/* Ledger Table */}
-                  <div
-                    id="ledger-content"
-                    className="bg-white rounded-lg shadow-md overflow-hidden mb-6"
-                  >
-                    <div className="bg-gray-50 border-b border-gray-200 p-4">
-                      <h3 className="text-xl font-bold text-gray-900">
-                        Ledger{" "}
-                        {selectedTransactionHead
-                          ? `- ${selectedTransactionHead}`
-                          : `- ${selectedPerson}`}
-                      </h3>
-                    </div>
-                    <div className="overflow-x-auto">
-                      <table className="w-full min-w-175">
-                        <thead className="bg-gray-100 border-b border-gray-200">
-                          <tr>
-                            <th className="px-6 py-3 text-left text-sm font-semibold text-gray-900">
-                              Date
-                            </th>
-                            <th className="px-6 py-3 text-left text-sm font-semibold text-gray-900">
-                              Details
-                            </th>
-                            <th className="px-6 py-3 text-right text-sm font-semibold text-gray-900">
-                              Income (₹)
-                            </th>
-                            <th className="px-6 py-3 text-right text-sm font-semibold text-gray-900">
-                              Expense (₹)
-                            </th>
-                            <th className="px-6 py-3 text-right text-sm font-semibold text-gray-900">
-                              Balance (₹)
-                            </th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {filteredTransactions.map((transaction, index) => {
-                            let balance = 0;
-                            for (let i = 0; i <= index; i++) {
-                              if (
-                                filteredTransactions[i].transactionType ===
-                                "income"
-                              ) {
-                                balance += filteredTransactions[i].amount;
-                              } else {
-                                balance -= filteredTransactions[i].amount;
-                              }
-                            }
-
-                            return (
-                              <tr
-                                key={transaction.id}
-                                className="border-b border-gray-200 hover:bg-gray-50"
-                              >
-                                <td className="px-6 py-3 text-sm text-gray-900">
-                                  {formatDate(transaction.date)}
-                                </td>
-                                <td className="px-6 py-3 text-sm text-gray-900">
-                                  {transaction.transactionType === "income"
-                                    ? `Income from ${transaction.memberName}`
-                                    : `Expense: ${transaction.reason}`}
-                                </td>
-                                <td className="px-6 py-3 text-sm text-right font-medium">
-                                  {transaction.transactionType === "income" ? (
-                                    <span className="text-green-600">
-                                      ₹{transaction.amount.toFixed(2)}
-                                    </span>
-                                  ) : (
-                                    <span className="text-gray-500">-</span>
-                                  )}
-                                </td>
-                                <td className="px-6 py-3 text-sm text-right font-medium">
-                                  {transaction.transactionType === "expense" ? (
-                                    <span className="text-red-600">
-                                      ₹{transaction.amount.toFixed(2)}
-                                    </span>
-                                  ) : (
-                                    <span className="text-gray-500">-</span>
-                                  )}
-                                </td>
-                                <td className="px-6 py-3 text-sm text-right font-bold text-blue-600">
-                                  ₹{balance.toFixed(2)}
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                        <tfoot className="bg-gray-50 border-t-2 border-gray-200 font-bold">
-                          <tr>
-                            <td colSpan={2} className="px-6 py-3 text-sm">
-                              TOTAL
-                            </td>
-                            <td className="px-6 py-3 text-sm text-right text-green-600">
-                              ₹{totalIncome.toFixed(2)}
-                            </td>
-                            <td className="px-6 py-3 text-sm text-right text-red-600">
-                              ₹{totalExpense.toFixed(2)}
-                            </td>
-                            <td className="px-6 py-3 text-sm text-right text-blue-600">
-                              ₹{netBalance.toFixed(2)}
-                            </td>
-                          </tr>
-                        </tfoot>
-                      </table>
-                    </div>
-                  </div>
-
-                  {/* Download Button */}
-                  <div className="flex justify-center gap-4">
-                    <button
-                      onClick={downloadExcel}
-                      className="px-6 py-2.5 btn-success text-white rounded-md font-semibold transition-colors flex items-center justify-center gap-2 text-sm"
-                    >
-                      📊 Download Excel
-                    </button>
-                  </div>
-                </>
-              )}
-            </>
-          )}
+          {/* Member-wise Demand vs Collection */}
+          <div className="surface-card overflow-hidden mb-6">
+            <div className="p-4 sm:p-6 border-b border-gray-200">
+              <h3 className="text-xl font-bold text-gray-900">
+                Member-wise Demand vs Collection
+              </h3>
+              <p className="text-sm text-gray-600">
+                FY {yearLabel}. Click a member to open their ledger. When a
+                flat changed hands, each owner is listed for their own months.
+              </p>
+            </div>
+            {summaryStatements.length === 0 ? (
+              <p className="p-6 text-sm text-gray-500">No members yet.</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-175 text-sm">
+                  <thead className="bg-gray-100 border-b border-gray-200">
+                    <tr>
+                      <th className="px-4 py-3 text-left font-semibold text-gray-900">
+                        Flat
+                      </th>
+                      <th className="px-4 py-3 text-left font-semibold text-gray-900">
+                        Member
+                      </th>
+                      <th className="px-4 py-3 text-right font-semibold text-gray-900">
+                        Opening
+                      </th>
+                      <th className="px-4 py-3 text-right font-semibold text-gray-900">
+                        Demand
+                      </th>
+                      <th className="px-4 py-3 text-right font-semibold text-gray-900">
+                        Paid
+                      </th>
+                      <th className="px-4 py-3 text-right font-semibold text-gray-900">
+                        Closing
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {summaryStatements.map((s) => {
+                      const period = membershipLabel(s.member);
+                      const isSelected = selectedMember?.id === s.member.id;
+                      return (
+                        <tr
+                          key={s.member.id}
+                          onClick={() => openMemberLedger(s.member.id)}
+                          className={`border-b border-gray-200 cursor-pointer hover:bg-blue-50 ${
+                            isSelected ? "bg-blue-50" : ""
+                          }`}
+                        >
+                          <td className="px-4 py-3 text-gray-700 whitespace-nowrap">
+                            {formatMemberLocation(s.member) || "—"}
+                          </td>
+                          <td className="px-4 py-3">
+                            <span className="font-medium text-gray-900">
+                              {s.member.name}
+                            </span>
+                            {period && (
+                              <span className="block text-xs text-gray-500">
+                                {period}
+                                {isFormerMember(s.member) ? " · former" : ""}
+                              </span>
+                            )}
+                          </td>
+                          <td
+                            className={`px-4 py-3 text-right whitespace-nowrap ${balanceClass(s.openingDue)}`}
+                          >
+                            {formatDueBalance(s.openingDue)}
+                          </td>
+                          <td className="px-4 py-3 text-right whitespace-nowrap text-slate-800">
+                            {money(s.demandTotal)}
+                          </td>
+                          <td className="px-4 py-3 text-right whitespace-nowrap text-blue-600">
+                            {money(s.netPaid)}
+                          </td>
+                          <td
+                            className={`px-4 py-3 text-right whitespace-nowrap font-semibold ${balanceClass(s.closingDue)}`}
+                          >
+                            {formatDueBalance(s.closingDue)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                  <tfoot className="bg-gray-50 border-t-2 border-gray-200 font-bold">
+                    <tr>
+                      <td className="px-4 py-3" colSpan={3}>
+                        TOTAL
+                      </td>
+                      <td className="px-4 py-3 text-right text-slate-800 whitespace-nowrap">
+                        {money(summaryTotals.demand)}
+                      </td>
+                      <td className="px-4 py-3 text-right text-blue-600 whitespace-nowrap">
+                        {money(summaryTotals.paid)}
+                      </td>
+                      <td className="px-4 py-3 text-right whitespace-nowrap">
+                        <span className="block text-red-600">
+                          {money(summaryTotals.due)} Due
+                        </span>
+                        <span className="block text-emerald-600">
+                          {money(summaryTotals.advance)} Advance
+                        </span>
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            )}
+          </div>
         </main>
       </div>
     </ProtectedRoute>

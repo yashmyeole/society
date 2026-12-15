@@ -1,256 +1,60 @@
-# Opening Balance Feature for Ledger - Implementation Guide
+# Maintenance Dues: Demand vs Actual, Opening Balances and Flat Transfers
 
-## Overview
+Logic: `src/lib/memberDues.ts` · Excel: `src/lib/ledgerExcel.ts` · UI: Ledger page and Members page.
 
-The opening balance feature allows you to set an initial balance for each member or expense person at the start of a financial year. This is crucial for accurate ledger calculations when there are dues from previous years or overpayments that need to carry forward.
-
-## What is Opening Balance?
-
-### Positive Opening Balance (+)
-
-- **Meaning**: Amount is owed TO the member
-- **Example**: If a member paid ₹2000 extra last year, set opening balance as +2000
-- **Impact**: The ledger starts with ₹2000 credit to the member
-- **During Year**: Any income collected reduces this amount first before creating new credit
-
-### Negative Opening Balance (-)
-
-- **Meaning**: Member owes this amount
-- **Example**: If a member owed ₹1500 last year, set opening balance as -1500
-- **Impact**: The ledger starts with ₹1500 due from the member
-- **During Year**: Any payments received reduce this amount first before creating new credit
-
-### Zero Opening Balance (0)
-
-- No dues or overpayments from previous year
-- Ledger starts fresh for the financial year
-
-## How to Use
-
-### Setting Opening Balance
-
-1. **Navigate to Ledger Section**
-   - Go to Society → Financial Year → Ledger
-
-2. **Select a Person**
-   - Choose the member or expense person from the dropdown
-
-3. **View Opening Balance Section**
-   - A blue section appears showing current opening balance
-   - Click "Edit" button
-
-4. **Enter the Amount**
-   - Enter positive or negative amount (use minus sign for negative)
-   - Examples:
-     - `+1000` or just `1000` → Member paid extra last year
-     - `-1500` → Member owes from last year
-     - `0` → No opening balance
-
-5. **Save**
-   - Click "Save" button
-   - Opening balance is saved to database
-
-6. **Cancel**
-   - Click "Cancel" to discard changes without saving
-
-## Balance Calculation Logic
-
-### Formula
+## How a member's balance is worked out
 
 ```
-Ledger Balance for a Transaction =
-    Opening Balance
-    + Sum of all Income transactions
-    - Sum of all Expense transactions
+Closing balance = Opening balance + Maintenance demand − Maintenance paid
 ```
 
-### Example Scenario
+| Balance  | Meaning                                              | Shown as          |
+| -------- | ---------------------------------------------------- | ----------------- |
+| positive | member owes the society (arrears)                    | `₹500.00 Due`     |
+| negative | member paid more than the demand (credit / advance)  | `₹140.00 Advance` |
+| zero     | settled                                              | `Nil`             |
 
-**Person: Member A**
+Example: monthly maintenance ₹1,000 → demand ₹12,000 for the year. The member paid ₹12,140 → closing **₹140.00 Advance**, which is brought forward as next year's opening advance.
 
-| Item                           | Amount | Running Balance                          |
-| ------------------------------ | ------ | ---------------------------------------- |
-| **Opening Balance**            | -      | **₹500** (positive - overpaid last year) |
-| Transaction 1: Income Received | +₹1000 | ₹1500                                    |
-| Transaction 2: Expense Bill    | -₹200  | ₹1300                                    |
-| Transaction 3: Income Received | +₹500  | ₹1800                                    |
-| **TOTAL**                      | +₹1300 | **₹1800** (₹500 opening + ₹1300 net)     |
+## Demand
 
-### Example with Negative Opening Balance
+Set on the Ledger page under **Maintenance Demand**: the amount per flat per month and how often the bill is raised (monthly / quarterly / half-yearly / yearly). The financial year runs 1 April – 31 March, taken from the year's label (`2025-2026`, `2025-26`).
 
-**Person: Vendor B**
+A flat with a different rate gets its own monthly charge in the member's **Opening balance & rate** box.
 
-| Item                           | Amount | Running Balance                                 |
-| ------------------------------ | ------ | ----------------------------------------------- |
-| **Opening Balance**            | -      | **-₹2000** (owes from last year)                |
-| Transaction 1: Expense Payment | -₹2000 | -₹4000                                          |
-| Transaction 2: Expense Payment | -₹1500 | -₹5500                                          |
-| **TOTAL**                      | -₹3500 | **-₹5500** (₹2000 opening + ₹3500 net expenses) |
+## Actual (paid)
 
-## Data Storage
+Income entries of the member (matched by member, not by name) with these heads:
 
-Opening balances are stored in Firebase at:
+- `Member Contribution A/C`, `Advance A/C` (and older entries with no head)
+- A **Debit**-type income entry is treated as a reversal (e.g. a bounced cheque).
+- An `Advance Return` expense whose notes contain the member's name is a refund of their advance.
 
-```
-personOpeningBalances/
-  {societyId}/
-    {yearId}/
-      {personName}: {amount}
-```
+Other receipts from the member (Transfer Fee, Donation, …) are listed separately and do not change the dues.
 
-**Example:**
+## Opening balance and carry forward
 
-```
-personOpeningBalances/
-  society123/
-    year2024-25/
-      "Raj Kumar": 500
-      "Cleaning Vendor": -2000
-      "Electricity": 0
-```
+Each member's opening balance is entered as an amount plus **Arrears** or **Advance**. **Carry Forward from FY …** on the Ledger page copies every member's closing balance from the previous financial year (its demand must be set first).
 
-## Features in Reports
+## Flat sold during the year
 
-### Ledger Display
+Use **Transfer Flat** on the seller's card (Members page). Never rename the seller: renaming would move their past payments to the buyer.
 
-- **Opening Balance Card**: Shows at a glance before fetching
-- **Editable Inline**: Can edit directly while viewing ledger
-- **Summary Card**: Opening balance appears in summary section (4 cards)
+- The seller stays as a **former member** with all their receipts. The buyer is added for the same flat.
+- A month belongs to whoever is the member on the 1st of that month. Transfer on 15 Sep 2025: seller pays up to **Sep 2025**, buyer from **Oct 2025**. A transfer dated 1 Oct also gives October to the buyer. A quarterly bill is split by month.
+- Seller's balance on the transfer date:
+  - **Settle with the seller** (usual): the seller's dues are collected from them, or their advance is refunded to them.
+  - **Carry to the new owner**: the buyer takes over the seller's arrears or advance (only if the sale agreement says so).
+- The Ledger's **Member-wise Demand vs Collection** table and the Excel export list both owners, each with their own months.
+- A wrong transfer can be removed with **Undo Transfer** on the buyer as long as no receipts were recorded for the buyer. The transfer date can be changed with **Edit** (both sides stay in sync).
 
-### Balance Column
-
-- First row shows opening balance as starting point
-- Each transaction updates the running balance
-- Final balance = Opening Balance + Total Income - Total Expense
-
-### Excel Exports
-
-#### Individual Person Ledger
-
-- Download single person's ledger (after selecting a person)
-- Excel file includes opening balance in calculations
-- Total row reflects: Opening Balance + Income - Expense
-
-#### All Members Ledger
-
-- Download all members' ledgers in one file
-- Each member gets a separate sheet
-- Each sheet includes that member's opening balance
-
-## Important Notes
-
-### Calculation Accuracy ⚠️
-
-The system ensures perfect accuracy by:
-
-1. **Starting with Opening Balance**: All calculations begin from this value
-2. **Sequential Processing**: Transactions processed in date order
-3. **Real-time Updates**: Balance updates reflect immediately
-4. **Excel Consistency**: Downloads show same calculations as displayed
-
-### When to Set Opening Balance
-
-✅ **DO set opening balance when:**
-
-- Previous year had overpayments that carry forward
-- Member/vendor has outstanding dues
-- You're starting ledger for a new year
-- Migrating from manual records
-
-❌ **DON'T set opening balance when:**
-
-- Starting completely fresh with no prior transactions
-- Previous year is tracked separately
-- First time creating ledger for this person
-
-### Best Practices
-
-1. **Before Starting Ledger**: Set all opening balances for the year
-2. **Document**: Keep records of why certain opening balances were set
-3. **Verify**: Cross-check opening balance with previous year's closing
-4. **Consistent Sign Convention**:
-   - Positive = overpayment/credit to member
-   - Negative = dues/credit to society
-5. **Review**: Periodically review opening balances for accuracy
-
-## Troubleshooting
-
-### Opening Balance Not Showing
-
-- Refresh the page
-- Select person again
-- Check Firebase has write permissions
-
-### Calculations Look Wrong
-
-- Verify opening balance is set correctly
-- Check transaction dates are in chronological order
-- Ensure positive/negative sign is correct
-
-### Cannot Edit Opening Balance
-
-- Make sure a person is selected
-- Check Firebase permissions for `personOpeningBalances` path
-- Try refreshing page if UI doesn't respond
-
-## Database Structure
-
-### Path Structure
+## Where it is stored (Firebase Realtime Database)
 
 ```
-personOpeningBalances/
-  {societyId}/
-    {yearId}/
-      {personName}: number
+financialYears/{yearId}/maintenance            { monthlyCharge, billingCycle }
+financialYears/{yearId}/memberDues/{memberId}  { openingDue, monthlyCharge }   openingDue: + arrears, − advance
+financialYears/{yearId}/personOpeningBalances/{name}   opening balance of non-member ledgers
+members/{memberId}   joinDate, exitDate, previousMemberId, nextMemberId, transferBalance
 ```
 
-### Data Integrity
-
-- Opening balances are year-specific
-- Each person can have different opening balance per year
-- Numbers stored as decimal for precision (e.g., 1000.50)
-- Negative values stored naturally (e.g., -2000)
-
-## Example Workflow
-
-### Scenario: New Year Setup
-
-**Year: 2024-25, Society: Sunrise Apartments**
-
-1. Go to Ledger section for 2024-25
-2. Select "Raj Kumar" (Member)
-   - He had +₹1500 overpayment last year
-   - Set opening balance to: `1500`
-3. Select "Cleaning Vendor"
-   - They are owed ₹3000 for last year's unpaid invoice
-   - Set opening balance to: `-3000`
-4. Select "Electricity Expense"
-   - No prior dues
-   - Opening balance: `0` (or leave blank)
-5. Start entering transactions for 2024-25
-6. Balances automatically reflect including opening amounts
-
-All calculations now properly account for carried-forward balances!
-
----
-
-## Technical Details
-
-### State Management
-
-- `personOpeningBalances`: Map<string, number> - Stores all opening balances
-- `editingOpeningBalance`: string | null - Tracks which person is being edited
-- `tempOpeningBalance`: string - Holds the input value during editing
-
-### Functions
-
-- `getOpeningBalance(personName)`: Returns opening balance for person
-- `handleEditOpeningBalance(personName)`: Enables edit mode
-- `handleSaveOpeningBalance()`: Saves to database
-- All download functions include opening balance in calculations
-
-### Firebase Integration
-
-- Read: Fetched on page load from `personOpeningBalances/{societyId}/{yearId}`
-- Write: Updated when "Save" is clicked
-- Path: `personOpeningBalances/{societyId}/{yearId}/{personName}`
+Older opening balances saved at `personOpeningBalances/{societyId}/{yearId}/{name}` (where positive meant "owed to the member") are still read for members that have no new opening balance yet. They are shown with the new sign and can be confirmed by saving.

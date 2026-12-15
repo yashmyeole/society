@@ -11,17 +11,22 @@ import { DatePicker } from "@/components/DatePicker";
 import { HeaderActions } from "@/components/HeaderActions";
 import { ProtectedRoute } from "@/components/ProtectedRoute";
 import { SearchableSelect } from "@/components/SearchableSelect";
+import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
 import {
-  formatDate,
-  convertToDateInputFormat,
-  convertFromDateInputFormat,
-} from "@/lib/dateFormat";
+  formatMemberOptionLabel,
+  isChargeableMonth,
+  orderMembersByFlat,
+} from "@/lib/memberDues";
 
 interface Member {
   id: string;
   name: string;
   wing: string;
   flatNumber: string;
+  joinDate?: number | null;
+  exitDate?: number | null;
+  previousMemberId?: string | null;
+  nextMemberId?: string | null;
 }
 
 interface Transaction {
@@ -109,13 +114,7 @@ const typeOptions = [
   { value: "debit", label: "Debit" },
 ];
 
-const formatMemberLabel = (member: Member) => {
-  const parts = [];
-  if (member.wing) parts.push(member.wing);
-  if (member.flatNumber) parts.push(member.flatNumber);
-  const location = parts.join(" - ");
-  return location ? `${location} - ${member.name}` : member.name;
-};
+const formatMemberLabel = (member: Member) => formatMemberOptionLabel(member);
 
 export default function TransactionsPage() {
   const params = useParams();
@@ -250,11 +249,15 @@ export default function TransactionsPage() {
               name: value.name,
               wing: value.wing || "",
               flatNumber: value.flatNumber || "",
+              joinDate: value.joinDate ?? null,
+              exitDate: value.exitDate ?? null,
+              previousMemberId: value.previousMemberId ?? null,
+              nextMemberId: value.nextMemberId ?? null,
             });
           }
         });
       }
-      setMembers(membersData);
+      setMembers(orderMembersByFlat(membersData));
 
       // Fetch transactions
       const transRef = ref(db, "transactions");
@@ -376,7 +379,7 @@ export default function TransactionsPage() {
       setIncomeForm({
         date: "",
         receiptNumber: "",
-        incomeType: "Member Contribution",
+        incomeType: "Member Contribution A/C",
         memberId: "",
         type: "credit",
         paymentMethod: "cash",
@@ -468,6 +471,29 @@ export default function TransactionsPage() {
     } finally {
       setSubmitting(false);
     }
+  };
+
+  // Warn when a receipt is dated outside the chosen member's ownership of the
+  // flat (e.g. recorded against the seller after the flat was transferred).
+  const memberDateHint = (memberId: string, ddmmyyyy: string) => {
+    const member = members.find((m) => m.id === memberId);
+    const date = parseDDMMYYYY(ddmmyyyy);
+    if (!member || date === null) return "";
+    const monthStart = new Date(
+      new Date(date).getFullYear(),
+      new Date(date).getMonth(),
+      1,
+    ).getTime();
+    if (isChargeableMonth(member, monthStart)) return "";
+    if (member.exitDate && date >= member.exitDate) {
+      const buyer = members.find((m) => m.id === member.nextMemberId);
+      return `${member.name} transferred this flat on ${formatDate(member.exitDate)}. Maintenance for later months belongs to ${buyer ? buyer.name : "the new owner"}; keep ${member.name} only if they are paying their own dues.`;
+    }
+    if (member.joinDate && date < member.joinDate) {
+      const seller = members.find((m) => m.id === member.previousMemberId);
+      return `${member.name} became a member on ${formatDate(member.joinDate)}. Dues before that belong to ${seller ? seller.name : "the previous owner"}.`;
+    }
+    return "";
   };
 
   const handleLogout = async () => {
@@ -864,7 +890,7 @@ export default function TransactionsPage() {
             <div>
               <label className="block text-sm font-medium text-gray-700 mb-1">
                 Member{" "}
-                {incomeForm.incomeType === "Member Contribution" ||
+                {incomeForm.incomeType === "Member Contribution A/C" ||
                 incomeForm.incomeType === "Transfer Fee"
                   ? "*"
                   : "(Optional)"}
@@ -882,6 +908,11 @@ export default function TransactionsPage() {
                 searchPlaceholder="Search members..."
                 emptyText="No members found"
               />
+              {memberDateHint(incomeForm.memberId, incomeForm.date) && (
+                <p className="text-xs text-amber-700 mt-1">
+                  {memberDateHint(incomeForm.memberId, incomeForm.date)}
+                </p>
+              )}
             </div>
 
             <div>
@@ -1156,7 +1187,6 @@ export default function TransactionsPage() {
                     setEditForm({
                       ...editForm,
                       incomeType: value,
-                      memberId: "",
                     })
                   }
                   options={incomeTypeOptions}
@@ -1189,7 +1219,7 @@ export default function TransactionsPage() {
               <div>
                 <label className="block text-sm font-medium text-gray-700 mb-1">
                   Member{" "}
-                  {editForm.incomeType === "Member Contribution" ||
+                  {editForm.incomeType === "Member Contribution A/C" ||
                   editForm.incomeType === "Transfer Fee"
                     ? "*"
                     : "(Optional)"}
@@ -1214,6 +1244,11 @@ export default function TransactionsPage() {
                   searchPlaceholder="Search members..."
                   emptyText="No members found"
                 />
+                {memberDateHint(editForm.memberId, editForm.date) && (
+                  <p className="text-xs text-amber-700 mt-1">
+                    {memberDateHint(editForm.memberId, editForm.date)}
+                  </p>
+                )}
               </div>
             )}
 

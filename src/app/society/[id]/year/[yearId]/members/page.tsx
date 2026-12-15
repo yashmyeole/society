@@ -3,13 +3,23 @@
 import { useState, useEffect } from "react";
 import { useRouter, useParams } from "next/navigation";
 import { signOut } from "firebase/auth";
-import { ref, get, push, set, remove } from "firebase/database";
+import { ref, get, push, set, update } from "firebase/database";
 import { auth, db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
 import { Modal } from "@/components/Modal";
+import { DatePicker } from "@/components/DatePicker";
 import { HeaderActions } from "@/components/HeaderActions";
 import { ProtectedRoute } from "@/components/ProtectedRoute";
-import { formatDate } from "@/lib/dateFormat";
+import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
+import {
+  type TransferBalanceMode,
+  firstChargeableMonth,
+  isFormerMember,
+  lastChargeableMonth,
+  membershipLabel,
+  monthYear,
+  orderMembersByFlat,
+} from "@/lib/memberDues";
 
 interface Member {
   id: string;
@@ -18,23 +28,67 @@ interface Member {
   flatNumber: string;
   contactNumber: string;
   createdAt: number;
+  joinDate?: number | null;
+  exitDate?: number | null;
+  previousMemberId?: string | null;
+  nextMemberId?: string | null;
+  transferBalance?: TransferBalanceMode | null;
 }
 
 interface Society {
   name: string;
 }
 
-interface FinancialYear {
-  year: string;
+interface MemberRecord {
+  name?: string;
+  wing?: string;
+  flatNumber?: string;
+  contactNumber?: string;
+  societyId?: string;
+  userId?: string;
+  createdAt?: number;
+  joinDate?: number | null;
+  exitDate?: number | null;
+  previousMemberId?: string | null;
+  nextMemberId?: string | null;
+  transferBalance?: TransferBalanceMode | null;
 }
+
+interface TransactionRecord {
+  societyId?: string;
+  userId?: string;
+  memberId?: string;
+}
+
+const emptyForm = {
+  wing: "",
+  flatNumber: "",
+  name: "",
+  contactNumber: "",
+  joinDate: "",
+  exitDate: "",
+};
+
+const emptyTransferForm = {
+  transferDate: "",
+  name: "",
+  contactNumber: "",
+  balanceMode: "settle" as TransferBalanceMode,
+};
+
+const dateOrEmpty = (value?: number | null) =>
+  typeof value === "number" ? formatDate(value) : "";
 
 export default function MembersPage() {
   const params = useParams();
   const societyId = params.id as string;
   const yearId = params.yearId as string;
   const [society, setSociety] = useState<Society | null>(null);
-  const [year, setYear] = useState<FinancialYear | null>(null);
   const [members, setMembers] = useState<Member[]>([]);
+  const [receiptCounts, setReceiptCounts] = useState<Record<
+    string,
+    number
+  > | null>(null);
   const [loading, setLoading] = useState(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -43,12 +97,12 @@ export default function MembersPage() {
   const [deleting, setDeleting] = useState(false);
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
   const [memberToEdit, setMemberToEdit] = useState<Member | null>(null);
-  const [formData, setFormData] = useState({
-    wing: "",
-    flatNumber: "",
-    name: "",
-    contactNumber: "",
-  });
+  const [formData, setFormData] = useState(emptyForm);
+  const [memberToTransfer, setMemberToTransfer] = useState<Member | null>(
+    null,
+  );
+  const [transferForm, setTransferForm] = useState(emptyTransferForm);
+  const [memberToUndo, setMemberToUndo] = useState<Member | null>(null);
   const { user } = useAuth();
   const router = useRouter();
 
@@ -69,37 +123,67 @@ export default function MembersPage() {
         setSociety(societySnapshot.val() as Society);
       }
 
-      // Fetch financial year
-      const yearRef = ref(db, `financialYears/${yearId}`);
-      const yearSnapshot = await get(yearRef);
-      if (yearSnapshot.exists()) {
-        setYear(yearSnapshot.val() as FinancialYear);
-      }
-
       // Fetch members
       const membersRef = ref(db, "members");
       const membersSnapshot = await get(membersRef);
       const membersData: Member[] = [];
       if (membersSnapshot.exists()) {
-        const allMembers = membersSnapshot.val();
-        Object.entries(allMembers).forEach(([key, value]: [string, any]) => {
+        const allMembers = membersSnapshot.val() as Record<
+          string,
+          MemberRecord
+        >;
+        Object.entries(allMembers).forEach(([key, value]) => {
           if (value.societyId === societyId && value.userId === user.uid) {
             membersData.push({
-              id: key,
               ...value,
+              id: key,
+              name: value.name || "",
               wing: value.wing || "",
+              flatNumber: value.flatNumber || "",
+              contactNumber: value.contactNumber || "",
               createdAt: value.createdAt || Date.now(),
             });
           }
         });
       }
-      setMembers(membersData);
+      setMembers(orderMembersByFlat(membersData));
+
+      // Count receipts per member (used to protect members with history)
+      try {
+        const transSnapshot = await get(ref(db, "transactions"));
+        const counts: Record<string, number> = {};
+        if (transSnapshot.exists()) {
+          const allTransactions = transSnapshot.val() as Record<
+            string,
+            TransactionRecord
+          >;
+          Object.values(allTransactions).forEach((t) => {
+            if (
+              t.societyId === societyId &&
+              t.userId === user.uid &&
+              t.memberId
+            ) {
+              counts[t.memberId] = (counts[t.memberId] || 0) + 1;
+            }
+          });
+        }
+        setReceiptCounts(counts);
+      } catch (error) {
+        console.error("Error counting member receipts:", error);
+        setReceiptCounts(null);
+      }
     } catch (error) {
       console.error("Error fetching data:", error);
     } finally {
       setLoading(false);
     }
   };
+
+  const memberById = (id?: string | null) =>
+    id ? members.find((m) => m.id === id) : undefined;
+
+  const receiptCountFor = (member: Member): number | null =>
+    receiptCounts ? receiptCounts[member.id] || 0 : null;
 
   const confirmDeleteMember = (member: Member) => {
     setMemberToDelete(member);
@@ -113,6 +197,8 @@ export default function MembersPage() {
       flatNumber: member.flatNumber || "",
       name: member.name || "",
       contactNumber: member.contactNumber || "",
+      joinDate: dateOrEmpty(member.joinDate),
+      exitDate: dateOrEmpty(member.exitDate),
     });
     setIsEditModalOpen(true);
   };
@@ -121,12 +207,27 @@ export default function MembersPage() {
     if (!memberToDelete) return;
     setDeleting(true);
     try {
-      await remove(ref(db, `members/${memberToDelete.id}`));
+      // Remove the member and unlink the other side of a flat transfer so no
+      // record points at a member that no longer exists.
+      const updates: Record<string, unknown> = {
+        [`members/${memberToDelete.id}`]: null,
+      };
+      const seller = memberById(memberToDelete.previousMemberId);
+      if (seller && seller.nextMemberId === memberToDelete.id) {
+        updates[`members/${seller.id}/nextMemberId`] = null;
+      }
+      const buyer = memberById(memberToDelete.nextMemberId);
+      if (buyer && buyer.previousMemberId === memberToDelete.id) {
+        updates[`members/${buyer.id}/previousMemberId`] = null;
+        updates[`members/${buyer.id}/transferBalance`] = null;
+      }
+      await update(ref(db), updates);
       setIsDeleteModalOpen(false);
       setMemberToDelete(null);
       fetchData();
     } catch (error) {
       console.error("Error deleting member:", error);
+      alert("Failed to delete member.");
     } finally {
       setDeleting(false);
     }
@@ -136,24 +237,29 @@ export default function MembersPage() {
     e.preventDefault();
     if (!user || !societyId) return;
 
+    const joinDate = formData.joinDate ? parseDDMMYYYY(formData.joinDate) : null;
+    if (formData.joinDate && joinDate === null) {
+      alert("Please enter a valid 'Member since' date (dd/mm/yyyy).");
+      return;
+    }
+
     setSubmitting(true);
     try {
       const membersRef = ref(db, "members");
       const newMemberRef = push(membersRef);
 
       await set(newMemberRef, {
-        ...formData,
+        wing: formData.wing,
+        flatNumber: formData.flatNumber,
+        name: formData.name,
+        contactNumber: formData.contactNumber,
+        joinDate,
         societyId,
         userId: user.uid,
         createdAt: Date.now(),
       });
 
-      setFormData({
-        wing: "",
-        flatNumber: "",
-        name: "",
-        contactNumber: "",
-      });
+      setFormData(emptyForm);
       setIsModalOpen(false);
       fetchData();
     } catch (error) {
@@ -183,31 +289,268 @@ export default function MembersPage() {
     e.preventDefault();
     if (!user || !societyId || !memberToEdit) return;
 
+    const joinDate = formData.joinDate ? parseDDMMYYYY(formData.joinDate) : null;
+    const exitDate = formData.exitDate ? parseDDMMYYYY(formData.exitDate) : null;
+    if (formData.joinDate && joinDate === null) {
+      alert("Please enter a valid 'Member since' date (dd/mm/yyyy).");
+      return;
+    }
+    if (formData.exitDate && exitDate === null) {
+      alert("Please enter a valid 'Left / transferred on' date (dd/mm/yyyy).");
+      return;
+    }
+    if (joinDate !== null && exitDate !== null && exitDate <= joinDate) {
+      alert("'Left / transferred on' must be after 'Member since'.");
+      return;
+    }
+
+    const seller = memberById(memberToEdit.previousMemberId);
+    const buyer = memberById(memberToEdit.nextMemberId);
+    if (seller && joinDate === null) {
+      alert(
+        `This member bought the flat from ${seller.name}, so 'Member since' (the transfer date) is required. Use "Undo transfer" to remove the transfer.`,
+      );
+      return;
+    }
+    if (buyer && exitDate === null) {
+      alert(
+        `This flat was transferred to ${buyer.name}, so the transfer date is required. Use "Undo transfer" on ${buyer.name} to remove the transfer.`,
+      );
+      return;
+    }
+    if (seller && joinDate !== null && seller.joinDate && joinDate <= seller.joinDate) {
+      alert(`The transfer date must be after ${seller.name} became a member.`);
+      return;
+    }
+    if (buyer && exitDate !== null && buyer.exitDate && exitDate >= buyer.exitDate) {
+      alert(`The transfer date must be before ${buyer.name} left.`);
+      return;
+    }
+
     setSubmitting(true);
     try {
-      await set(ref(db, `members/${memberToEdit.id}`), {
-        ...memberToEdit,
-        ...formData,
-        societyId,
-        userId: user.uid,
-        createdAt: memberToEdit.createdAt,
-      });
+      const { id: memberId, ...existing } = memberToEdit;
+      const updates: Record<string, unknown> = {
+        [`members/${memberId}`]: {
+          ...existing,
+          wing: formData.wing,
+          flatNumber: formData.flatNumber,
+          name: formData.name,
+          contactNumber: formData.contactNumber,
+          joinDate,
+          exitDate,
+          previousMemberId: memberToEdit.previousMemberId || null,
+          nextMemberId: memberToEdit.nextMemberId || null,
+          transferBalance: memberToEdit.transferBalance || null,
+          societyId,
+          userId: user.uid,
+          createdAt: memberToEdit.createdAt,
+        },
+      };
+      // Keep both sides of a flat transfer on the same date.
+      if (seller) updates[`members/${seller.id}/exitDate`] = joinDate;
+      if (buyer) updates[`members/${buyer.id}/joinDate`] = exitDate;
+      await update(ref(db), updates);
 
       setIsEditModalOpen(false);
       setMemberToEdit(null);
-      setFormData({
-        wing: "",
-        flatNumber: "",
-        name: "",
-        contactNumber: "",
-      });
+      setFormData(emptyForm);
       fetchData();
     } catch (error) {
       console.error("Error updating member:", error);
+      alert("Failed to update member.");
     } finally {
       setSubmitting(false);
     }
   };
+
+  const openTransfer = (member: Member) => {
+    setMemberToTransfer(member);
+    setTransferForm(emptyTransferForm);
+  };
+
+  const transferDateValue = parseDDMMYYYY(transferForm.transferDate);
+
+  const handleTransfer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !societyId || !memberToTransfer) return;
+
+    if (transferDateValue === null) {
+      alert("Please enter a valid transfer date (dd/mm/yyyy).");
+      return;
+    }
+    if (!transferForm.name.trim()) {
+      alert("Please enter the new owner's name.");
+      return;
+    }
+    if (
+      memberToTransfer.joinDate &&
+      transferDateValue <= memberToTransfer.joinDate
+    ) {
+      alert(
+        `The transfer date must be after ${memberToTransfer.name} became a member (${formatDate(memberToTransfer.joinDate)}).`,
+      );
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const newMemberRef = push(ref(db, "members"));
+      await update(ref(db), {
+        [`members/${memberToTransfer.id}/exitDate`]: transferDateValue,
+        [`members/${memberToTransfer.id}/nextMemberId`]: newMemberRef.key,
+        [`members/${newMemberRef.key}`]: {
+          wing: memberToTransfer.wing,
+          flatNumber: memberToTransfer.flatNumber,
+          name: transferForm.name.trim(),
+          contactNumber: transferForm.contactNumber,
+          joinDate: transferDateValue,
+          previousMemberId: memberToTransfer.id,
+          transferBalance: transferForm.balanceMode,
+          societyId,
+          userId: user.uid,
+          createdAt: Date.now(),
+        },
+      });
+      setMemberToTransfer(null);
+      setTransferForm(emptyTransferForm);
+      fetchData();
+    } catch (error) {
+      console.error("Error transferring flat:", error);
+      alert("Failed to record the transfer.");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleUndoTransfer = async () => {
+    if (!memberToUndo) return;
+    const seller = memberById(memberToUndo.previousMemberId);
+    setSubmitting(true);
+    try {
+      const updates: Record<string, unknown> = {
+        [`members/${memberToUndo.id}`]: null,
+      };
+      if (seller) {
+        updates[`members/${seller.id}/exitDate`] = null;
+        updates[`members/${seller.id}/nextMemberId`] = null;
+      }
+      await update(ref(db), updates);
+      setMemberToUndo(null);
+      fetchData();
+    } catch (error) {
+      console.error("Error undoing transfer:", error);
+      alert("Failed to undo the transfer.");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const currentMembers = members.filter((m) => !isFormerMember(m));
+  const formerMembers = members.filter((m) => isFormerMember(m));
+
+  const renderMemberCard = (member: Member) => {
+    const seller = memberById(member.previousMemberId);
+    const buyer = memberById(member.nextMemberId);
+    const period = membershipLabel(member);
+    const former = isFormerMember(member);
+    const receipts = receiptCountFor(member);
+    const canUndo = !!seller && receipts === 0 && !member.nextMemberId;
+
+    return (
+      <div
+        key={member.id}
+        className={`surface-card p-4 hover:shadow-xl transition-shadow ${
+          former ? "opacity-90" : ""
+        }`}
+      >
+        <div className="flex items-start justify-between gap-2 mb-2">
+          <h3 className="text-lg font-bold text-gray-900">{member.name}</h3>
+          {former ? (
+            <span className="shrink-0 rounded-full bg-slate-100 border border-slate-200 px-2 py-0.5 text-xs font-semibold text-slate-600">
+              Former
+            </span>
+          ) : member.exitDate ? (
+            <span className="shrink-0 rounded-full bg-amber-50 border border-amber-200 px-2 py-0.5 text-xs font-semibold text-amber-700">
+              Leaving
+            </span>
+          ) : null}
+        </div>
+        <div className="space-y-1.5">
+          <p className="text-gray-600">
+            <span className="font-semibold">Location:</span>{" "}
+            {formatMemberLabel(member) || "-"}
+          </p>
+          <p className="text-gray-600">
+            <span className="font-semibold">Contact:</span>
+            {member.contactNumber}
+          </p>
+          {period && (
+            <p className="text-gray-600">
+              <span className="font-semibold">Maintenance:</span> {period}
+            </p>
+          )}
+          {seller && member.joinDate && (
+            <p className="text-sm text-blue-700">
+              Bought from {seller.name} on {formatDate(member.joinDate)}
+              {member.transferBalance === "carry"
+                ? " (took over seller's balance)"
+                : ""}
+            </p>
+          )}
+          {member.exitDate && (
+            <p className="text-sm text-amber-700">
+              {buyer
+                ? `Transferred to ${buyer.name} on ${formatDate(member.exitDate)}`
+                : `Left on ${formatDate(member.exitDate)}`}
+            </p>
+          )}
+          <p className="text-xs text-gray-500 pt-2">
+            Added: {formatDate(member.createdAt)}
+          </p>
+          <div className="pt-3 flex flex-wrap gap-2">
+            <button
+              onClick={() => handleEditMember(member)}
+              className="px-3 py-1.5 bg-blue-600 text-white rounded-md hover:bg-blue-700 text-sm"
+            >
+              Edit
+            </button>
+            {!member.exitDate && (
+              <button
+                onClick={() => openTransfer(member)}
+                className="px-3 py-1.5 bg-violet-600 text-white rounded-md hover:bg-violet-700 text-sm"
+              >
+                Transfer Flat
+              </button>
+            )}
+            {canUndo && (
+              <button
+                onClick={() => setMemberToUndo(member)}
+                className="px-3 py-1.5 bg-amber-500 text-white rounded-md hover:bg-amber-600 text-sm"
+              >
+                Undo Transfer
+              </button>
+            )}
+            <button
+              onClick={() => confirmDeleteMember(member)}
+              className="px-3 py-1.5 bg-red-600 text-white rounded-md hover:bg-red-700 text-sm"
+            >
+              Delete
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  const deleteReceipts = memberToDelete ? receiptCountFor(memberToDelete) : 0;
+  const transferPreview =
+    memberToTransfer && transferDateValue !== null
+      ? {
+          sellerTill: monthYear(lastChargeableMonth(transferDateValue)),
+          buyerFrom: monthYear(firstChargeableMonth(transferDateValue)),
+        }
+      : null;
 
   return (
     <ProtectedRoute>
@@ -244,7 +587,10 @@ export default function MembersPage() {
               Society Members
             </h2>
             <button
-              onClick={() => setIsModalOpen(true)}
+              onClick={() => {
+                setFormData(emptyForm);
+                setIsModalOpen(true);
+              }}
               className="btn-primary px-5 py-2.5 text-white transition-colors font-semibold text-sm"
             >
               + Add Member
@@ -266,45 +612,27 @@ export default function MembersPage() {
               </button>
             </div>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-              {members.map((member) => (
-                <div
-                  key={member.id}
-                  className="surface-card p-4 hover:shadow-xl transition-shadow"
-                >
-                  <h3 className="text-lg font-bold text-gray-900 mb-2">
-                    {member.name}
+            <>
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                {currentMembers.map(renderMemberCard)}
+              </div>
+
+              {formerMembers.length > 0 && (
+                <section className="mt-10">
+                  <h3 className="text-xl font-bold text-gray-900 mb-1">
+                    Former Members
                   </h3>
-                  <div className="space-y-1.5">
-                    <p className="text-gray-600">
-                      <span className="font-semibold">Location:</span>{" "}
-                      {formatMemberLabel(member) || "-"}
-                    </p>
-                    <p className="text-gray-600">
-                      <span className="font-semibold">Contact:</span>
-                      {member.contactNumber}
-                    </p>
-                    <p className="text-xs text-gray-500 pt-2">
-                      Added: {formatDate(member.createdAt)}
-                    </p>
-                    <div className="pt-3 flex gap-2">
-                      <button
-                        onClick={() => handleEditMember(member)}
-                        className="px-3 py-1.5 bg-blue-600 text-white rounded-md hover:bg-blue-700 text-sm"
-                      >
-                        Edit
-                      </button>
-                      <button
-                        onClick={() => confirmDeleteMember(member)}
-                        className="px-3 py-1.5 bg-red-600 text-white rounded-md hover:bg-red-700 text-sm"
-                      >
-                        Delete
-                      </button>
-                    </div>
+                  <p className="text-sm text-gray-600 mb-4">
+                    Owners who sold their flat. They stay here so their
+                    payments and dues remain in the ledger for the months they
+                    were members.
+                  </p>
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                    {formerMembers.map(renderMemberCard)}
                   </div>
-                </div>
-              ))}
-            </div>
+                </section>
+              )}
+            </>
           )}
         </main>
 
@@ -382,6 +710,25 @@ export default function MembersPage() {
               />
             </div>
 
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-1">
+                Member Since (optional)
+              </label>
+              <DatePicker
+                value={formData.joinDate}
+                onChange={(value) =>
+                  setFormData({ ...formData, joinDate: value })
+                }
+                className="w-full"
+              />
+              <p className="text-xs text-gray-500 mt-1">
+                Leave empty for existing members. Maintenance is charged from
+                the first month starting on or after this date. If this person
+                bought a flat from a current member, use &quot;Transfer
+                Flat&quot; on the seller instead.
+              </p>
+            </div>
+
             <div className="flex flex-col sm:flex-row gap-3 pt-4">
               <button
                 type="submit"
@@ -457,6 +804,11 @@ export default function MembersPage() {
                 className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500"
                 placeholder="e.g., John Doe"
               />
+              <p className="text-xs text-amber-700 mt-1">
+                Only correct spelling here. If the flat was sold, use
+                &quot;Transfer Flat&quot; — renaming would move this
+                member&apos;s past payments to the new owner.
+              </p>
             </div>
 
             <div>
@@ -477,6 +829,41 @@ export default function MembersPage() {
                 placeholder="e.g., +1 234 567 8900"
               />
             </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-1">
+                  Member Since
+                </label>
+                <DatePicker
+                  value={formData.joinDate}
+                  onChange={(value) =>
+                    setFormData({ ...formData, joinDate: value })
+                  }
+                  className="w-full"
+                />
+              </div>
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-1">
+                  Left / Transferred On
+                </label>
+                <DatePicker
+                  value={formData.exitDate}
+                  onChange={(value) =>
+                    setFormData({ ...formData, exitDate: value })
+                  }
+                  className="w-full"
+                />
+              </div>
+            </div>
+            {(memberToEdit?.previousMemberId ||
+              memberToEdit?.nextMemberId) && (
+              <p className="text-xs text-gray-600">
+                This member is part of a flat transfer. Changing the transfer
+                date here also updates it for the{" "}
+                {memberToEdit?.previousMemberId ? "seller" : "buyer"}.
+              </p>
+            )}
 
             <div className="flex flex-col sm:flex-row gap-3 pt-4">
               <button
@@ -500,6 +887,190 @@ export default function MembersPage() {
           </form>
         </Modal>
 
+        {/* Transfer Flat Modal */}
+        <Modal
+          isOpen={!!memberToTransfer}
+          onClose={() => setMemberToTransfer(null)}
+          title={`Transfer Flat ${
+            memberToTransfer ? formatMemberLabel(memberToTransfer) : ""
+          }`}
+        >
+          <form onSubmit={handleTransfer} className="space-y-4">
+            <p className="text-sm text-gray-700">
+              <span className="font-semibold">{memberToTransfer?.name}</span>{" "}
+              is selling this flat. They stay in the records as a former
+              member with all their payments, and a new member is added for
+              the same flat.
+            </p>
+
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-1">
+                Transfer Date *
+              </label>
+              <DatePicker
+                required
+                value={transferForm.transferDate}
+                onChange={(value) =>
+                  setTransferForm({ ...transferForm, transferDate: value })
+                }
+                className="w-full"
+              />
+            </div>
+
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-1">
+                New Owner Name *
+              </label>
+              <input
+                type="text"
+                required
+                value={transferForm.name}
+                onChange={(e) =>
+                  setTransferForm({ ...transferForm, name: e.target.value })
+                }
+                className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500"
+                placeholder="e.g., Suresh P. Joshi"
+              />
+            </div>
+
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-1">
+                New Owner Contact Number
+              </label>
+              <input
+                type="tel"
+                value={transferForm.contactNumber}
+                onChange={(e) =>
+                  setTransferForm({
+                    ...transferForm,
+                    contactNumber: e.target.value,
+                  })
+                }
+                className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500"
+              />
+            </div>
+
+            <fieldset>
+              <legend className="block text-sm font-medium text-gray-700 mb-2">
+                Seller&apos;s balance on the transfer date
+              </legend>
+              <div className="space-y-2">
+                <label className="flex items-start gap-2 text-sm text-gray-700">
+                  <input
+                    type="radio"
+                    name="balanceMode"
+                    className="mt-1"
+                    checked={transferForm.balanceMode === "settle"}
+                    onChange={() =>
+                      setTransferForm({
+                        ...transferForm,
+                        balanceMode: "settle",
+                      })
+                    }
+                  />
+                  <span>
+                    <span className="font-semibold">
+                      Settle with the seller
+                    </span>{" "}
+                    (usual) — any dues are collected from, and any advance is
+                    refunded to, {memberToTransfer?.name || "the seller"}.
+                  </span>
+                </label>
+                <label className="flex items-start gap-2 text-sm text-gray-700">
+                  <input
+                    type="radio"
+                    name="balanceMode"
+                    className="mt-1"
+                    checked={transferForm.balanceMode === "carry"}
+                    onChange={() =>
+                      setTransferForm({
+                        ...transferForm,
+                        balanceMode: "carry",
+                      })
+                    }
+                  />
+                  <span>
+                    <span className="font-semibold">
+                      Carry to the new owner
+                    </span>{" "}
+                    — the new owner takes over the seller&apos;s dues or
+                    advance (only if the sale agreement says so).
+                  </span>
+                </label>
+              </div>
+            </fieldset>
+
+            {transferPreview && (
+              <div className="rounded-lg border border-blue-200 bg-blue-50 p-3 text-sm text-blue-900">
+                Maintenance up to{" "}
+                <span className="font-semibold">
+                  {transferPreview.sellerTill}
+                </span>{" "}
+                is charged to {memberToTransfer?.name}; from{" "}
+                <span className="font-semibold">
+                  {transferPreview.buyerFrom}
+                </span>{" "}
+                it is charged to {transferForm.name.trim() || "the new owner"}.
+              </div>
+            )}
+            <p className="text-xs text-gray-500">
+              Record any transfer premium separately as income with the
+              &quot;Transfer Fee&quot; head.
+            </p>
+
+            <div className="flex flex-col sm:flex-row gap-3 pt-2">
+              <button
+                type="submit"
+                disabled={submitting}
+                className="flex-1 px-4 py-2 bg-violet-600 text-white rounded-md hover:bg-violet-700 disabled:opacity-50 font-medium"
+              >
+                {submitting ? "Saving..." : "Record Transfer"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setMemberToTransfer(null)}
+                className="flex-1 px-4 py-2 bg-gray-300 text-gray-700 rounded-md hover:bg-gray-400 font-medium"
+              >
+                Cancel
+              </button>
+            </div>
+          </form>
+        </Modal>
+
+        {/* Undo Transfer Modal */}
+        <Modal
+          isOpen={!!memberToUndo}
+          onClose={() => setMemberToUndo(null)}
+          title="Undo Transfer"
+        >
+          <div className="space-y-4">
+            <p>
+              Remove <span className="font-semibold">{memberToUndo?.name}</span>{" "}
+              and make{" "}
+              <span className="font-semibold">
+                {memberById(memberToUndo?.previousMemberId)?.name ||
+                  "the seller"}
+              </span>{" "}
+              the current member of this flat again?
+            </p>
+            <div className="flex flex-col sm:flex-row gap-3">
+              <button
+                onClick={handleUndoTransfer}
+                disabled={submitting}
+                className="flex-1 px-4 py-2 bg-amber-500 text-white rounded-md hover:bg-amber-600 disabled:opacity-50 font-medium"
+              >
+                {submitting ? "Undoing..." : "Undo Transfer"}
+              </button>
+              <button
+                onClick={() => setMemberToUndo(null)}
+                className="flex-1 px-4 py-2 bg-gray-300 text-gray-700 rounded-md hover:bg-gray-400 font-medium"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </Modal>
+
         {/* Delete Confirmation Modal */}
         <Modal
           isOpen={isDeleteModalOpen}
@@ -515,6 +1086,17 @@ export default function MembersPage() {
               <span className="font-semibold">{memberToDelete?.name}</span>?
               This action cannot be undone.
             </p>
+            {deleteReceipts !== 0 && (
+              <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">
+                {deleteReceipts === null
+                  ? "This member may have receipts recorded."
+                  : `This member has ${deleteReceipts} receipt${
+                      deleteReceipts === 1 ? "" : "s"
+                    } recorded.`}{" "}
+                Deleting removes them from member ledgers and dues. If the flat
+                was sold, cancel and use &quot;Transfer Flat&quot; instead.
+              </p>
+            )}
             <div className="flex flex-col sm:flex-row gap-3">
               <button
                 onClick={handleDeleteConfirm}

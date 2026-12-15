@@ -10,6 +10,25 @@ export function formatDate(date: Date | number): string {
 }
 
 /**
+ * Parse a dd/mm/yyyy string to a local-midnight timestamp, or null.
+ */
+export function parseDDMMYYYY(ddmmyyyy: string): number | null {
+  const parts = (ddmmyyyy || "").split("/");
+  if (parts.length !== 3) return null;
+  const [day, month, year] = parts.map((p) => parseInt(p, 10));
+  if (!day || !month || !year) return null;
+  const date = new Date(year, month - 1, day);
+  if (
+    date.getFullYear() !== year ||
+    date.getMonth() !== month - 1 ||
+    date.getDate() !== day
+  ) {
+    return null;
+  }
+  return date.getTime();
+}
+
+/**
  * Convert dd/mm/yyyy string to YYYY-MM-DD format for HTML date input
  */
 export function convertToDateInputFormat(ddmmyyyy: string): string {
