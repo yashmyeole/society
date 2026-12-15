@@ -12,6 +12,7 @@ import { HeaderActions } from "@/components/HeaderActions";
 import { ProtectedRoute } from "@/components/ProtectedRoute";
 import { SearchableSelect } from "@/components/SearchableSelect";
 import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
+import { expenseTypeOptions, incomeTypeOptions } from "@/lib/transactionHeads";
 import {
   formatMemberOptionLabel,
   isChargeableMonth,
@@ -54,54 +55,6 @@ interface FinancialYear {
 interface Society {
   name: string;
 }
-
-const incomeTypeOptions = [
-  { value: "Member Contribution A/C", label: "Member Contribution A/C" },
-  { value: "Bank Interest", label: "Bank Interest" },
-  { value: "Transfer Fee", label: "Transfer Fee" },
-  { value: "Entrance Fee", label: "Entrance Fee" },
-  { value: "Donation", label: "Donation" },
-  { value: "Dividend", label: "Dividend" },
-  { value: "Other Income", label: "Other Income" },
-  { value: "F.D.R. Interest", label: "F.D.R. Interest" },
-  { value: "F.D. Closed", label: "F.D. Closed" },
-  { value: "Scrap Sale", label: "Scrap Sale" },
-  { value: "Advance A/C", label: "Advance A/C" },
-  {
-    value: "Conveyance Deed Contribution",
-    label: "Conveyance Deed Contribution",
-  },
-  { value: "Contra", label: "Contra" },
-];
-
-const expenseTypeOptions = [
-  { value: "Repair & Maintenance", label: "Repair & Maintenance" },
-  { value: "Lift Maintenance", label: "Lift Maintenance" },
-  { value: "CCTV & Camera", label: "CCTV & Camera" },
-  { value: "Salary", label: "Salary" },
-  { value: "Sweeper Salary", label: "Sweeper Salary" },
-  { value: "Security Guard Salary", label: "Security Guard Salary" },
-  { value: "Pump Operator Salary", label: "Pump Operator Salary" },
-  { value: "Electric Bill", label: "Electric Bill" },
-  { value: "Water Bill", label: "Water Bill" },
-  { value: "Printing & Stationary", label: "Printing & Stationary" },
-  { value: "Miscellaneous Expenses", label: "Miscellaneous Expenses" },
-  { value: "Conveyance", label: "Conveyance" },
-  { value: "Subscription", label: "Subscription" },
-  { value: "Bank Charges", label: "Bank Charges" },
-  { value: "A.G.M. Expenses", label: "A.G.M. Expenses" },
-  { value: "Audit Fee & A/C Fee", label: "Audit Fee & A/C Fee" },
-  { value: "Electric Deposit", label: "Electric Deposit" },
-  { value: "Donation", label: "Donation" },
-  { value: "N.A.Tax", label: "N.A.Tax" },
-  { value: "Fixed Deposit", label: "Fixed Deposit" },
-  { value: "Advance Return", label: "Advance Return" },
-  { value: "Redevelopment Expenses", label: "Redevelopment Expenses" },
-  { value: "Property Tax", label: "Property Tax" },
-  { value: "Other Expenses", label: "Other Expenses" },
-  { value: "Conveyance Deed Expenses", label: "Conveyance Deed Expenses" },
-  { value: "Contra", label: "Contra" },
-];
 
 const paymentMethodOptions = [
   { value: "cash", label: "Cash" },
@@ -487,7 +440,7 @@ export default function TransactionsPage() {
     if (isChargeableMonth(member, monthStart)) return "";
     if (member.exitDate && date >= member.exitDate) {
       const buyer = members.find((m) => m.id === member.nextMemberId);
-      return `${member.name} transferred this flat on ${formatDate(member.exitDate)}. Maintenance for later months belongs to ${buyer ? buyer.name : "the new owner"}; keep ${member.name} only if they are paying their own dues.`;
+      return `${member.name} transferred this flat on ${formatDate(member.exitDate)}. Dues for later months belong to ${buyer ? buyer.name : "the new owner"}; keep ${member.name} only if they are paying their own dues.`;
     }
     if (member.joinDate && date < member.joinDate) {
       const seller = members.find((m) => m.id === member.previousMemberId);

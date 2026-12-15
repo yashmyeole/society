@@ -1,6 +1,11 @@
 /**
- * Member maintenance dues: Demand (what the society charges) vs Actual (what
+ * Member dues: Demand (what the society charges each flat) vs Actual (what
  * the member paid).
+ *
+ * A financial year can have several demand heads (Maintenance, Sinking Fund,
+ * Parking, a one-time Painting contribution, …). Each head is charged either
+ * the same amount to every flat or a different amount per flat. All heads
+ * are added to one member account and every receipt reduces that account.
  *
  * Sign convention used everywhere in this module (member account, as seen by
  * the society):
@@ -9,8 +14,8 @@
  *   balance = 0  -> NIL
  *
  * Storage (Firebase Realtime Database):
- *   financialYears/{yearId}/maintenance           -> MaintenanceSettings
- *   financialYears/{yearId}/memberDues/{memberId} -> MemberDuesRecord
+ *   financialYears/{yearId}/demands/{headId}      -> DemandHead (without id)
+ *   financialYears/{yearId}/memberDues/{memberId} -> { openingDue }
  *   members/{memberId}.joinDate / exitDate / previousMemberId /
  *     nextMemberId / transferBalance              -> flat transfers
  *
@@ -18,21 +23,47 @@
  * date) and the buyer gets a new record for the same flat (joinDate = the
  * same date). A month belongs to whoever is the member on the 1st of that
  * month, so the seller is charged up to the transfer month and the buyer from
- * the next month (a transfer dated the 1st gives that month to the buyer).
+ * the next month. A buyer without their own amount for a head pays the
+ * seller's amount: demands belong to the flat.
  *
- * Legacy: personOpeningBalances/{societyId}/{yearId}/{personName} held a
- * per-name opening balance with the OPPOSITE sign (positive = owed to the
- * member). It is only read as a fallback for members that have no
- * memberDues.openingDue yet.
+ * Legacy data still read:
+ *   financialYears/{yearId}/maintenance {monthlyCharge, billingCycle} and
+ *   memberDues/{memberId}.monthlyCharge -> becomes a "Maintenance" head
+ *   while the year has no demands yet.
+ *   personOpeningBalances/{societyId}/{yearId}/{personName} (positive =
+ *   owed TO the member) -> opening balance fallback.
  */
 
 export type BillingCycle = "monthly" | "quarterly" | "half-yearly" | "yearly";
+export type DemandFrequency = BillingCycle | "one-time";
+
+/**
+ * "same": every flat pays `amount`, except flats listed in memberAmounts
+ * (0 = exempt). "per-member": only flats listed in memberAmounts pay.
+ */
+export type DemandMode = "same" | "per-member";
 
 /** What happens to the seller's balance when a flat is transferred. */
 export type TransferBalanceMode = "settle" | "carry";
 
+export interface DemandHead {
+  id: string;
+  name: string;
+  frequency: DemandFrequency;
+  mode: DemandMode;
+  /** Per bill (month/quarter/half-year/year) or the one-time amount. */
+  amount: number;
+  /** Per-member amounts, same unit as `amount`. */
+  memberAmounts: Record<string, number>;
+  /** One-time demands: date the demand is raised. */
+  dueDate: number | null;
+  /** Receipts with this income head pay the demand. */
+  incomeHead: string;
+  order: number;
+}
+
+/** Legacy single-maintenance setting. */
 export interface MaintenanceSettings {
-  /** Default maintenance per flat, per month (₹). */
   monthlyCharge: number;
   billingCycle: BillingCycle;
 }
@@ -40,7 +71,7 @@ export interface MaintenanceSettings {
 export interface MemberDuesRecord {
   /** Opening balance for the year: + arrears (member owes), - advance. */
   openingDue?: number | null;
-  /** Per-member monthly charge. Empty = use the year's default. */
+  /** Legacy: per-member monthly maintenance. */
   monthlyCharge?: number | null;
 }
 
@@ -94,6 +125,8 @@ export interface StatementRow {
   particulars: string;
   receiptNumber?: string;
   kind: StatementRowKind;
+  /** Demand rows: the head that raised it. */
+  headId?: string;
   /** Increases the member's due (demand, reversal, refund of advance). */
   debit: number;
   /** Reduces the member's due (payment received). */
@@ -102,6 +135,20 @@ export interface StatementRow {
   balance: number;
   /** Dated after today (demand for a period that has not started yet). */
   upcoming: boolean;
+}
+
+export type ChargeSource = "member" | "inherited" | "default" | "none";
+
+export interface MemberCharge {
+  headId: string;
+  name: string;
+  frequency: DemandFrequency;
+  /** This member's amount per bill (or one-time amount). */
+  amount: number;
+  /** member: set for this member · inherited: from the seller of the flat · default: the head's common amount · none: not charged. */
+  source: ChargeSource;
+  /** Total demanded from this member by this head in the year. */
+  demand: number;
 }
 
 export interface TransferInInfo {
@@ -124,15 +171,16 @@ export interface TransferOutInfo {
 
 export interface MemberStatement {
   member: DuesMember;
-  monthlyCharge: number;
-  chargeIsOverride: boolean;
+  charges: MemberCharge[];
   openingDue: number;
   openingIsLegacy: boolean;
   rows: StatementRow[];
-  /** Maintenance demand for the year (only this member's months). */
+  /** Total demand of the year (all heads, only this member's months). */
   demandTotal: number;
   /** Payments received. */
   paymentTotal: number;
+  /** Payments by income head. */
+  paidByHead: Array<{ incomeHead: string; amount: number }>;
   /** Reversed receipts (bounced cheques etc.) and advances refunded. */
   reversalTotal: number;
   /** Payments net of reversals and refunds. */
@@ -150,37 +198,61 @@ export interface MemberStatement {
   hasUpcomingDemand: boolean;
   transferredIn?: TransferInInfo;
   transferredOut?: TransferOutInfo;
-  /** Receipts/payments for this member that are not part of maintenance. */
+  /** Receipts/payments for this member that do not count towards dues. */
   otherEntries: DuesTransaction[];
 }
 
-export const BILLING_CYCLE_OPTIONS: Array<{
-  value: BillingCycle;
+export const DEMAND_FREQUENCY_OPTIONS: Array<{
+  value: DemandFrequency;
   label: string;
+  /** Months per bill; 0 for one-time. */
   months: number;
+  /** "per month", "one-time", … */
+  per: string;
 }> = [
-  { value: "monthly", label: "Monthly", months: 1 },
-  { value: "quarterly", label: "Quarterly", months: 3 },
-  { value: "half-yearly", label: "Half-yearly", months: 6 },
-  { value: "yearly", label: "Yearly", months: 12 },
+  { value: "monthly", label: "Monthly", months: 1, per: "per month" },
+  { value: "quarterly", label: "Quarterly", months: 3, per: "per quarter" },
+  {
+    value: "half-yearly",
+    label: "Half-yearly",
+    months: 6,
+    per: "per half-year",
+  },
+  { value: "yearly", label: "Yearly", months: 12, per: "per year" },
+  { value: "one-time", label: "One-time", months: 0, per: "one-time" },
 ];
 
-export const DEFAULT_MAINTENANCE_SETTINGS: MaintenanceSettings = {
-  monthlyCharge: 0,
-  billingCycle: "monthly",
-};
+export const LEGACY_MAINTENANCE_HEAD_ID = "maintenance";
+
+/** Default income head for paying demands. */
+export const DEFAULT_PAID_VIA = "Member Contribution A/C";
 
 /**
- * Income heads that are adjusted against the maintenance demand.
+ * Income heads that always count as a member paying their dues.
  * "Member Contribution" (without A/C) is included because the Add Income
  * form used to reset to that value, so older receipts may carry it.
  * Receipts with no income head pre-date income heads, when every income
  * entry was a member contribution.
  */
-export const MAINTENANCE_INCOME_TYPES = [
+export const DUES_INCOME_TYPES = [
   "Member Contribution A/C",
   "Member Contribution",
   "Advance A/C",
+];
+
+/** Suggestions for the purpose of a demand. */
+export const DEMAND_NAME_SUGGESTIONS = [
+  "Maintenance",
+  "Sinking Fund",
+  "Repair Fund",
+  "Major Repair Fund",
+  "Parking Charges",
+  "Water Charges",
+  "Non-Occupancy Charges",
+  "Lift Maintenance",
+  "Festival Fund",
+  "Conveyance Deed Contribution",
+  "Painting Contribution",
 ];
 
 /** Expense head used when the society refunds a member's advance. */
@@ -225,28 +297,171 @@ const normaliseName = (name?: string) =>
 const isValidDate = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value);
 
+const isAmount = (value: unknown): value is number =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0;
+
 export function startOfDay(ms: number): number {
   const d = new Date(ms);
   return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
 }
 
-export function cycleMonths(cycle: BillingCycle): number {
-  return BILLING_CYCLE_OPTIONS.find((c) => c.value === cycle)?.months ?? 1;
+export function frequencyMonths(frequency: DemandFrequency): number {
+  return DEMAND_FREQUENCY_OPTIONS.find((f) => f.value === frequency)?.months ?? 1;
+}
+
+export function frequencyLabel(frequency: DemandFrequency): string {
+  return (
+    DEMAND_FREQUENCY_OPTIONS.find((f) => f.value === frequency)?.label ??
+    "Monthly"
+  );
+}
+
+export function frequencyPer(frequency: DemandFrequency): string {
+  return (
+    DEMAND_FREQUENCY_OPTIONS.find((f) => f.value === frequency)?.per ??
+    "per month"
+  );
+}
+
+/** Amount over a full year for one flat paying `amount` per bill. */
+export function annualAmount(amount: number, frequency: DemandFrequency) {
+  const months = frequencyMonths(frequency);
+  return months === 0 ? amount : round2((amount * 12) / months);
 }
 
 export function normaliseSettings(raw: unknown): MaintenanceSettings {
   const value = (raw || {}) as Partial<MaintenanceSettings>;
   const monthlyCharge = Number(value.monthlyCharge);
-  const billingCycle = BILLING_CYCLE_OPTIONS.some(
-    (c) => c.value === value.billingCycle,
-  )
+  const billingCycle = (
+    ["monthly", "quarterly", "half-yearly", "yearly"] as BillingCycle[]
+  ).includes(value.billingCycle as BillingCycle)
     ? (value.billingCycle as BillingCycle)
-    : DEFAULT_MAINTENANCE_SETTINGS.billingCycle;
+    : "monthly";
   return {
     monthlyCharge:
       Number.isFinite(monthlyCharge) && monthlyCharge > 0 ? monthlyCharge : 0,
     billingCycle,
   };
+}
+
+/**
+ * Demand heads of a financial year, sorted. While a year has no `demands`
+ * yet, the old single maintenance setting (and per-member monthly charges)
+ * is turned into a "Maintenance" head.
+ */
+export function normaliseDemands(record?: {
+  demands?: unknown;
+  maintenance?: unknown;
+  memberDues?: Record<string, MemberDuesRecord | undefined> | null;
+} | null): DemandHead[] {
+  const rawDemands = record?.demands;
+  if (rawDemands && typeof rawDemands === "object") {
+    return Object.entries(rawDemands as Record<string, Partial<DemandHead>>)
+      .map(([id, raw], index): DemandHead | null => {
+        const name = String(raw?.name || "").trim();
+        if (!name) return null;
+        const frequency = DEMAND_FREQUENCY_OPTIONS.some(
+          (f) => f.value === raw.frequency,
+        )
+          ? (raw.frequency as DemandFrequency)
+          : "monthly";
+        const memberAmounts: Record<string, number> = {};
+        Object.entries(raw.memberAmounts || {}).forEach(([memberId, v]) => {
+          const n = Number(v);
+          if (Number.isFinite(n) && n >= 0) memberAmounts[memberId] = n;
+        });
+        const amount = Number(raw.amount);
+        return {
+          id,
+          name,
+          frequency,
+          mode: raw.mode === "per-member" ? "per-member" : "same",
+          amount: Number.isFinite(amount) && amount > 0 ? amount : 0,
+          memberAmounts,
+          dueDate: isValidDate(raw.dueDate) ? raw.dueDate : null,
+          incomeHead: String(raw.incomeHead || DEFAULT_PAID_VIA),
+          order: Number.isFinite(Number(raw.order)) ? Number(raw.order) : index,
+        };
+      })
+      .filter((h): h is DemandHead => h !== null)
+      .sort((a, b) => a.order - b.order || a.name.localeCompare(b.name));
+  }
+
+  // Old single setting; only while it still exists (saving demands clears
+  // it, so a deleted Maintenance head does not come back).
+  if (!record?.maintenance) return [];
+  const legacy = normaliseSettings(record.maintenance);
+  const months = frequencyMonths(legacy.billingCycle);
+  const memberAmounts: Record<string, number> = {};
+  Object.entries(record?.memberDues || {}).forEach(([memberId, dues]) => {
+    if (isAmount(dues?.monthlyCharge)) {
+      memberAmounts[memberId] = round2(dues.monthlyCharge * months);
+    }
+  });
+  if (!legacy.monthlyCharge && Object.keys(memberAmounts).length === 0) {
+    return [];
+  }
+  return [
+    {
+      id: LEGACY_MAINTENANCE_HEAD_ID,
+      name: "Maintenance",
+      frequency: legacy.billingCycle,
+      mode: "same",
+      amount: round2(legacy.monthlyCharge * months),
+      memberAmounts,
+      dueDate: null,
+      incomeHead: DEFAULT_PAID_VIA,
+      order: 0,
+    },
+  ];
+}
+
+/** Firebase form of a head (the id is the key). */
+export function demandHeadRecord(head: DemandHead) {
+  return {
+    name: head.name,
+    frequency: head.frequency,
+    mode: head.mode,
+    amount: head.amount,
+    memberAmounts: head.memberAmounts,
+    dueDate: head.frequency === "one-time" ? head.dueDate : null,
+    incomeHead: head.incomeHead,
+    order: head.order,
+  };
+}
+
+/** Does any head charge anybody anything? */
+export function hasAnyDemand(heads: DemandHead[]): boolean {
+  return heads.some(
+    (h) =>
+      (h.mode === "same" && h.amount > 0) ||
+      Object.values(h.memberAmounts).some((v) => v > 0),
+  );
+}
+
+/**
+ * A member's amount for a head. A buyer with no amount of their own pays
+ * what was set for the seller of the flat.
+ */
+export function resolveMemberHeadAmount(
+  head: DemandHead,
+  member: DuesMember,
+  membersById?: Map<string, DuesMember>,
+): { amount: number; source: ChargeSource } {
+  let current: DuesMember | undefined = member;
+  for (let depth = 0; current && depth < 20; depth++) {
+    const value = head.memberAmounts[current.id];
+    if (isAmount(value)) {
+      return { amount: value, source: depth === 0 ? "member" : "inherited" };
+    }
+    current =
+      current.previousMemberId && membersById
+        ? membersById.get(current.previousMemberId)
+        : undefined;
+  }
+  return head.mode === "same"
+    ? { amount: head.amount, source: "default" }
+    : { amount: 0, source: "none" };
 }
 
 /**
@@ -270,6 +485,30 @@ export function getFinancialYearRange(
   };
 }
 
+/**
+ * The financial year before `current` among a society's years: the year
+ * whose label starts one calendar year earlier, else the latest one created
+ * before it.
+ */
+export function findPreviousYear<
+  T extends { id: string; year: string; createdAt?: number },
+>(years: T[], current: { id: string; year?: string; createdAt?: number }) {
+  const others = years.filter((y) => y.id !== current.id);
+  const currentStart = getFinancialYearStart(current.year);
+  if (currentStart) {
+    const match = others.find(
+      (y) =>
+        getFinancialYearStart(y.year)?.getFullYear() ===
+        currentStart.getFullYear() - 1,
+    );
+    if (match) return match;
+  }
+  const currentCreated = current.createdAt ?? Number.POSITIVE_INFINITY;
+  return others
+    .filter((y) => (y.createdAt ?? 0) < currentCreated)
+    .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))[0];
+}
+
 // ---------------------------------------------------------------------------
 // Membership periods
 // ---------------------------------------------------------------------------
@@ -288,9 +527,14 @@ export function lastChargeableMonth(exitDate: number): Date {
 
 /** Is the member liable for the month that starts on `monthStart`? */
 export function isChargeableMonth(member: DuesMember, monthStart: number) {
-  if (isValidDate(member.joinDate) && monthStart < startOfDay(member.joinDate))
+  return isMemberOnDate(member, monthStart);
+}
+
+/** Was the person the member of their flat on this date? */
+export function isMemberOnDate(member: DuesMember, date: number) {
+  if (isValidDate(member.joinDate) && date < startOfDay(member.joinDate))
     return false;
-  if (isValidDate(member.exitDate) && monthStart >= startOfDay(member.exitDate))
+  if (isValidDate(member.exitDate) && date >= startOfDay(member.exitDate))
     return false;
   return true;
 }
@@ -381,39 +625,49 @@ export function formatMemberOptionLabel(member: DuesMember): string {
 }
 
 // ---------------------------------------------------------------------------
-// Demand
+// Demand schedule
 // ---------------------------------------------------------------------------
 
 export interface DemandEntry {
+  headId: string;
   date: number | null;
   particulars: string;
   amount: number;
 }
 
 /**
- * One demand per billing period of the financial year. When a member joins
- * or leaves mid-period only their months are charged ("part period").
+ * Bills raised for one head in a financial year. Recurring heads raise one
+ * bill per period; when a member joins or leaves mid-period only their
+ * months are charged ("part period"). A one-time head is charged to whoever
+ * is the member on its date.
  */
-export function buildDemandSchedule(
+export function buildHeadSchedule(
   yearLabel: string | undefined,
-  monthlyCharge: number,
-  billingCycle: BillingCycle,
+  head: DemandHead,
+  amount: number,
   member?: DuesMember,
 ): DemandEntry[] {
-  if (!(monthlyCharge > 0)) return [];
-
+  if (!(amount > 0)) return [];
   const start = getFinancialYearStart(yearLabel);
+
+  if (head.frequency === "one-time") {
+    const date = head.dueDate ?? start?.getTime() ?? null;
+    if (member && date !== null && !isMemberOnDate(member, date)) return [];
+    return [{ headId: head.id, date, particulars: head.name, amount }];
+  }
+
+  const months = frequencyMonths(head.frequency);
   if (!start) {
     return [
       {
+        headId: head.id,
         date: null,
-        particulars: "Maintenance demand for the year",
-        amount: round2(monthlyCharge * 12),
+        particulars: `${head.name} – for the year`,
+        amount: annualAmount(amount, head.frequency),
       },
     ];
   }
 
-  const months = cycleMonths(billingCycle);
   const entries: DemandEntry[] = [];
   for (let offset = 0; offset < 12; offset += months) {
     const charged: Date[] = [];
@@ -435,12 +689,14 @@ export function buildDemandSchedule(
       charged.length === 1
         ? monthYear(first)
         : `${monthYear(first)} – ${monthYear(last)}`;
+    const partial = charged.length < months;
     entries.push({
+      headId: head.id,
       date: first.getTime(),
-      particulars: `Maintenance – ${period}${
-        charged.length < months ? " (part period)" : ""
-      }`,
-      amount: round2(monthlyCharge * charged.length),
+      particulars: `${head.name} – ${period}${partial ? " (part period)" : ""}`,
+      amount: partial
+        ? round2((amount * charged.length) / months)
+        : round2(amount),
     });
   }
   return entries;
@@ -450,10 +706,20 @@ export function buildDemandSchedule(
 // Matching transactions to members
 // ---------------------------------------------------------------------------
 
-export function isMaintenanceReceipt(t: DuesTransaction): boolean {
+/** Income heads whose receipts reduce a member's dues. */
+export function countedIncomeHeads(heads: DemandHead[]): string[] {
+  const set = new Set(DUES_INCOME_TYPES);
+  heads.forEach((h) => set.add(h.incomeHead));
+  return Array.from(set);
+}
+
+export function isDuesReceipt(
+  t: DuesTransaction,
+  countedHeads: string[] = DUES_INCOME_TYPES,
+): boolean {
   if (t.transactionType !== "income") return false;
   if (!t.incomeType) return true;
-  return MAINTENANCE_INCOME_TYPES.includes(t.incomeType);
+  return countedHeads.includes(t.incomeType);
 }
 
 /**
@@ -489,7 +755,7 @@ function describePayment(t: DuesTransaction): string {
       ? ` – Chq ${t.chequeNumber}`
       : "";
   const head =
-    t.incomeType && t.incomeType !== "Member Contribution A/C"
+    t.incomeType && t.incomeType !== DEFAULT_PAID_VIA
       ? ` (${t.incomeType})`
       : "";
   return `Received${method ? ` by ${method}` : ""}${cheque}${head}`;
@@ -516,25 +782,12 @@ export function resolveOpeningDue(
   return { openingDue: 0, isLegacy: false };
 }
 
-export function resolveMonthlyCharge(
-  settings: MaintenanceSettings,
-  dues?: MemberDuesRecord | null,
-): { monthlyCharge: number; isOverride: boolean } {
-  const override = dues?.monthlyCharge;
-  if (
-    typeof override === "number" &&
-    Number.isFinite(override) &&
-    override >= 0
-  ) {
-    return { monthlyCharge: override, isOverride: true };
-  }
-  return { monthlyCharge: settings.monthlyCharge, isOverride: false };
-}
-
 export interface BuildStatementInput {
   member: DuesMember;
   yearLabel?: string;
-  settings: MaintenanceSettings;
+  demands: DemandHead[];
+  /** Resolved amounts per head (buildYearStatements fills this in). */
+  headAmounts?: Record<string, { amount: number; source: ChargeSource }>;
   dues?: MemberDuesRecord | null;
   /** Legacy personOpeningBalances value (positive = owed TO member). */
   legacyOpening?: number | null;
@@ -552,7 +805,8 @@ type Draft = Omit<StatementRow, "balance" | "upcoming">;
 export function buildMemberStatement({
   member,
   yearLabel,
-  settings,
+  demands,
+  headAmounts,
   dues,
   legacyOpening,
   transactions,
@@ -561,10 +815,11 @@ export function buildMemberStatement({
   now = Date.now(),
 }: BuildStatementInput): MemberStatement {
   const { openingDue, isLegacy } = resolveOpeningDue(dues, legacyOpening);
-  const { monthlyCharge, isOverride } = resolveMonthlyCharge(settings, dues);
+  const countedHeads = countedIncomeHeads(demands);
 
   const drafts: Draft[] = [];
   const otherEntries: DuesTransaction[] = [];
+  const charges: MemberCharge[] = [];
 
   if (transferIn) {
     const amount = transferIn.carry ? round2(transferIn.amount) : 0;
@@ -584,26 +839,41 @@ export function buildMemberStatement({
     });
   }
 
-  buildDemandSchedule(
-    yearLabel,
-    monthlyCharge,
-    settings.billingCycle,
-    member,
-  ).forEach((entry, index) => {
-    drafts.push({
-      key: `demand-${index}`,
-      date: entry.date,
-      particulars: entry.particulars,
-      kind: "demand",
-      debit: entry.amount,
-      credit: 0,
+  demands.forEach((head) => {
+    const resolved =
+      headAmounts?.[head.id] ?? resolveMemberHeadAmount(head, member);
+    const entries = buildHeadSchedule(
+      yearLabel,
+      head,
+      resolved.amount,
+      member,
+    );
+    charges.push({
+      headId: head.id,
+      name: head.name,
+      frequency: head.frequency,
+      amount: resolved.amount,
+      source: resolved.source,
+      demand: round2(entries.reduce((sum, e) => sum + e.amount, 0)),
+    });
+    entries.forEach((entry, index) => {
+      drafts.push({
+        key: `demand-${head.id}-${index}`,
+        date: entry.date,
+        particulars: entry.particulars,
+        kind: "demand",
+        headId: head.id,
+        debit: entry.amount,
+        credit: 0,
+      });
     });
   });
 
+  const paidByHead = new Map<string, number>();
   transactions.forEach((t) => {
     const amount = Number(t.amount) || 0;
     if (isIncomeFromMember(t, member)) {
-      if (!isMaintenanceReceipt(t)) {
+      if (!isDuesReceipt(t, countedHeads)) {
         otherEntries.push(t);
         return;
       }
@@ -620,6 +890,8 @@ export function buildMemberStatement({
           credit: 0,
         });
       } else {
+        const head = t.incomeType || DEFAULT_PAID_VIA;
+        paidByHead.set(head, (paidByHead.get(head) || 0) + amount);
         drafts.push({
           key: t.id,
           date: t.date,
@@ -659,7 +931,8 @@ export function buildMemberStatement({
     });
   }
 
-  // Undated (annual) demand first, then by date and KIND_ORDER.
+  // Undated (annual) demand first, then by date and KIND_ORDER. The sort is
+  // stable, so demands of one date stay in the order of the heads.
   drafts.sort((a, b) => {
     const da = a.date ?? Number.NEGATIVE_INFINITY;
     const dbb = b.date ?? Number.NEGATIVE_INFINITY;
@@ -722,13 +995,16 @@ export function buildMemberStatement({
 
   return {
     member,
-    monthlyCharge,
-    chargeIsOverride: isOverride,
+    charges,
     openingDue,
     openingIsLegacy: isLegacy,
     rows,
     demandTotal: round2(demandTotal),
     paymentTotal: round2(paymentTotal),
+    paidByHead: Array.from(paidByHead, ([incomeHead, amount]) => ({
+      incomeHead,
+      amount: round2(amount),
+    })),
     reversalTotal: round2(reversalTotal),
     netPaid: round2(paymentTotal - reversalTotal),
     transferNet: round2(transferNet),
@@ -752,7 +1028,7 @@ export function buildMemberStatement({
 export interface YearStatementsInput {
   members: DuesMember[];
   yearLabel?: string;
-  settings: MaintenanceSettings;
+  demands: DemandHead[];
   memberDues?: Record<string, MemberDuesRecord | undefined>;
   /** Legacy personOpeningBalances for this year, keyed by person name. */
   legacyOpeningByName?: Record<string, number | undefined>;
@@ -768,7 +1044,7 @@ export interface YearStatementsInput {
 export function buildYearStatements({
   members,
   yearLabel,
-  settings,
+  demands,
   memberDues = {},
   legacyOpeningByName = {},
   transactions,
@@ -819,10 +1095,17 @@ export function buildYearStatements({
       };
     }
 
+    const headAmounts: Record<string, { amount: number; source: ChargeSource }> =
+      {};
+    demands.forEach((head) => {
+      headAmounts[head.id] = resolveMemberHeadAmount(head, member, byId);
+    });
+
     const statement = buildMemberStatement({
       member,
       yearLabel,
-      settings,
+      demands,
+      headAmounts,
       dues: memberDues[member.id],
       legacyOpening: legacyOpeningByName[member.name],
       transactions,

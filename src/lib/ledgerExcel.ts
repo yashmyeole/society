@@ -138,7 +138,7 @@ export function addMemberStatementSheet(
     sheet,
     [
       societyName,
-      `MAINTENANCE LEDGER - ${member.name}${location ? ` (${location})` : ""}`,
+      `DUES LEDGER - ${member.name}${location ? ` (${location})` : ""}`,
       `FINANCIAL YEAR: ${yearLabel}${period ? `  |  Member ${period}` : ""}`,
     ],
     7,
@@ -199,9 +199,13 @@ export function addMemberStatementSheet(
       Math.abs(statement.openingDue),
       balanceStatusLabel(statement.openingDue),
     ],
-    ["Maintenance demand", statement.demandTotal],
-    ["Paid (net of reversals/refunds)", statement.netPaid],
   ];
+  const charged = statement.charges.filter((c) => c.demand > 0);
+  charged.forEach((c) => summary.push([`Demand – ${c.name}`, c.demand]));
+  summary.push(
+    [charged.length > 1 ? "Total demand" : "Demand", statement.demandTotal],
+    ["Paid (net of reversals/refunds)", statement.netPaid],
+  );
   if (statement.transferNet !== 0) {
     summary.push([
       "Balance moved on flat transfer",
@@ -225,7 +229,7 @@ export function addMemberStatementSheet(
     const note = sheet.addRow([
       "",
       "",
-      "Other entries for this member (not adjusted against maintenance)",
+      "Other entries for this member (not adjusted against dues)",
     ]);
     note.getCell(3).font = { bold: true };
     statement.otherEntries.forEach((t) => {
@@ -245,7 +249,10 @@ export function addMemberStatementSheet(
   return sheet;
 }
 
-/** One line per member: opening, demand, paid, closing. */
+/**
+ * One line per member: opening, demand of each head, total demand, paid,
+ * closing.
+ */
 export function addDuesSummarySheet(
   workbook: ExcelJS.Workbook,
   {
@@ -259,12 +266,26 @@ export function addDuesSummarySheet(
   },
 ) {
   const sheet = workbook.addWorksheet("Dues Summary");
+  // Every statement of a year lists the same heads in the same order.
+  const heads = (statements[0]?.charges || []).map((c) => ({
+    id: c.headId,
+    name: c.name,
+  }));
+  const showHeads = heads.length > 1;
+  const headCols = showHeads ? heads.length : 0;
+  // Column numbers (1-based)
+  const demandCol = 6 + headCols;
+  const paidCol = demandCol + 1;
+  const closingCol = demandCol + 2;
+  const lastCol = demandCol + 3;
+
   sheet.columns = [
     { width: 12 },
     { width: 30 },
     { width: 22 },
     { width: 14 },
     { width: 9 },
+    ...Array.from({ length: headCols }, () => ({ width: 14 })),
     { width: 14 },
     { width: 14 },
     { width: 14 },
@@ -273,7 +294,7 @@ export function addDuesSummarySheet(
   addTitle(
     sheet,
     [societyName, "MEMBER-WISE DEMAND vs COLLECTION", `FINANCIAL YEAR: ${yearLabel}`],
-    9,
+    lastCol,
   );
   addHeader(sheet, [
     "Flat",
@@ -281,12 +302,15 @@ export function addDuesSummarySheet(
     "Membership",
     "Opening (₹)",
     "Due/Adv",
-    "Demand (₹)",
+    ...(showHeads ? heads.map((h) => `${h.name} (₹)`) : []),
+    showHeads ? "Total Demand (₹)" : "Demand (₹)",
     "Paid (₹)",
     "Closing (₹)",
     "Due/Adv",
   ]);
 
+  const moneyCols = [4, ...Array.from({ length: headCols }, (_, i) => 6 + i), demandCol, paidCol, closingCol];
+  const headTotals = heads.map(() => 0);
   let demand = 0;
   let paid = 0;
   let totalDue = 0;
@@ -296,29 +320,45 @@ export function addDuesSummarySheet(
     paid += s.netPaid;
     if (s.closingDue > 0) totalDue += s.closingDue;
     else totalAdvance += -s.closingDue;
+    const perHead = heads.map((h, i) => {
+      const value = s.charges.find((c) => c.headId === h.id)?.demand || 0;
+      headTotals[i] += value;
+      return value;
+    });
     const row = sheet.addRow([
       formatMemberLocation(s.member),
       s.member.name,
       membershipLabel(s.member),
       Math.abs(s.openingDue),
       balanceStatusLabel(s.openingDue),
+      ...(showHeads ? perHead : []),
       s.demandTotal,
       s.netPaid,
       Math.abs(s.closingDue),
       balanceStatusLabel(s.closingDue),
     ]);
-    setMoneyFormat(row, [4, 6, 7, 8]);
+    setMoneyFormat(row, moneyCols);
     row.eachCell((c) => (c.border = thinBorder));
   });
 
-  const totalRow = sheet.addRow(["", "TOTAL", "", "", "", demand, paid]);
-  setMoneyFormat(totalRow, [6, 7]);
+  const blanks = (n: number) => Array.from({ length: n }, () => "");
+  const totalRow = sheet.addRow([
+    "",
+    "TOTAL",
+    "",
+    "",
+    "",
+    ...(showHeads ? headTotals : []),
+    demand,
+    paid,
+  ]);
+  setMoneyFormat(totalRow, moneyCols.slice(1, -1));
   styleTotalRow(totalRow);
-  const dueRow = sheet.addRow(["", "Total dues receivable", "", "", "", "", "", totalDue, "Due"]);
-  setMoneyFormat(dueRow, [8]);
+  const dueRow = sheet.addRow(["", "Total dues receivable", ...blanks(closingCol - 3), totalDue, "Due"]);
+  setMoneyFormat(dueRow, [closingCol]);
   styleTotalRow(dueRow);
-  const advRow = sheet.addRow(["", "Total advance received", "", "", "", "", "", totalAdvance, "Advance"]);
-  setMoneyFormat(advRow, [8]);
+  const advRow = sheet.addRow(["", "Total advance received", ...blanks(closingCol - 3), totalAdvance, "Advance"]);
+  setMoneyFormat(advRow, [closingCol]);
   styleTotalRow(advRow);
   return sheet;
 }

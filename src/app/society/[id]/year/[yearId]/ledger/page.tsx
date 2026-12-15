@@ -12,29 +12,30 @@ import { HeaderActions } from "@/components/HeaderActions";
 import { SearchableSelect } from "@/components/SearchableSelect";
 import { formatDate } from "@/lib/dateFormat";
 import {
-  type BillingCycle,
   type DuesMember,
   type DuesTransaction,
-  type MaintenanceSettings,
+  type MemberCharge,
   type MemberDuesRecord,
   type MemberStatement,
   ADVANCE_REFUND_EXPENSE_TYPE,
-  BILLING_CYCLE_OPTIONS,
-  MAINTENANCE_INCOME_TYPES,
+  annualAmount,
   balanceStatus,
   buildYearStatements,
-  cycleMonths,
+  countedIncomeHeads,
   decodeDbKey,
   encodeDbKey,
+  findPreviousYear,
   formatDueBalance,
   formatMemberLocation,
   formatMemberOptionLabel,
-  getFinancialYearStart,
+  frequencyLabel,
+  frequencyPer,
+  hasAnyDemand,
   isFormerMember,
   isMemberActiveInYear,
   isStatementRelevant,
   membershipLabel,
-  normaliseSettings,
+  normaliseDemands,
   orderMembersByFlat,
 } from "@/lib/memberDues";
 import {
@@ -55,7 +56,10 @@ interface FinancialYearRecord {
   societyId?: string;
   userId?: string;
   createdAt?: number;
-  maintenance?: Partial<MaintenanceSettings>;
+  /** Demand heads of the year (see memberDues.ts). */
+  demands?: Record<string, unknown>;
+  /** Legacy single maintenance setting. */
+  maintenance?: unknown;
   memberDues?: Record<string, MemberDuesRecord>;
   /** Opening balances for non-member ledgers, keyed by encoded name. */
   personOpeningBalances?: Record<string, number>;
@@ -108,6 +112,16 @@ const signedAmount = (t: DuesTransaction) =>
       : t.amount
     : -t.amount;
 
+/** "Maintenance ₹500.00 per month" for a member's charge. */
+const describeCharge = (c: MemberCharge) =>
+  `${c.name} ${money(c.amount)} ${frequencyPer(c.frequency)}${
+    c.source === "member"
+      ? " (this flat)"
+      : c.source === "inherited"
+        ? " (as seller)"
+        : ""
+  }`;
+
 const transactionHeadOptions = (
   heads: Array<{ head: string; type: "income" | "expense" }>,
 ) =>
@@ -135,19 +149,11 @@ export default function LedgerPage() {
   const [fetched, setFetched] = useState(false);
   const [saving, setSaving] = useState(false);
 
-  // Maintenance settings editor
-  const [editingSettings, setEditingSettings] = useState(false);
-  const [settingsForm, setSettingsForm] = useState({
-    monthlyCharge: "",
-    billingCycle: "monthly" as BillingCycle,
-  });
-
-  // Member opening balance / charge editor
+  // Member opening balance editor
   const [editingDues, setEditingDues] = useState(false);
   const [duesForm, setDuesForm] = useState({
     openingAmount: "",
     openingType: "arrears" as "arrears" | "advance",
-    monthlyCharge: "",
   });
 
   // Non-member opening balance editor
@@ -288,10 +294,7 @@ export default function LedgerPage() {
   // ---------------------------------------------------------------------
 
   const yearLabel = year?.year || "";
-  const settings = useMemo(
-    () => normaliseSettings(year?.maintenance),
-    [year],
-  );
+  const demands = useMemo(() => normaliseDemands(year), [year]);
   const memberDues = useMemo(() => year?.memberDues || {}, [year]);
 
   const yearTransactions = useMemo(
@@ -304,12 +307,12 @@ export default function LedgerPage() {
       buildYearStatements({
         members,
         yearLabel,
-        settings,
+        demands,
         memberDues,
         legacyOpeningByName: legacyBalances[yearId],
         transactions: yearTransactions,
       }),
-    [members, yearLabel, settings, memberDues, legacyBalances, yearId, yearTransactions],
+    [members, yearLabel, demands, memberDues, legacyBalances, yearId, yearTransactions],
   );
 
   const summaryStatements = useMemo(
@@ -334,6 +337,21 @@ export default function LedgerPage() {
       else advance += -s.closingDue;
     });
     return { demand, paid, due, advance };
+  }, [summaryStatements]);
+
+  // Year total of each demand head over all members.
+  const demandHeadTotals = useMemo(() => {
+    const totals = new Map<string, { total: number; flats: number }>();
+    summaryStatements.forEach((s) => {
+      s.charges.forEach((c) => {
+        if (c.demand <= 0) return;
+        const t = totals.get(c.headId) || { total: 0, flats: 0 };
+        t.total += c.demand;
+        t.flats += 1;
+        totals.set(c.headId, t);
+      });
+    });
+    return totals;
   }, [summaryStatements]);
 
   const memberNameSet = useMemo(
@@ -421,22 +439,15 @@ export default function LedgerPage() {
     return null;
   }, [selectedTransactionHead, selectedOtherName, yearTransactions, otherOpeningBalance]);
 
-  const previousYear = useMemo(() => {
-    const currentStart = getFinancialYearStart(yearLabel);
-    const others = societyYears.filter((y) => y.id !== yearId);
-    if (currentStart) {
-      const match = others.find(
-        (y) =>
-          getFinancialYearStart(y.year)?.getFullYear() ===
-          currentStart.getFullYear() - 1,
-      );
-      if (match) return match;
-    }
-    const currentCreated = year?.createdAt ?? Number.POSITIVE_INFINITY;
-    return others
-      .filter((y) => (y.createdAt ?? 0) < currentCreated)
-      .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))[0];
-  }, [societyYears, yearId, yearLabel, year]);
+  const previousYear = useMemo(
+    () =>
+      findPreviousYear(societyYears, {
+        id: yearId,
+        year: yearLabel,
+        createdAt: year?.createdAt,
+      }),
+    [societyYears, yearId, yearLabel, year],
+  );
 
   // ---------------------------------------------------------------------
   // Actions
@@ -475,47 +486,12 @@ export default function LedgerPage() {
     );
   };
 
-  const startEditSettings = () => {
-    setSettingsForm({
-      monthlyCharge: settings.monthlyCharge ? String(settings.monthlyCharge) : "",
-      billingCycle: settings.billingCycle,
-    });
-    setEditingSettings(true);
-  };
-
-  const handleSaveSettings = async () => {
-    const monthlyCharge = settingsForm.monthlyCharge
-      ? parseFloat(settingsForm.monthlyCharge)
-      : 0;
-    if (isNaN(monthlyCharge) || monthlyCharge < 0) {
-      alert("Please enter a valid monthly maintenance amount");
-      return;
-    }
-    const next: MaintenanceSettings = {
-      monthlyCharge,
-      billingCycle: settingsForm.billingCycle,
-    };
-    setSaving(true);
-    try {
-      await set(ref(db, `financialYears/${yearId}/maintenance`), next);
-      setYear((prev) => (prev ? { ...prev, maintenance: next } : prev));
-      setEditingSettings(false);
-    } catch (error) {
-      console.error("Error saving maintenance settings:", error);
-      alert("Error saving maintenance settings");
-    } finally {
-      setSaving(false);
-    }
-  };
-
   const startEditDues = () => {
     if (!selectedMember || !selectedStatement) return;
     const opening = selectedStatement.openingDue;
-    const override = memberDues[selectedMember.id]?.monthlyCharge;
     setDuesForm({
       openingAmount: opening ? String(Math.abs(opening)) : "",
       openingType: opening < 0 ? "advance" : "arrears",
-      monthlyCharge: typeof override === "number" ? String(override) : "",
     });
     setEditingDues(true);
   };
@@ -529,29 +505,26 @@ export default function LedgerPage() {
       alert("Please enter the opening balance as a positive amount");
       return;
     }
-    const charge =
-      duesForm.monthlyCharge.trim() === ""
-        ? null
-        : parseFloat(duesForm.monthlyCharge);
-    if (charge !== null && (isNaN(charge) || charge < 0)) {
-      alert("Please enter a valid monthly charge, or leave it empty");
-      return;
-    }
-    const record: MemberDuesRecord = {
-      openingDue: duesForm.openingType === "advance" ? -amount : amount,
-      monthlyCharge: charge,
-    };
+    const openingDue = duesForm.openingType === "advance" ? -amount : amount;
     setSaving(true);
     try {
-      await set(
+      // update() keeps other fields of the record (e.g. an old per-member
+      // maintenance rate that the legacy setting still uses).
+      await update(
         ref(db, `financialYears/${yearId}/memberDues/${selectedMember.id}`),
-        record,
+        { openingDue },
       );
       setYear((prev) =>
         prev
           ? {
               ...prev,
-              memberDues: { ...(prev.memberDues || {}), [selectedMember.id]: record },
+              memberDues: {
+                ...(prev.memberDues || {}),
+                [selectedMember.id]: {
+                  ...(prev.memberDues?.[selectedMember.id] || {}),
+                  openingDue,
+                },
+              },
             }
           : prev,
       );
@@ -600,14 +573,11 @@ export default function LedgerPage() {
 
   const handleCarryForward = async () => {
     if (!previousYear) return;
-    const prevSettings = normaliseSettings(previousYear.maintenance);
+    const prevDemands = normaliseDemands(previousYear);
     const prevDues = previousYear.memberDues || {};
-    const hasOverride = Object.values(prevDues).some(
-      (d) => typeof d?.monthlyCharge === "number",
-    );
-    if (!prevSettings.monthlyCharge && !hasOverride) {
+    if (!hasAnyDemand(prevDemands)) {
       alert(
-        `Maintenance demand is not set for FY ${previousYear.year}. Open that year's ledger and set it first, otherwise every payment would look like an advance.`,
+        `No demands are set for FY ${previousYear.year}. Open that year's Demands tab and add them first, otherwise every payment would look like an advance.`,
       );
       return;
     }
@@ -615,7 +585,7 @@ export default function LedgerPage() {
     const prevStatements = buildYearStatements({
       members,
       yearLabel: previousYear.year,
-      settings: prevSettings,
+      demands: prevDemands,
       memberDues: prevDues,
       legacyOpeningByName: legacyBalances[previousYear.id],
       transactions: societyTransactions.filter(
@@ -762,10 +732,13 @@ export default function LedgerPage() {
     })),
   ];
 
-  const annualDemand = settings.monthlyCharge * 12;
-  const cycleLabel =
-    BILLING_CYCLE_OPTIONS.find((c) => c.value === settings.billingCycle)
-      ?.label || "Monthly";
+  const demandsPath = `/society/${societyId}/year/${yearId}/demands`;
+  const anyDemand = hasAnyDemand(demands);
+  const yearDemandTotal = Array.from(demandHeadTotals.values()).reduce(
+    (sum, t) => sum + t.total,
+    0,
+  );
+  const notSavedYet = !year?.demands && demands.length > 0;
 
   // ---------------------------------------------------------------------
   // Render helpers
@@ -785,7 +758,7 @@ export default function LedgerPage() {
             {period && (
               <p>
                 <span className="font-semibold">{member.name}</span> is
-                charged maintenance {period}.
+                charged for the flat {period}.
               </p>
             )}
             {seller && member.joinDate && (
@@ -836,11 +809,17 @@ export default function LedgerPage() {
           </div>
         )}
 
-        {statement.monthlyCharge === 0 && (
+        {!statement.charges.some((c) => c.amount > 0) && (
           <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 mb-4 text-sm text-amber-800">
-            No maintenance demand is set for this member, so the ledger only
-            shows payments. Set the monthly maintenance in &quot;Maintenance
-            Demand&quot; above to see dues and advances.
+            No demand is set for this member, so the ledger only shows
+            payments.{" "}
+            <button
+              className="font-semibold underline"
+              onClick={() => router.push(demandsPath)}
+            >
+              Add demands
+            </button>{" "}
+            to see dues and advances.
           </div>
         )}
 
@@ -868,10 +847,13 @@ export default function LedgerPage() {
             <p className="text-2xl font-bold text-slate-800">
               {money(statement.demandTotal)}
             </p>
-            <p className="text-xs text-gray-500 mt-1">
-              {money(statement.monthlyCharge)} / month
-              {statement.chargeIsOverride ? " (member rate)" : ""}
-            </p>
+            {statement.charges
+              .filter((c) => c.demand > 0)
+              .map((c) => (
+                <p key={c.headId} className="text-xs text-gray-500 mt-1">
+                  {c.name}: {money(c.demand)}
+                </p>
+              ))}
           </div>
           <div className="kpi-card p-6">
             <h3 className="text-sm font-semibold text-gray-600 mb-2">
@@ -883,7 +865,7 @@ export default function LedgerPage() {
             <p className="text-xs text-gray-500 mt-1">
               {statement.reversalTotal > 0
                 ? `After ${money(statement.reversalTotal)} reversed/refunded`
-                : "Maintenance receipts"}
+                : "Receipts towards dues"}
             </p>
           </div>
           <div
@@ -933,7 +915,7 @@ export default function LedgerPage() {
         >
           <div className="bg-gray-50 border-b border-gray-200 p-4">
             <h3 className="text-xl font-bold text-gray-900">
-              Maintenance Ledger – {member.name}
+              Dues Ledger – {member.name}
             </h3>
             <p className="text-sm text-gray-600">
               {[formatMemberLocation(member), `FY ${yearLabel}`]
@@ -1059,7 +1041,7 @@ export default function LedgerPage() {
               Other entries for {member.name}
             </h3>
             <p className="text-sm text-gray-600 mb-3">
-              Not adjusted against maintenance (e.g. transfer fee, donation).
+              Not adjusted against dues (e.g. transfer fee, donation).
             </p>
             <div className="overflow-x-auto">
               <table className="w-full text-sm">
@@ -1270,6 +1252,12 @@ export default function LedgerPage() {
               }}
               actions={[
                 {
+                  id: "demands",
+                  label: "Demands",
+                  onClick: () => router.push(demandsPath),
+                  variant: "neutral",
+                },
+                {
                   id: "back",
                   label: "Back",
                   onClick: () => router.back(),
@@ -1292,124 +1280,101 @@ export default function LedgerPage() {
             <p className="text-gray-600">Financial Year: {yearLabel}</p>
           </div>
 
-          {/* Maintenance Demand Settings */}
+          {/* Demands of the year */}
           <div className="surface-card p-4 sm:p-6 mb-6">
             <div className="flex flex-wrap items-start justify-between gap-3 mb-3">
               <div>
-                <h3 className="text-xl font-bold text-gray-900">
-                  Maintenance Demand
-                </h3>
+                <h3 className="text-xl font-bold text-gray-900">Demands</h3>
                 <p className="text-sm text-gray-600">
-                  What each flat is charged in FY {yearLabel}. Dues and
-                  advances are worked out against this.
+                  What members are charged in FY {yearLabel}. Dues and
+                  advances are worked out against the total of all demands.
                 </p>
               </div>
-              {!editingSettings && (
-                <button
-                  onClick={startEditSettings}
-                  className="px-3 py-1.5 btn-primary text-white rounded-md font-medium text-sm"
-                >
-                  {settings.monthlyCharge ? "Edit" : "Set Demand"}
-                </button>
-              )}
+              <button
+                onClick={() => router.push(demandsPath)}
+                className="px-3 py-1.5 btn-primary text-white rounded-md font-medium text-sm"
+              >
+                {demands.length ? "Manage Demands" : "Add Demands"}
+              </button>
             </div>
 
-            {editingSettings ? (
-              <div className="flex flex-col sm:flex-row gap-3 sm:items-end">
-                <div className="flex-1">
-                  <label className="block text-sm font-semibold text-gray-700 mb-1">
-                    Maintenance per flat per month (₹)
-                  </label>
-                  <input
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    value={settingsForm.monthlyCharge}
-                    onChange={(e) =>
-                      setSettingsForm({
-                        ...settingsForm,
-                        monthlyCharge: e.target.value,
-                      })
-                    }
-                    className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
-                    placeholder="e.g. 1000"
-                    autoFocus
-                  />
-                </div>
-                <div className="sm:w-48">
-                  <label className="block text-sm font-semibold text-gray-700 mb-1">
-                    Billed
-                  </label>
-                  <select
-                    value={settingsForm.billingCycle}
-                    onChange={(e) =>
-                      setSettingsForm({
-                        ...settingsForm,
-                        billingCycle: e.target.value as BillingCycle,
-                      })
-                    }
-                    className="w-full px-3 py-2 border border-gray-300 rounded-md"
-                  >
-                    {BILLING_CYCLE_OPTIONS.map((c) => (
-                      <option key={c.value} value={c.value}>
-                        {c.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div className="flex gap-2">
-                  <button
-                    onClick={handleSaveSettings}
-                    disabled={saving}
-                    className="px-4 py-2 btn-success text-white rounded-md font-medium text-sm disabled:opacity-50"
-                  >
-                    Save
-                  </button>
-                  <button
-                    onClick={() => setEditingSettings(false)}
-                    className="px-4 py-2 btn-neutral rounded-md font-medium text-sm"
-                  >
-                    Cancel
-                  </button>
-                </div>
-              </div>
-            ) : settings.monthlyCharge ? (
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div className="surface-card-soft p-3">
-                  <p className="text-xs text-gray-500">Per flat per month</p>
-                  <p className="text-lg font-bold text-gray-900">
-                    {money(settings.monthlyCharge)}
-                  </p>
-                </div>
-                <div className="surface-card-soft p-3">
-                  <p className="text-xs text-gray-500">Bill raised</p>
-                  <p className="text-lg font-bold text-gray-900">
-                    {cycleLabel} ·{" "}
-                    {money(
-                      settings.monthlyCharge * cycleMonths(settings.billingCycle),
-                    )}
-                  </p>
-                </div>
-                <div className="surface-card-soft p-3">
-                  <p className="text-xs text-gray-500">Per flat per year</p>
-                  <p className="text-lg font-bold text-gray-900">
-                    {money(annualDemand)}
-                  </p>
-                </div>
+            {notSavedYet && (
+              <p className="rounded-lg border border-blue-200 bg-blue-50 p-3 text-sm text-blue-900 mb-3">
+                Your maintenance setting is now the &quot;Maintenance&quot;
+                demand. Add more demands (sinking fund, parking, one-time
+                contributions, …) from Manage Demands.
+              </p>
+            )}
+
+            {anyDemand ? (
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead className="border-b border-gray-200 text-gray-600">
+                    <tr>
+                      <th className="py-2 pr-4 text-left font-semibold">
+                        Purpose
+                      </th>
+                      <th className="py-2 pr-4 text-left font-semibold">
+                        Charged
+                      </th>
+                      <th className="py-2 text-right font-semibold">
+                        Total for year
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {demands.map((d) => {
+                      const totals = demandHeadTotals.get(d.id);
+                      const differs = Object.keys(d.memberAmounts).length;
+                      return (
+                        <tr key={d.id} className="border-b border-gray-100">
+                          <td className="py-2 pr-4 font-medium text-gray-900">
+                            {d.name}
+                          </td>
+                          <td className="py-2 pr-4 text-gray-700">
+                            {d.mode === "same"
+                              ? `${money(d.amount)} ${frequencyPer(d.frequency)} per flat${
+                                  d.frequency !== "one-time"
+                                    ? ` (${money(annualAmount(d.amount, d.frequency))} a year)`
+                                    : ""
+                                }${differs ? ` · ${differs} flat${differs === 1 ? "" : "s"} different` : ""}`
+                              : `${frequencyLabel(d.frequency)} · own amount per flat`}
+                          </td>
+                          <td className="py-2 text-right whitespace-nowrap font-semibold text-gray-900">
+                            {money(totals?.total || 0)}
+                            <span className="block text-xs font-normal text-gray-500">
+                              {totals?.flats || 0} flat
+                              {totals?.flats === 1 ? "" : "s"}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                  <tfoot className="font-bold">
+                    <tr>
+                      <td className="py-2 pr-4" colSpan={2}>
+                        Total demand
+                      </td>
+                      <td className="py-2 text-right whitespace-nowrap">
+                        {money(yearDemandTotal)}
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
               </div>
             ) : (
               <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">
-                Not set yet. Until it is set, member ledgers only show what
-                was paid, not what is due or paid in advance.
+                No demands yet. Until they are added, member ledgers only show
+                what was paid, not what is due or paid in advance.
               </p>
             )}
 
             <p className="text-xs text-gray-500 mt-3">
-              Counted as maintenance paid: {MAINTENANCE_INCOME_TYPES.join(", ")}.
-              An &quot;{ADVANCE_REFUND_EXPENSE_TYPE}&quot; expense with the
-              member&apos;s name in its notes is treated as a refund of their
-              advance. Flats with a different rate can be set per member
-              below.
+              Counted as paid towards dues:{" "}
+              {countedIncomeHeads(demands).join(", ")}. An &quot;
+              {ADVANCE_REFUND_EXPENSE_TYPE}&quot; expense with the member&apos;s
+              name in its notes is treated as a refund of their advance.
             </p>
 
             {previousYear && (
@@ -1483,7 +1448,7 @@ export default function LedgerPage() {
               {selectedMember && selectedStatement && (
                 <div className="surface-card-soft p-4">
                   <p className="text-sm font-semibold text-gray-700 mb-2">
-                    Opening balance &amp; rate for {selectedMember.name}
+                    Opening balance for {selectedMember.name}
                   </p>
                   {editingDues ? (
                     <div className="flex flex-col gap-3">
@@ -1523,26 +1488,6 @@ export default function LedgerPage() {
                           </option>
                         </select>
                       </div>
-                      <div>
-                        <label className="block text-xs font-semibold text-gray-600 mb-1">
-                          Monthly maintenance for this member (leave empty to
-                          use {money(settings.monthlyCharge)})
-                        </label>
-                        <input
-                          type="number"
-                          min="0"
-                          step="0.01"
-                          value={duesForm.monthlyCharge}
-                          onChange={(e) =>
-                            setDuesForm({
-                              ...duesForm,
-                              monthlyCharge: e.target.value,
-                            })
-                          }
-                          className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
-                          placeholder={`Default ${money(settings.monthlyCharge)}`}
-                        />
-                      </div>
                       <div className="flex gap-2">
                         <button
                           onClick={handleSaveDues}
@@ -1577,11 +1522,21 @@ export default function LedgerPage() {
                           {selectedStatement.openingIsLegacy
                             ? " (from the old opening balance; save to confirm)"
                             : ""}
+                        </p>
+                        <p className="text-xs text-gray-600 mt-1">
+                          {selectedStatement.charges.some((c) => c.amount > 0)
+                            ? `Charged: ${selectedStatement.charges
+                                .filter((c) => c.amount > 0)
+                                .map(describeCharge)
+                                .join(" · ")}`
+                            : "No demand set for this member"}
                           {" · "}
-                          {money(selectedStatement.monthlyCharge)} / month
-                          {selectedStatement.chargeIsOverride
-                            ? " (member rate)"
-                            : ""}
+                          <button
+                            className="text-blue-600 underline"
+                            onClick={() => router.push(demandsPath)}
+                          >
+                            change in Demands
+                          </button>
                         </p>
                       </div>
                       <button
@@ -1756,7 +1711,13 @@ export default function LedgerPage() {
                           >
                             {formatDueBalance(s.openingDue)}
                           </td>
-                          <td className="px-4 py-3 text-right whitespace-nowrap text-slate-800">
+                          <td
+                            className="px-4 py-3 text-right whitespace-nowrap text-slate-800"
+                            title={s.charges
+                              .filter((c) => c.demand > 0)
+                              .map((c) => `${c.name}: ${money(c.demand)}`)
+                              .join("\n")}
+                          >
                             {money(s.demandTotal)}
                           </td>
                           <td className="px-4 py-3 text-right whitespace-nowrap text-blue-600">

@@ -251,7 +251,7 @@ export default function SocietyPage() {
                     </p>
                   </div>
 
-                  <div className="px-6 py-3 bg-slate-50/60 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <div className="px-6 py-3 bg-slate-50/60 border-t border-slate-200 grid grid-cols-2 sm:grid-cols-4 gap-2">
                     <button
                       onClick={() =>
                         router.push(
@@ -281,6 +281,16 @@ export default function SocietyPage() {
                       className="flex-1 px-3 py-2 rounded-lg border border-violet-200 bg-violet-50 text-violet-700 text-sm transition-colors font-semibold hover:bg-violet-100"
                     >
                       Ledger
+                    </button>
+                    <button
+                      onClick={() =>
+                        router.push(
+                          `/society/${societyId}/year/${fy.id}/demands`,
+                        )
+                      }
+                      className="flex-1 px-3 py-2 rounded-lg border border-amber-200 bg-amber-50 text-amber-700 text-sm transition-colors font-semibold hover:bg-amber-100"
+                    >
+                      Demands
                     </button>
                   </div>
                 </div>

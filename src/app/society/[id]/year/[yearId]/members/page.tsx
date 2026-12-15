@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { useRouter, useParams } from "next/navigation";
 import { signOut } from "firebase/auth";
 import { ref, get, push, set, update } from "firebase/database";
@@ -12,12 +12,15 @@ import { HeaderActions } from "@/components/HeaderActions";
 import { ProtectedRoute } from "@/components/ProtectedRoute";
 import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
 import {
+  type MemberDuesRecord,
   type TransferBalanceMode,
+  buildYearStatements,
   firstChargeableMonth,
   isFormerMember,
   lastChargeableMonth,
   membershipLabel,
   monthYear,
+  normaliseDemands,
   orderMembersByFlat,
 } from "@/lib/memberDues";
 
@@ -37,6 +40,13 @@ interface Member {
 
 interface Society {
   name: string;
+}
+
+interface FinancialYearRecord {
+  year?: string;
+  demands?: Record<string, unknown>;
+  maintenance?: unknown;
+  memberDues?: Record<string, MemberDuesRecord>;
 }
 
 interface MemberRecord {
@@ -84,6 +94,7 @@ export default function MembersPage() {
   const societyId = params.id as string;
   const yearId = params.yearId as string;
   const [society, setSociety] = useState<Society | null>(null);
+  const [year, setYear] = useState<FinancialYearRecord | null>(null);
   const [members, setMembers] = useState<Member[]>([]);
   const [receiptCounts, setReceiptCounts] = useState<Record<
     string,
@@ -121,6 +132,19 @@ export default function MembersPage() {
       const societySnapshot = await get(societyRef);
       if (societySnapshot.exists()) {
         setSociety(societySnapshot.val() as Society);
+      }
+
+      // Demands of this year (shown on each member card)
+      try {
+        const yearSnapshot = await get(ref(db, `financialYears/${yearId}`));
+        setYear(
+          yearSnapshot.exists()
+            ? (yearSnapshot.val() as FinancialYearRecord)
+            : null,
+        );
+      } catch (error) {
+        console.error("Error fetching financial year:", error);
+        setYear(null);
       }
 
       // Fetch members
@@ -178,6 +202,20 @@ export default function MembersPage() {
       setLoading(false);
     }
   };
+
+  const demands = useMemo(() => normaliseDemands(year), [year]);
+  // Demand of the year per member (no payments needed for this).
+  const yearDemand = useMemo(
+    () =>
+      buildYearStatements({
+        members,
+        yearLabel: year?.year,
+        demands,
+        transactions: [],
+      }),
+    [members, year, demands],
+  );
+  const demandsPath = `/society/${societyId}/year/${yearId}/demands`;
 
   const memberById = (id?: string | null) =>
     id ? members.find((m) => m.id === id) : undefined;
@@ -487,9 +525,36 @@ export default function MembersPage() {
           </p>
           {period && (
             <p className="text-gray-600">
-              <span className="font-semibold">Maintenance:</span> {period}
+              <span className="font-semibold">Membership:</span> {period}
             </p>
           )}
+          {(() => {
+            const statement = yearDemand.get(member.id);
+            const charged = (statement?.charges || []).filter(
+              (c) => c.demand > 0,
+            );
+            if (demands.length === 0 || (charged.length === 0 && former))
+              return null;
+            return (
+              <p className="text-gray-600">
+                <span className="font-semibold">
+                  Demand{year?.year ? ` FY ${year.year}` : ""}:
+                </span>{" "}
+                {charged.length === 0 ? (
+                  <span className="text-gray-500">none</span>
+                ) : (
+                  <>
+                    ₹{(statement?.demandTotal || 0).toFixed(2)}
+                    <span className="block text-xs text-gray-500">
+                      {charged
+                        .map((c) => `${c.name} ₹${c.demand.toFixed(2)}`)
+                        .join(" · ")}
+                    </span>
+                  </>
+                )}
+              </p>
+            );
+          })()}
           {seller && member.joinDate && (
             <p className="text-sm text-blue-700">
               Bought from {seller.name} on {formatDate(member.joinDate)}
@@ -575,7 +640,17 @@ export default function MembersPage() {
                 </h1>
                 <p className="text-gray-600">Members Management</p>
               </div>
-              <HeaderActions onLogout={handleLogout} />
+              <HeaderActions
+                onLogout={handleLogout}
+                actions={[
+                  {
+                    id: "demands",
+                    label: "Demands",
+                    onClick: () => router.push(demandsPath),
+                    variant: "primary",
+                  },
+                ]}
+              />
             </div>
           </div>
         </header>
@@ -722,8 +797,8 @@ export default function MembersPage() {
                 className="w-full"
               />
               <p className="text-xs text-gray-500 mt-1">
-                Leave empty for existing members. Maintenance is charged from
-                the first month starting on or after this date. If this person
+                Leave empty for existing members. Demands are charged from the
+                first month starting on or after this date. If this person
                 bought a flat from a current member, use &quot;Transfer
                 Flat&quot; on the seller instead.
               </p>
@@ -1002,7 +1077,7 @@ export default function MembersPage() {
 
             {transferPreview && (
               <div className="rounded-lg border border-blue-200 bg-blue-50 p-3 text-sm text-blue-900">
-                Maintenance up to{" "}
+                Monthly demands up to{" "}
                 <span className="font-semibold">
                   {transferPreview.sellerTill}
                 </span>{" "}
@@ -1010,7 +1085,9 @@ export default function MembersPage() {
                 <span className="font-semibold">
                   {transferPreview.buyerFrom}
                 </span>{" "}
-                it is charged to {transferForm.name.trim() || "the new owner"}.
+                to {transferForm.name.trim() || "the new owner"}, at the same
+                amounts unless you change them in Demands. One-time demands go
+                to whoever owns the flat on their date.
               </div>
             )}
             <p className="text-xs text-gray-500">
