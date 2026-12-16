@@ -97,17 +97,48 @@ Where to find it: **Billing → Bills** and **Billing → Demands & interest**,
 Navigation: Overview · Transactions · Cashbook · **Ledger** (Ledgers | Defaulters) ·
 **Billing** (Bills | Demands & interest) · Members · **Reports** – still 7 tabs.
 
-### Phase 2 – next (needs new data or bigger changes)
+### Phase 2 – books an auditor can sign (built, December 2026)
 
-1. **Issue-bill snapshot and year lock** – store each issued bill; show when the ledger has moved away from it; lock a year after audit so back-dated changes are impossible.
-2. **Bank reconciliation** – mark cheque/UPI entries as cleared with the bank date; list uncleared items; BRS.
-3. **Vendors and TDS register** – "Paid to" on expenses, PAN, TDS deducted, challans; per-vendor limits (Income-tax Act 2025, s.393).
-4. **Funds and investments** – sinking/repair fund balances, FD register with maturity alerts.
-5. **Income & expenditure account and balance sheet** – needs a head classification (revenue / fund / capital / contra) and opening balances of funds and assets.
-6. **Receipt cancellation** instead of deletion; a "cheque bounced" action on the receipt itself.
-7. **UPI QR on bills**, e-mail/SMS sending, member self-service portal.
-8. **Audit trail and roles** – who changed what; read-only role for the auditor.
-9. **Budget vs actual**, statutory registers (I, J, share, nomination), Tally export.
+Where to find it: **Accounts** (Final accounts | Funds & FDs | Adjustments |
+Vendors & TDS | Budget | Setup), **Cashbook → Bank reconciliation**,
+**Members → Registers**, **Activity** and **People with access** on the
+society page, **Share link** on a member's ledger.
+
+| # | Feature | Why (research) | How (this codebase) |
+|---|---|---|---|
+| 1 | **Activity log, roles and year lock** – who changed what, with before/after; owner, editor, viewer; lock a year after the audit | Auditors need a trail; a back-dated change after the audit undoes the audit | Every write goes through `saveChanges()` (`audit.ts`): the change and a line under `auditLog/{society}` in one atomic update. Role and lock come from the year layout; edit buttons hide for viewers and in locked years. |
+| 2 | **Receipt cancellation, bounced cheques, issued bills** | Deleting receipts leaves gaps in the series; a bounced cheque must make the amount due again | Cancel keeps the number used and the entry counts nowhere. "Cheque bounced" adds a reversal with the same receipt number plus optional bank charges. Bills can be marked issued; later changes that alter a bill are flagged for re-issue. |
+| 3 | **Bank reconciliation** | Auditor's second check after the cash book | Cheques count when marked cleared, UPI/transfers on the day. BRS for any month end; import a bank statement (CSV/xlsx) to match by amount, date, cheque no. or narration. `brs.ts`. |
+| 4 | **Accounts engine, funds, FDs, adjustments** | An I&E and balance sheet need double entry, fund and asset data | `accounts.ts` turns entries, member charges, opening balances and adjustments into postings. Setup maps each head to income/expense, a fund or a balance-sheet item. FD register with maturity reminders. Year-end adjustments (outstanding, prepaid, accrued, depreciation, FD interest, fund transfers). |
+| 5 | **Final accounts** – Income & Expenditure, Balance Sheet, Trial Balance, account ledgers | What the general body adopts and the auditor certifies | Read off the engine's balances, with checks (missing openings, negative investments, unpaired contra, unlinked receipts, unpaid TDS). Print and Excel. |
+| 6 | **Vendors and TDS** – vendor register, TDS on expenses, monthly TDS due, 26Q dates | Societies are deductors under 194C/194J/194-I (s.393 from FY 2026-27) | `tds.ts`: rates and limits, catch-up once the yearly limit is crossed, 20 % without PAN, due dates and late interest. "TDS Paid" head; PAN/TAN in society details. |
+| 7 | **Sharing, statement links, UPI QR** | Committee members and auditors need access; members want their own statement and an easy way to pay | Owner invites by email (verified email needed). A member's statement can be shared as a link that opens without signing in (`/m/{token}`), with Pay by UPI. QR on bills from a built-in encoder (`qr.ts`). |
+| 8 | **Database rules** | The rules running on the Firebase project are looser than the repo's old file: the app reads whole lists of records there, which that file would refuse | `scripts/database-rules.mjs` writes `database.rules.json`: roles, locked years, append-only log, indexed reads, statement links readable only with the token. |
+| 9 | **Budget, registers, Tally export** | Budget approved at the AGM; I/J/share/nomination registers are statutory; many auditors work in Tally | Budget vs actual per head (`budget.ts`). Registers from details stored on each member (`registers.ts`). Tally XML: ledgers with openings (one per member) and vouchers from the same postings, so Tally's trial balance matches (`tally.ts`). |
+
+Navigation: Overview · Transactions · **Cashbook** (Cash book | Bank
+reconciliation) · Ledger · Billing · **Members** (Members | Registers) ·
+**Accounts** (6 pages) · Reports.
+
+**Before relying on it**
+* Publish `database.rules.json` to the Firebase project (run
+  `node scripts/database-rules.mjs` after changing the script). Until then the
+  looser rules on the project apply, shared access isn't enforced, and
+  members can't open statement links.
+* Enter last year's balance sheet figures in **Accounts → Setup** and the FDs
+  held on 1 April, or the balance sheet shows negative investments.
+
+### Phase 3 – still open
+
+1. **E-mail / SMS sending** of bills, receipts and reminders (needs a mail or
+   SMS provider and the members' consent).
+2. **Member portal with sign-in** – members see all their years, raise
+   complaints; today they get one shared statement link at a time.
+3. **GST returns** for societies above the limit (GSTR-1/3B working).
+4. **Auto-import from the bank** (account aggregator) instead of statement
+   files.
+5. **Tests in the repository** – the checks run while building Phase 2 live
+   outside it; move them into a test runner with the rules emulator.
 
 ---
 
