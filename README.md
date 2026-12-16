@@ -124,6 +124,14 @@ npm run build
 npm start
 ```
 
+### Unit Tests
+
+```bash
+npm run test:unit
+```
+
+Runs the tests in `tests/unit` (dues, interest, bills and reports, bank reconciliation, accounts, TDS, Tally export, budget, sending, member portal) with Node's own test runner. Needs Node 22 or newer; nothing else to install.
+
 ### Database Rules Tests
 
 `database.rules.json` is built by `scripts/database-rules.mjs`: change the script, not the JSON. To check the rules:

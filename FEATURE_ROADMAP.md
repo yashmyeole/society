@@ -128,7 +128,7 @@ reconciliation) · Ledger · Billing · **Members** (Members | Registers) ·
 * Enter last year's balance sheet figures in **Accounts → Setup** and the FDs
   held on 1 April, or the balance sheet shows negative investments.
 
-### Phase 3 – in progress
+### Phase 3 – built, except GST returns and bank auto-import
 
 1. **Sending bills, receipts and reminders – built (December 2026), without a
    provider.** WhatsApp, SMS and e-mail buttons on bills, receipts, reminders
@@ -139,9 +139,17 @@ reconciliation) · Ledger · Billing · **Members** (Members | Registers) ·
    reminder (when, how, amount). Members have an optional e-mail. Sending
    automatically in bulk would need an account with an e-mail/SMS provider
    (and DLT registration for SMS in India) and the members' consent.
-2. **Member portal with sign-in** – members see all their years; today they
-   get one shared statement link at a time. Needs new database rules, so it
-   waits for the rules tests.
+2. **Member portal with sign-in – built (December 2026).** **Members →
+   Member portal** publishes each member's statement for the year under the
+   e-mail saved for them, shows whose statement changed since it was
+   published, and sends invitations by WhatsApp, SMS or e-mail. Members sign
+   up with that e-mail, verify it, and see their flats on the home page:
+   each statement with what is due that day, a UPI link to pay, and tabs for
+   earlier years published. The database lets only that verified e-mail read
+   the copies, and takes copies only for the e-mail saved on the member.
+   Deleting a society, year or member, or changing a member's e-mail, takes
+   its copies (and statement links) down. Publishing needs the updated
+   `database.rules.json` published in Firebase.
 3. **GST returns** for societies above the limit (GSTR-1/3B working).
 4. **Auto-import from the bank** – needs registration as an account
    aggregator user (FIU); not practical for this app. Statement import
@@ -151,8 +159,10 @@ reconciliation) · Ledger · Billing · **Members** (Members | Registers) ·
    ledger, interest, bills and reports, bank reconciliation, accounts, TDS,
    Tally export, budget and registers, UPI/QR/statement links, sending) with
    Node's own test runner and the project's TypeScript – nothing extra to
-   install (Node 22 or later). Tests of the database rules in the Firebase
-   emulator are being written separately.
+   install (Node 22 or later). `npm run test:rules` tests the database rules
+   on the Firebase emulator (75 tests: roles, locked years, activity log,
+   sharing, statement links, member portal, deleted societies); it needs
+   Java 11 or newer.
 
 ---
 

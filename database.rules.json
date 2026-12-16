@@ -19,6 +19,9 @@
         "vendors": {
           ".write": "auth != null && (root.child('societies').child($societyId).child('userId').val() === auth.uid || (auth.token.email_verified === true && root.child('societies').child($societyId).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor'))"
         },
+        "portal": {
+          ".write": "auth != null && (root.child('societies').child($societyId).child('userId').val() === auth.uid || (auth.token.email_verified === true && root.child('societies').child($societyId).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor'))"
+        },
         "invites": {
           "$emailKey": {
             ".validate": "newData.child('email').isString() && newData.child('email').val().toLowerCase().replace('.', ',') === $emailKey && (newData.child('role').val() === 'editor' || newData.child('role').val() === 'viewer')"
@@ -112,6 +115,21 @@
         ".read": "$token.length >= 20",
         ".write": "auth != null && (!data.exists() || (root.child('societies').child(data.child('societyId').val()).child('userId').val() === auth.uid || (auth.token.email_verified === true && root.child('societies').child(data.child('societyId').val()).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor'))) && (!newData.exists() || (root.child('societies').child(newData.child('societyId').val()).child('userId').val() === auth.uid || (auth.token.email_verified === true && root.child('societies').child(newData.child('societyId').val()).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor')))",
         ".validate": "$token.length >= 20 && newData.hasChildren(['societyId', 'yearId', 'memberId'])"
+      }
+    },
+    "memberPortal": {
+      "$emailKey": {
+        ".read": "auth != null && auth.token.email_verified === true && auth.token.email.toLowerCase().replace('.', ',') === $emailKey",
+        "$societyId": {
+          ".write": "auth != null && (root.child('societies').child($societyId).child('userId').val() === auth.uid || (auth.token.email_verified === true && root.child('societies').child($societyId).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor'))",
+          ".validate": "newData.hasChildren()",
+          "$memberId": {
+            ".validate": "newData.hasChildren()",
+            "$yearId": {
+              ".validate": "newData.hasChildren(['v', 'societyId', 'yearId', 'memberId']) && newData.child('societyId').val() === $societyId && newData.child('yearId').val() === $yearId && newData.child('memberId').val() === $memberId && root.child('financialYears').child($yearId).child('societyId').val() === $societyId && root.child('members').child($memberId).child('societyId').val() === $societyId && root.child('members').child($memberId).child('email').val().toLowerCase().replace('.', ',') === $emailKey"
+            }
+          }
+        }
       }
     }
   }

@@ -52,6 +52,11 @@ const USERS = {
   oddRole: { uid: "odd-uid", email: "odd@example.com", email_verified: true },
   stranger: { uid: "stranger-uid", email: "stranger@example.com", email_verified: true },
   otherOwner: { uid: "other-owner-uid", email: "other@example.com", email_verified: true },
+  // Asha (M1), signed in with the e-mail the society saved for her (it saved
+  // it with other capitals), and someone who signed up with that address
+  // without owning the inbox.
+  member: { uid: "member-uid", email: "asha.k@Example.com", email_verified: true },
+  memberImpostor: { uid: "member-impostor-uid", email: "asha.k@example.com", email_verified: false },
 };
 
 /** Same as emailKey() in src/lib/access.ts. */
@@ -72,6 +77,9 @@ const TOKEN = "Tk3nTk3nTk3nTk3nTk3nTk3n"; // 24 characters, S1
 const TOKEN_OTHER = "Other0Society0Statement1"; // 24 characters, S2
 const SHORT_TOKEN = "short-token"; // 11 characters
 const NEW_TOKEN = "NewLinkNewLinkNewLink-_9"; // 24 characters, not used yet
+const ASHA_EMAIL = "Asha.K@Example.com"; // as saved on M1
+const ASHA = emailKey(ASHA_EMAIL); // "asha,k@example,com"
+const RAVI = emailKey("ravi@example.com"); // M_OTHER's, in S2
 
 const invite = (who, role) => ({
   email: USERS[who].email.toLowerCase(),
@@ -118,6 +126,7 @@ function seedData() {
         accounts: { heads: { maintenance: { name: "Maintenance" } } },
         fds: { fd1: { bank: "SBI", amount: 100000, status: "open" } },
         vendors: { v1: { name: "Lift AMC" } },
+        portal: { [M1]: { email: "asha.k@example.com", years: { [Y_OPEN]: { at: 1, byEmail: null, fp: "x", closingDue: 1500 } } } },
       },
       [S2]: { name: "Other CHS", userId: USERS.otherOwner.uid, createdAt: 1 },
     },
@@ -135,8 +144,8 @@ function seedData() {
       [Y_OTHER]: { year: "2025-26", societyId: S2, userId: USERS.otherOwner.uid, createdAt: 2 },
     },
     members: {
-      [M1]: { name: "Asha", flatNumber: "A-101", societyId: S1, userId: owner },
-      [M_OTHER]: { name: "Ravi", flatNumber: "B-1", societyId: S2, userId: USERS.otherOwner.uid },
+      [M1]: { name: "Asha", flatNumber: "A-101", societyId: S1, userId: owner, email: ASHA_EMAIL },
+      [M_OTHER]: { name: "Ravi", flatNumber: "B-1", societyId: S2, userId: USERS.otherOwner.uid, email: "ravi@example.com" },
     },
     transactions: {
       [T_OPEN]: entry(Y_OPEN, owner, { amount: 500 }),
@@ -157,6 +166,10 @@ function seedData() {
       [TOKEN]: statement(S1, Y_OPEN, M1),
       [TOKEN_OTHER]: statement(S2, Y_OTHER, M_OTHER),
       [SHORT_TOKEN]: statement(S1, Y_OPEN, M1),
+    },
+    memberPortal: {
+      [ASHA]: { [S1]: { [M1]: { [Y_OPEN]: statement(S1, Y_OPEN, M1) } } },
+      [RAVI]: { [S2]: { [M_OTHER]: { [Y_OTHER]: statement(S2, Y_OTHER, M_OTHER) } } },
     },
   };
 }
@@ -958,6 +971,160 @@ describe("a deleted society", () => {
       years: () => readWhere("stranger", "financialYears", "societyId", S1),
       members: () => readWhere("stranger", "members", "societyId", S1),
       log: () => read("stranger", `auditLog/${S1}`),
+    });
+  });
+});
+
+// ---- member portal ---------------------------------------------------------------
+
+describe("member portal (memberPortal)", () => {
+  /** One year's copy, where the app puts it. */
+  const copy = (key, societyId, memberId, yearId, value = statement(societyId, yearId, memberId)) => ({
+    [`memberPortal/${key}/${societyId}/${memberId}/${yearId}`]: value,
+  });
+  /** Publishing as the app does: the copy and the society's note. */
+  const publish = (yearId) => ({
+    ...copy(ASHA, S1, M1, yearId, { ...statement(S1, yearId, M1), dueNow: 0 }),
+    [`societies/${S1}/portal/${M1}/email`]: "asha.k@example.com",
+    [`societies/${S1}/portal/${M1}/years/${yearId}`]: { at: 2, byEmail: USERS.editor.email, fp: "abc", closingDue: 1500 },
+  });
+
+  it("a member reads their own statements once their e-mail is verified", async () => {
+    const snap = await assertSucceeds(read("member", `memberPortal/${ASHA}`));
+    assert.deepEqual(keys(snap), [S1]);
+    assert.equal(snap.val()[S1][M1][Y_OPEN].memberName, "Asha");
+    await assertSucceeds(read("member", `memberPortal/${ASHA}/${S1}/${M1}`));
+  });
+
+  it("nobody else reads them, the committee included", async () => {
+    await allFail({
+      "same address, not verified": () => read("memberImpostor", `memberPortal/${ASHA}`),
+      owner: () => read("owner", `memberPortal/${ASHA}`),
+      editor: () => read("editor", `memberPortal/${ASHA}`),
+      stranger: () => read("stranger", `memberPortal/${ASHA}`),
+      "signed out": () => read("anon", `memberPortal/${ASHA}`),
+      "someone else's": () => read("member", `memberPortal/${RAVI}`),
+      "the whole list": () => read("member", "memberPortal"),
+    });
+  });
+
+  it("the society's editors and owner publish, also for a locked year", async () => {
+    for (const who of ["editor", "owner"]) {
+      await assertSucceeds(save(who, S1, publish(Y_OPEN), { action: "publish", entity: "portal" }));
+      // A copy changes none of the books' figures.
+      await assertSucceeds(save(who, S1, publish(Y_LOCKED), { action: "publish", entity: "portal" }));
+    }
+    assert.deepEqual(keys(await read("member", `memberPortal/${ASHA}/${S1}/${M1}`)), [Y_LOCKED, Y_OPEN]);
+  });
+
+  it("viewers, people not verified, strangers, the member and signed-out visitors don't publish", async () => {
+    const one = copy(ASHA, S1, M1, Y_OPEN);
+    const note = { [`societies/${S1}/portal/${M1}/invited`]: { at: 1, via: "sms" } };
+    await allFail({
+      viewer: () => write("viewer", one),
+      "invited, not verified": () => write("unverified", one),
+      "editor's address, not verified": () => write("impostor", one),
+      stranger: () => write("stranger", one),
+      "the member": () => write("member", one),
+      "signed out": () => write("anon", one),
+      "viewer takes it down": () => write("viewer", { [`memberPortal/${ASHA}/${S1}`]: null }),
+      "the member takes it down": () => write("member", { [`memberPortal/${ASHA}/${S1}`]: null }),
+      "viewer's note": () => write("viewer", note),
+      "stranger's note": () => write("stranger", note),
+    });
+  });
+
+  it("only under the e-mail saved for that member, for the society's own members and years", async () => {
+    await env.withSecurityRulesDisabled((context) =>
+      set(ref(context.database(), "members/member-2"), { name: "No Mail", societyId: S1, userId: USERS.owner.uid }),
+    );
+    await allFail({
+      "another e-mail": () => write("editor", copy(keyOf("stranger"), S1, M1, Y_OPEN)),
+      "a member without an e-mail": () => write("editor", copy(ASHA, S1, "member-2", Y_OPEN)),
+      "no such member": () => write("editor", copy(ASHA, S1, "member-none", Y_OPEN)),
+      "a member of another society": () => write("editor", copy(RAVI, S1, M_OTHER, Y_OPEN)),
+      "a year of another society": () => write("editor", copy(ASHA, S1, M1, Y_OTHER)),
+      "names another member": () => write("editor", copy(ASHA, S1, M1, Y_OPEN, statement(S1, Y_OPEN, M_OTHER))),
+      "names another year": () => write("editor", copy(ASHA, S1, M1, Y_OPEN, statement(S1, Y_LOCKED, M1))),
+      "names another society": () => write("editor", copy(ASHA, S1, M1, Y_OPEN, statement(S2, Y_OPEN, M1))),
+      "not a statement": () => write("editor", { [`memberPortal/${ASHA}/${S1}/${M1}`]: "hello" }),
+      "into another society's place": () => write("editor", copy(RAVI, S2, M_OTHER, Y_OTHER)),
+      "another society's down": () => write("editor", { [`memberPortal/${RAVI}/${S2}`]: null }),
+    });
+  });
+
+  it("a changed e-mail: the old address's copies come down in the same save, new ones go to the new address", async () => {
+    const NEW = emailKey("asha.new@example.com");
+    await assertSucceeds(
+      save(
+        "editor",
+        S1,
+        {
+          [`members/${M1}`]: { name: "Asha", flatNumber: "A-101", societyId: S1, userId: USERS.owner.uid, email: "asha.new@example.com" },
+          [`memberPortal/${ASHA}/${S1}/${M1}`]: null,
+          [`societies/${S1}/portal/${M1}/years`]: null,
+          [`societies/${S1}/portal/${M1}/email`]: null,
+        },
+        { entity: "member" },
+      ),
+    );
+    assert.equal((await read("member", `memberPortal/${ASHA}`)).val(), null);
+    await assertFails(write("editor", copy(ASHA, S1, M1, Y_OPEN)));
+    await assertSucceeds(save("editor", S1, copy(NEW, S1, M1, Y_OPEN), { action: "publish", entity: "portal" }));
+  });
+
+  it("deleting the member, the year or the society takes the copies down with it", async () => {
+    await assertSucceeds(
+      save(
+        "owner",
+        S1,
+        {
+          [`financialYears/${Y_OPEN}`]: null,
+          [`publicStatements/${TOKEN}`]: null,
+          [`memberPortal/${ASHA}/${S1}/${M1}/${Y_OPEN}`]: null,
+          [`societies/${S1}/portal/${M1}/years/${Y_OPEN}`]: null,
+        },
+        { action: "delete", entity: "year" },
+      ),
+    );
+    await assertSucceeds(save("editor", S1, publish(Y_LOCKED), { action: "publish", entity: "portal" }));
+    await assertSucceeds(
+      save(
+        "editor",
+        S1,
+        {
+          [`members/${M1}`]: null,
+          [`memberPortal/${ASHA}/${S1}/${M1}`]: null,
+          [`societies/${S1}/portal/${M1}`]: null,
+        },
+        { action: "delete", entity: "member" },
+      ),
+    );
+    assert.equal((await read("member", `memberPortal/${ASHA}`)).val(), null);
+  });
+
+  it("deleting the society takes every copy it published down", async () => {
+    const updates = { [`societies/${S1}`]: null, [`memberPortal/${ASHA}/${S1}`]: null };
+    for (const who of ["editor", "viewer", "unverified", "oddRole"]) updates[`userInvites/${keyOf(who)}/${S1}`] = null;
+    await assertSucceeds(save("owner", S1, updates, { action: "delete", entity: "society" }));
+    assert.equal((await read("member", `memberPortal/${ASHA}`)).val(), null);
+  });
+
+  it("the society's note: editors and the owner keep it, people in the society read it", async () => {
+    for (const who of ["editor", "owner"]) {
+      await assertSucceeds(
+        save(who, S1, { [`societies/${S1}/portal/${M1}/invited`]: { at: 1, via: "whatsapp", byEmail: null, total: 0 } }, {
+          action: "send",
+          entity: "portal",
+        }),
+      );
+    }
+    for (const who of ["owner", "editor", "viewer"]) {
+      assert.deepEqual(keys(await assertSucceeds(read(who, `societies/${S1}/portal`))), [M1], who);
+    }
+    await allFail({
+      stranger: () => read("stranger", `societies/${S1}/portal`),
+      "the member": () => read("member", `societies/${S1}/portal`),
     });
   });
 });

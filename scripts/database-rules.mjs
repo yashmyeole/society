@@ -12,7 +12,9 @@
 // A locked year's books can't change, except the date a cheque reached the
 // bank (bank reconciliation of the next year marks last year's cheques).
 // The activity log is append-only. Statement links are readable by anyone
-// who has the link, and only them.
+// who has the link, and only them. The member portal: a member's statements
+// are readable by whoever signs in with the e-mail saved for that member,
+// once it is verified, and the society copies them only to that e-mail.
 
 import { writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -33,6 +35,8 @@ const yearSociety = (id) => `${year(id)}.child('societyId').val()`;
 const yearLocked = (id) => `${year(id)}.child('lock').exists()`;
 
 const signedIn = (expr) => `auth != null && ${expr}`;
+
+const member = (id) => `root.child('members').child(${id})`;
 
 // Entries: the society comes from the entry's year.
 const entrySociety = (snap) => yearSociety(`${snap}.child('yearId').val()`);
@@ -60,6 +64,8 @@ const rules = {
         accounts: { ".write": signedIn(canWrite("$societyId")) },
         fds: { ".write": signedIn(canWrite("$societyId")) },
         vendors: { ".write": signedIn(canWrite("$societyId")) },
+        // What it published to the member portal, and invitations sent.
+        portal: { ".write": signedIn(canWrite("$societyId")) },
         invites: {
           $emailKey: {
             ".validate":
@@ -160,6 +166,35 @@ const rules = {
           `(!data.exists() || ${canWrite("data.child('societyId').val()")}) && (!newData.exists() || ${canWrite("newData.child('societyId').val()")})`,
         ),
         ".validate": "$token.length >= 20 && newData.hasChildren(['societyId', 'yearId', 'memberId'])",
+      },
+    },
+
+    // The member portal: members' statements under the e-mail the society
+    // saved for them (src/lib/memberPortal.ts). Read by whoever signs in with
+    // that e-mail once it is verified; written by the society's editors and
+    // owner, for its own members and years, only under the member's saved
+    // e-mail. Taking copies down needs no more than being able to write.
+    memberPortal: {
+      $emailKey: {
+        ".read": signedIn(`${verified} && ${emailKey} === $emailKey`),
+        $societyId: {
+          ".write": signedIn(canWrite("$societyId")),
+          ".validate": "newData.hasChildren()",
+          $memberId: {
+            ".validate": "newData.hasChildren()",
+            $yearId: {
+              ".validate": [
+                "newData.hasChildren(['v', 'societyId', 'yearId', 'memberId'])",
+                "newData.child('societyId').val() === $societyId",
+                "newData.child('yearId').val() === $yearId",
+                "newData.child('memberId').val() === $memberId",
+                `${yearSociety("$yearId")} === $societyId`,
+                `${member("$memberId")}.child('societyId').val() === $societyId`,
+                `${member("$memberId")}.child('email').val().toLowerCase().replace('.', ',') === $emailKey`,
+              ].join(" && "),
+            },
+          },
+        },
       },
     },
   },
