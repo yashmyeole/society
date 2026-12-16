@@ -1,30 +1,44 @@
 "use client";
 
 import { useState, useEffect, useMemo, useRef, useCallback } from "react";
-import { useRouter, useParams } from "next/navigation";
-import { signOut } from "firebase/auth";
+import Link from "next/link";
+import { useParams } from "next/navigation";
 import { ref, get, set, update } from "firebase/database";
 import ExcelJS from "exceljs";
-import { auth, db } from "@/lib/firebase";
+import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
-import { ProtectedRoute } from "@/components/ProtectedRoute";
-import { HeaderActions } from "@/components/HeaderActions";
 import { SearchableSelect } from "@/components/SearchableSelect";
+import {
+  Alert,
+  Badge,
+  EmptyState,
+  Field,
+  PageHeader,
+  PageLoader,
+  Section,
+  StatCard,
+} from "@/components/ui";
+import { Icon } from "@/components/Icon";
+import { formatMoney } from "@/lib/format";
 import { formatDate } from "@/lib/dateFormat";
 import {
   type DuesMember,
   type DuesTransaction,
+  type FlatStatement,
   type MemberCharge,
   type MemberDuesRecord,
   type MemberStatement,
   ADVANCE_REFUND_EXPENSE_TYPE,
   annualAmount,
   balanceStatus,
+  buildFlatStatements,
   buildYearStatements,
   countedIncomeHeads,
   decodeDbKey,
   encodeDbKey,
   findPreviousYear,
+  flatKeyOf,
+  flatOwnersLabel,
   formatDueBalance,
   formatMemberLocation,
   formatMemberOptionLabel,
@@ -40,6 +54,8 @@ import {
 } from "@/lib/memberDues";
 import {
   addDuesSummarySheet,
+  addFlatStatementSheet,
+  addFlatSummarySheet,
   addMemberStatementSheet,
   addSimpleLedgerSheet,
   downloadWorkbook,
@@ -91,15 +107,30 @@ type LegacyBalances = Record<string, Record<string, number>>;
 
 const MEMBER_PREFIX = "m:";
 const PERSON_PREFIX = "p:";
+const FLAT_PREFIX = "f:";
 
-const money = (n: number) => `₹${n.toFixed(2)}`;
+/** Member-wise: one ledger per member. Flat-wise: one ledger per flat (all owners). */
+type LedgerView = "member" | "flat";
+const VIEW_STORAGE_KEY = "ledgerView";
 
+/** Due = red, advance = green, nil = neutral. */
 const balanceClass = (balance: number) => {
   const status = balanceStatus(balance);
-  if (status === "due") return "text-red-600";
-  if (status === "advance") return "text-emerald-600";
-  return "text-gray-600";
+  if (status === "due") return "text-out";
+  if (status === "advance") return "text-in";
+  return "text-slate-600";
 };
+
+/** StatCard tone for a dues balance (same colours as balanceClass). */
+const balanceTone = (balance: number): "red" | "green" | "default" => {
+  const status = balanceStatus(balance);
+  if (status === "due") return "red";
+  if (status === "advance") return "green";
+  return "default";
+};
+
+/** Link-styled button/anchor inside an Alert (inherits the alert colour). */
+const inlineLink = "font-semibold underline underline-offset-2 hover:no-underline";
 
 const normaliseName = (name?: string) =>
   (name || "").trim().replace(/\s+/g, " ").toLowerCase();
@@ -114,7 +145,7 @@ const signedAmount = (t: DuesTransaction) =>
 
 /** "Maintenance ₹500.00 per month" for a member's charge. */
 const describeCharge = (c: MemberCharge) =>
-  `${c.name} ${money(c.amount)} ${frequencyPer(c.frequency)}${
+  `${c.name} ${formatMoney(c.amount)} ${frequencyPer(c.frequency)}${
     c.source === "member"
       ? " (this flat)"
       : c.source === "inherited"
@@ -148,6 +179,14 @@ export default function LedgerPage() {
     useState<string>("");
   const [fetched, setFetched] = useState(false);
   const [saving, setSaving] = useState(false);
+  // The page renders "Loading..." first, so reading localStorage here does
+  // not cause a hydration mismatch.
+  const [view, setView] = useState<LedgerView>(() =>
+    typeof window !== "undefined" &&
+    window.localStorage.getItem(VIEW_STORAGE_KEY) === "flat"
+      ? "flat"
+      : "member",
+  );
 
   // Member opening balance editor
   const [editingDues, setEditingDues] = useState(false);
@@ -162,7 +201,6 @@ export default function LedgerPage() {
 
   const resultsRef = useRef<HTMLDivElement>(null);
   const { user } = useAuth();
-  const router = useRouter();
 
   useEffect(() => {
     fetchData();
@@ -354,6 +392,25 @@ export default function LedgerPage() {
     return totals;
   }, [summaryStatements]);
 
+  // Flat-wise: everyone who owned a flat this year, as one ledger per flat.
+  const flatStatements = useMemo(
+    () => buildFlatStatements(summaryStatements),
+    [summaryStatements],
+  );
+  const flatByKey = useMemo(
+    () => new Map(flatStatements.map((f) => [f.key, f])),
+    [flatStatements],
+  );
+  const flatTotals = useMemo(() => {
+    let due = 0;
+    let advance = 0;
+    flatStatements.forEach((f) => {
+      if (f.closingDue > 0) due += f.closingDue;
+      else advance += -f.closingDue;
+    });
+    return { due, advance };
+  }, [flatStatements]);
+
   const memberNameSet = useMemo(
     () => new Set(members.map((m) => normaliseName(m.name))),
     [members],
@@ -401,6 +458,9 @@ export default function LedgerPage() {
     : "";
   const selectedStatement = selectedMember
     ? statements.get(selectedMember.id)
+    : undefined;
+  const selectedFlat = selectedPerson.startsWith(FLAT_PREFIX)
+    ? flatByKey.get(selectedPerson.slice(FLAT_PREFIX.length))
     : undefined;
 
   const otherOpeningBalance = useCallback(
@@ -477,13 +537,46 @@ export default function LedgerPage() {
     setFetched(true);
   };
 
-  const openMemberLedger = (memberId: string) => {
-    selectPerson(`${MEMBER_PREFIX}${memberId}`);
-    setFetched(true);
+  const rememberView = (next: LedgerView) => {
+    setView(next);
+    try {
+      window.localStorage.setItem(VIEW_STORAGE_KEY, next);
+    } catch {
+      // Private mode etc.: the choice is just not remembered.
+    }
+  };
+
+  /** Switch view and keep looking at the same flat / its owner. */
+  const changeView = (next: LedgerView) => {
+    if (next === view) return;
+    rememberView(next);
+    setEditingDues(false);
+    if (next === "flat" && selectedMember) {
+      setSelectedPerson(`${FLAT_PREFIX}${flatKeyOf(selectedMember)}`);
+    } else if (next === "member" && selectedFlat) {
+      const owner = selectedFlat.owners[selectedFlat.owners.length - 1];
+      setSelectedPerson(`${MEMBER_PREFIX}${owner.member.id}`);
+    }
+  };
+
+  const scrollToResults = () =>
     setTimeout(
       () => resultsRef.current?.scrollIntoView({ behavior: "smooth" }),
       50,
     );
+
+  const openMemberLedger = (memberId: string) => {
+    rememberView("member");
+    selectPerson(`${MEMBER_PREFIX}${memberId}`);
+    setFetched(true);
+    scrollToResults();
+  };
+
+  const openFlatLedger = (key: string) => {
+    rememberView("flat");
+    selectPerson(`${FLAT_PREFIX}${key}`);
+    setFetched(true);
+    scrollToResults();
   };
 
   const startEditDues = () => {
@@ -612,7 +705,7 @@ export default function LedgerPage() {
     }
     const ok = window.confirm(
       `Set opening balances of FY ${yearLabel} from the closing balances of FY ${previousYear.year}?\n\n` +
-        `${count} members\nArrears brought forward: ${money(arrears)}\nAdvance brought forward: ${money(advance)}\n\n` +
+        `${count} members\nArrears brought forward: ${formatMoney(arrears)}\nAdvance brought forward: ${formatMoney(advance)}\n\n` +
         "This replaces opening balances already entered for these members.",
     );
     if (!ok) return;
@@ -635,6 +728,37 @@ export default function LedgerPage() {
       alert("Error carrying balances forward");
     } finally {
       setSaving(false);
+    }
+  };
+
+  const downloadAllFlatsExcel = async () => {
+    try {
+      if (flatStatements.length === 0) {
+        alert("No flats to download");
+        return;
+      }
+      const workbook = new ExcelJS.Workbook();
+      const used = new Set<string>(["flat summary"]);
+      addFlatSummarySheet(workbook, {
+        societyName: society?.name || "",
+        yearLabel,
+        flats: flatStatements,
+      });
+      flatStatements.forEach((flat) => {
+        addFlatStatementSheet(workbook, {
+          sheetName: uniqueSheetName(`Flat ${flat.location}`, used),
+          societyName: society?.name || "",
+          yearLabel,
+          flat,
+        });
+      });
+      await downloadWorkbook(
+        workbook,
+        `${society?.name}-All-Flats-Ledger-${yearLabel}.xlsx`,
+      );
+    } catch (error) {
+      console.error("Download Error:", error);
+      alert(`Error: ${(error as Error).message}`);
     }
   };
 
@@ -676,6 +800,19 @@ export default function LedgerPage() {
   const downloadExcel = async () => {
     try {
       const workbook = new ExcelJS.Workbook();
+      if (selectedFlat) {
+        addFlatStatementSheet(workbook, {
+          sheetName: "Flat Ledger",
+          societyName: society?.name || "",
+          yearLabel,
+          flat: selectedFlat,
+        });
+        await downloadWorkbook(
+          workbook,
+          `${society?.name}-Flat-${selectedFlat.location}-Ledger-${yearLabel}.xlsx`,
+        );
+        return;
+      }
       if (selectedStatement) {
         addMemberStatementSheet(workbook, {
           sheetName: "Ledger",
@@ -713,19 +850,25 @@ export default function LedgerPage() {
 
   if (loading) {
     return (
-      <ProtectedRoute>
-        <div className="min-h-screen bg-gray-100 flex items-center justify-center">
-          <p className="text-lg font-semibold text-gray-700">Loading...</p>
-        </div>
-      </ProtectedRoute>
+      <div className="page">
+        <PageLoader />
+      </div>
     );
   }
 
   const personOptions = [
-    ...members.map((m) => ({
-      value: `${MEMBER_PREFIX}${m.id}`,
-      label: `${formatMemberOptionLabel(m)}${isFormerMember(m) ? " – former" : ""}`,
-    })),
+    ...(view === "flat"
+      ? flatStatements.map((flat) => ({
+          value: `${FLAT_PREFIX}${flat.key}`,
+          label:
+            flat.location === flat.owners[0].member.name
+              ? flat.location
+              : `${flat.location} - ${flatOwnersLabel(flat)}`,
+        }))
+      : members.map((m) => ({
+          value: `${MEMBER_PREFIX}${m.id}`,
+          label: `${formatMemberOptionLabel(m)}${isFormerMember(m) ? " – former" : ""}`,
+        }))),
     ...expensePersons.map((name) => ({
       value: `${PERSON_PREFIX}${name}`,
       label: `${name} (expense)`,
@@ -733,6 +876,7 @@ export default function LedgerPage() {
   ];
 
   const demandsPath = `/society/${societyId}/year/${yearId}/demands`;
+  const membersPath = `/society/${societyId}/year/${yearId}/members`;
   const anyDemand = hasAnyDemand(demands);
   const yearDemandTotal = Array.from(demandHeadTotals.values()).reduce(
     (sum, t) => sum + t.total,
@@ -744,332 +888,697 @@ export default function LedgerPage() {
   // Render helpers
   // ---------------------------------------------------------------------
 
+  const dash = <span className="text-slate-300">—</span>;
+
+  const downloadButton = (
+    <button
+      type="button"
+      onClick={downloadExcel}
+      className="btn btn-secondary btn-sm"
+    >
+      <Icon name="download" />
+      Download Excel
+    </button>
+  );
+
+  /** Per-head lines under the "Demand" stat card. */
+  const demandLines = (
+    charges: ReadonlyArray<{ headId: string; name: string; demand: number }>,
+  ) => {
+    const lines = charges.filter((c) => c.demand > 0);
+    if (lines.length === 0) return null;
+    return (
+      <ul className="mt-2 space-y-0.5 text-xs text-slate-500">
+        {lines.map((c) => (
+          <li key={c.headId} className="flex justify-between gap-2">
+            <span className="min-w-0 truncate">{c.name}</span>
+            <span className="tabular shrink-0">{formatMoney(c.demand)}</span>
+          </li>
+        ))}
+      </ul>
+    );
+  };
+
   const renderMemberLedger = (statement: MemberStatement) => {
     const { member } = statement;
     const seller = members.find((m) => m.id === member.previousMemberId);
     const buyer = members.find((m) => m.id === member.nextMemberId);
     const period = membershipLabel(member);
     const closingStatus = balanceStatus(statement.closingDue);
+    const flat = flatByKey.get(flatKeyOf(member));
+    const sharedFlat = !!flat && flat.owners.length > 1;
 
     return (
       <>
-        {(period || statement.transferredIn || statement.transferredOut) && (
-          <div className="rounded-xl border border-blue-200 bg-blue-50 p-4 mb-4 text-sm text-blue-900 space-y-1">
-            {period && (
-              <p>
-                <span className="font-semibold">{member.name}</span> is
-                charged for the flat {period}.
-              </p>
-            )}
-            {seller && member.joinDate && (
-              <p>
-                Bought the flat from{" "}
-                <button
-                  className="font-semibold underline"
-                  onClick={() => openMemberLedger(seller.id)}
-                >
-                  {seller.name}
-                </button>{" "}
-                on {formatDate(member.joinDate)}
-                {member.transferBalance === "carry"
-                  ? " and took over the seller's balance."
-                  : "; the seller settles their own balance."}
-              </p>
-            )}
-            {member.exitDate && (
-              <p>
-                {buyer ? (
-                  <>
-                    Transferred the flat to{" "}
-                    <button
-                      className="font-semibold underline"
-                      onClick={() => openMemberLedger(buyer.id)}
-                    >
-                      {buyer.name}
-                    </button>{" "}
-                    on {formatDate(member.exitDate)}.
-                  </>
-                ) : (
-                  <>Left the society on {formatDate(member.exitDate)}.</>
-                )}
-                {statement.transferredOut &&
-                  !statement.transferredOut.carry &&
-                  closingStatus !== "nil" && (
+        {(period ||
+          sharedFlat ||
+          statement.transferredIn ||
+          statement.transferredOut) && (
+          <Alert tone="info">
+            <div className="space-y-1">
+              {period && (
+                <p>
+                  <span className="font-semibold">{member.name}</span> is
+                  charged for the flat {period}.
+                </p>
+              )}
+              {seller && member.joinDate && (
+                <p>
+                  Bought the flat from{" "}
+                  <button
+                    type="button"
+                    className={inlineLink}
+                    onClick={() => openMemberLedger(seller.id)}
+                  >
+                    {seller.name}
+                  </button>{" "}
+                  on {formatDate(member.joinDate)}
+                  {member.transferBalance === "carry"
+                    ? " and took over the seller's balance."
+                    : "; the seller settles their own balance."}
+                </p>
+              )}
+              {member.exitDate && (
+                <p>
+                  {buyer ? (
                     <>
-                      {" "}
-                      Balance to settle with this member:{" "}
-                      <span className="font-semibold">
-                        {formatDueBalance(statement.closingDue)}
-                      </span>
-                      .
+                      Transferred the flat to{" "}
+                      <button
+                        type="button"
+                        className={inlineLink}
+                        onClick={() => openMemberLedger(buyer.id)}
+                      >
+                        {buyer.name}
+                      </button>{" "}
+                      on {formatDate(member.exitDate)}.
                     </>
+                  ) : (
+                    <>Left the society on {formatDate(member.exitDate)}.</>
                   )}
-              </p>
-            )}
-          </div>
+                  {statement.transferredOut &&
+                    !statement.transferredOut.carry &&
+                    closingStatus !== "nil" && (
+                      <>
+                        {" "}
+                        Balance to settle with this member:{" "}
+                        <span className="font-semibold">
+                          {formatDueBalance(statement.closingDue)}
+                        </span>
+                        .
+                      </>
+                    )}
+                </p>
+              )}
+              {sharedFlat && flat && (
+                <p>
+                  <button
+                    type="button"
+                    className={inlineLink}
+                    onClick={() => openFlatLedger(flat.key)}
+                  >
+                    See flat {flat.location} as one ledger
+                  </button>{" "}
+                  ({flatOwnersLabel(flat)}).
+                </p>
+              )}
+            </div>
+          </Alert>
         )}
 
         {!statement.charges.some((c) => c.amount > 0) && (
-          <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 mb-4 text-sm text-amber-800">
+          <Alert
+            tone="warning"
+            action={
+              <Link href={demandsPath} className="btn btn-secondary btn-sm">
+                Add demands
+              </Link>
+            }
+          >
             No demand is set for this member, so the ledger only shows
-            payments.{" "}
-            <button
-              className="font-semibold underline"
-              onClick={() => router.push(demandsPath)}
-            >
-              Add demands
-            </button>{" "}
-            to see dues and advances.
-          </div>
+            payments. Add demands to see dues and advances.
+          </Alert>
         )}
 
-        {/* Summary Cards */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 mb-6">
-          <div className="kpi-card p-6">
-            <h3 className="text-sm font-semibold text-gray-600 mb-2">
-              Opening Balance
-            </h3>
-            <p className={`text-2xl font-bold ${balanceClass(statement.openingDue)}`}>
-              {formatDueBalance(statement.openingDue)}
-            </p>
-            <p className="text-xs text-gray-500 mt-1">
-              {balanceStatus(statement.openingDue) === "due"
+        <div className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
+          <StatCard
+            label="Opening balance"
+            value={formatDueBalance(statement.openingDue)}
+            tone={balanceTone(statement.openingDue)}
+            hint={
+              balanceStatus(statement.openingDue) === "due"
                 ? "Arrears from previous year"
                 : balanceStatus(statement.openingDue) === "advance"
                   ? "Advance from previous year"
-                  : "Nothing brought forward"}
-            </p>
-          </div>
-          <div className="kpi-card p-6">
-            <h3 className="text-sm font-semibold text-gray-600 mb-2">
-              Demand (This Year)
-            </h3>
-            <p className="text-2xl font-bold text-slate-800">
-              {money(statement.demandTotal)}
-            </p>
-            {statement.charges
-              .filter((c) => c.demand > 0)
-              .map((c) => (
-                <p key={c.headId} className="text-xs text-gray-500 mt-1">
-                  {c.name}: {money(c.demand)}
-                </p>
-              ))}
-          </div>
-          <div className="kpi-card p-6">
-            <h3 className="text-sm font-semibold text-gray-600 mb-2">
-              Paid (Actual)
-            </h3>
-            <p className="text-2xl font-bold text-blue-600">
-              {money(statement.netPaid)}
-            </p>
-            <p className="text-xs text-gray-500 mt-1">
-              {statement.reversalTotal > 0
-                ? `After ${money(statement.reversalTotal)} reversed/refunded`
-                : "Receipts towards dues"}
-            </p>
-          </div>
-          <div
-            className={`kpi-card p-6 ${
-              closingStatus === "due"
-                ? "ring-2 ring-red-200"
-                : closingStatus === "advance"
-                  ? "ring-2 ring-emerald-200"
-                  : ""
-            }`}
+                  : "Nothing brought forward"
+            }
+          />
+          <StatCard
+            label="Demand this year"
+            value={formatMoney(statement.demandTotal)}
           >
-            <h3 className="text-sm font-semibold text-gray-600 mb-2">
-              Closing Balance
-            </h3>
-            <p className={`text-2xl font-bold ${balanceClass(statement.closingDue)}`}>
-              {formatDueBalance(statement.closingDue)}
-            </p>
-            <p className="text-xs text-gray-500 mt-1">
-              {closingStatus === "due"
+            {demandLines(statement.charges)}
+          </StatCard>
+          <StatCard
+            label="Paid"
+            value={formatMoney(statement.netPaid)}
+            tone="green"
+            hint={
+              statement.reversalTotal > 0
+                ? `After ${formatMoney(statement.reversalTotal)} reversed/refunded`
+                : "Receipts towards dues"
+            }
+          />
+          <StatCard
+            label="Closing balance"
+            value={formatDueBalance(statement.closingDue)}
+            tone={balanceTone(statement.closingDue)}
+            hint={
+              closingStatus === "due"
                 ? "Member owes the society"
                 : closingStatus === "advance"
                   ? "Paid more than demand – adjusted next year"
-                  : "Fully settled"}
-            </p>
+                  : "Fully settled"
+            }
+          >
             {statement.hasUpcomingDemand && (
-              <p className="text-xs text-gray-600 mt-1">
+              <p className="mt-1 text-xs text-slate-600">
                 As of today:{" "}
-                <span className={`font-semibold ${balanceClass(statement.dueAsOfToday)}`}>
+                <span
+                  className={`font-semibold ${balanceClass(statement.dueAsOfToday)}`}
+                >
                   {formatDueBalance(statement.dueAsOfToday)}
                 </span>
               </p>
             )}
             {statement.transferNet !== 0 && (
-              <p className="text-xs text-gray-600 mt-1">
-                Includes {money(Math.abs(statement.transferNet))}{" "}
+              <p className="mt-1 text-xs text-slate-500">
+                Includes {formatMoney(Math.abs(statement.transferNet))}{" "}
                 {statement.transferNet > 0 ? "taken over" : "handed over"} on
                 transfer
               </p>
             )}
-          </div>
+          </StatCard>
         </div>
 
-        {/* Statement Table */}
-        <div
-          id="ledger-content"
-          className="bg-white rounded-lg shadow-md overflow-hidden mb-6"
-        >
-          <div className="bg-gray-50 border-b border-gray-200 p-4">
-            <h3 className="text-xl font-bold text-gray-900">
-              Dues Ledger – {member.name}
-            </h3>
-            <p className="text-sm text-gray-600">
-              {[formatMemberLocation(member), `FY ${yearLabel}`]
-                .filter(Boolean)
-                .join(" · ")}
-            </p>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-175">
-              <thead className="bg-gray-100 border-b border-gray-200">
-                <tr>
-                  <th className="px-4 py-3 text-left text-sm font-semibold text-gray-900">
-                    Date
-                  </th>
-                  <th className="px-4 py-3 text-left text-sm font-semibold text-gray-900">
-                    Particulars
-                  </th>
-                  <th className="px-4 py-3 text-left text-sm font-semibold text-gray-900">
-                    Receipt
-                  </th>
-                  <th className="px-4 py-3 text-right text-sm font-semibold text-gray-900">
-                    Demand (₹)
-                  </th>
-                  <th className="px-4 py-3 text-right text-sm font-semibold text-gray-900">
-                    Paid (₹)
-                  </th>
-                  <th className="px-4 py-3 text-right text-sm font-semibold text-gray-900">
-                    Balance
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr className="border-b border-gray-200 bg-slate-50">
-                  <td className="px-4 py-3 text-sm text-gray-500">—</td>
-                  <td className="px-4 py-3 text-sm font-medium text-gray-900">
-                    Opening balance brought forward
-                  </td>
-                  <td className="px-4 py-3 text-sm text-gray-500">—</td>
-                  <td className="px-4 py-3 text-sm text-right text-gray-500">—</td>
-                  <td className="px-4 py-3 text-sm text-right text-gray-500">—</td>
-                  <td
-                    className={`px-4 py-3 text-sm text-right font-bold ${balanceClass(statement.openingDue)}`}
-                  >
-                    {formatDueBalance(statement.openingDue)}
-                  </td>
-                </tr>
-                {statement.rows.map((row) => (
-                  <tr
-                    key={row.key}
-                    className={`border-b border-gray-200 hover:bg-gray-50 ${
-                      row.upcoming ? "text-gray-400" : ""
-                    } ${
-                      row.kind === "transfer-in" || row.kind === "transfer-out"
-                        ? "bg-violet-50"
-                        : ""
-                    }`}
-                  >
-                    <td className="px-4 py-3 text-sm">
-                      {row.date === null ? "—" : formatDate(row.date)}
+        <div id="ledger-content">
+          <Section
+            flush
+            title={`Dues ledger – ${member.name}`}
+            description={[formatMemberLocation(member), `FY ${yearLabel}`]
+              .filter(Boolean)
+              .join(" · ")}
+            actions={downloadButton}
+          >
+            <div className="overflow-x-auto">
+              <table className="table min-w-175">
+                <thead>
+                  <tr>
+                    <th>Date</th>
+                    <th>Particulars</th>
+                    <th>Receipt</th>
+                    <th className="num">Demand</th>
+                    <th className="num">Paid</th>
+                    <th className="num">Balance</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr className="bg-slate-50">
+                    <td className="text-slate-400">—</td>
+                    <td className="font-medium text-slate-900">
+                      Opening balance brought forward
                     </td>
-                    <td className="px-4 py-3 text-sm">
-                      {row.particulars}
-                      {row.upcoming && (
-                        <span className="ml-2 rounded bg-gray-100 px-1.5 py-0.5 text-xs text-gray-500">
-                          upcoming
-                        </span>
-                      )}
-                    </td>
-                    <td className="px-4 py-3 text-sm">
-                      {row.receiptNumber || "—"}
-                    </td>
-                    <td className="px-4 py-3 text-sm text-right font-medium">
-                      {row.debit ? (
-                        <span className={row.upcoming ? "" : "text-slate-800"}>
-                          {money(row.debit)}
-                        </span>
-                      ) : (
-                        <span className="text-gray-400">—</span>
-                      )}
-                    </td>
-                    <td className="px-4 py-3 text-sm text-right font-medium">
-                      {row.credit ? (
-                        <span className="text-green-600">{money(row.credit)}</span>
-                      ) : (
-                        <span className="text-gray-400">—</span>
-                      )}
-                    </td>
+                    <td className="text-slate-400">—</td>
+                    <td className="num">{dash}</td>
+                    <td className="num">{dash}</td>
                     <td
-                      className={`px-4 py-3 text-sm text-right font-bold ${
-                        row.upcoming ? "" : balanceClass(row.balance)
-                      }`}
+                      className={`num font-semibold ${balanceClass(statement.openingDue)}`}
                     >
-                      {formatDueBalance(row.balance)}
+                      {formatDueBalance(statement.openingDue)}
                     </td>
                   </tr>
-                ))}
-              </tbody>
-              <tfoot className="bg-gray-50 border-t-2 border-gray-200 font-bold">
-                <tr>
-                  <td colSpan={3} className="px-4 py-3 text-sm">
-                    TOTAL / CLOSING BALANCE
-                  </td>
-                  <td className="px-4 py-3 text-sm text-right text-slate-800">
-                    {money(statement.debitTotal)}
-                  </td>
-                  <td className="px-4 py-3 text-sm text-right text-green-600">
-                    {money(statement.creditTotal)}
-                  </td>
-                  <td
-                    className={`px-4 py-3 text-sm text-right ${balanceClass(statement.closingDue)}`}
-                  >
-                    {formatDueBalance(statement.closingDue)}
-                  </td>
-                </tr>
-              </tfoot>
-            </table>
-          </div>
+                  {statement.rows.map((row) => (
+                    <tr
+                      key={row.key}
+                      className={`${row.upcoming ? "text-slate-400" : ""} ${
+                        row.kind === "transfer-in" ||
+                        row.kind === "transfer-out"
+                          ? "bg-blue-50/50"
+                          : ""
+                      }`}
+                    >
+                      <td className="whitespace-nowrap">
+                        {row.date === null ? "—" : formatDate(row.date)}
+                      </td>
+                      <td>
+                        {row.particulars}
+                        {row.upcoming && (
+                          <span className="ml-2 align-middle">
+                            <Badge tone="slate">Upcoming</Badge>
+                          </span>
+                        )}
+                      </td>
+                      <td>{row.receiptNumber || "—"}</td>
+                      <td className="num">
+                        {row.debit ? (
+                          <span
+                            className={row.upcoming ? "" : "text-slate-900"}
+                          >
+                            {formatMoney(row.debit)}
+                          </span>
+                        ) : (
+                          dash
+                        )}
+                      </td>
+                      <td className="num">
+                        {row.credit ? (
+                          <span className="text-in">
+                            {formatMoney(row.credit)}
+                          </span>
+                        ) : (
+                          dash
+                        )}
+                      </td>
+                      <td
+                        className={`num font-semibold ${
+                          row.upcoming ? "" : balanceClass(row.balance)
+                        }`}
+                      >
+                        {formatDueBalance(row.balance)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+                <tfoot>
+                  <tr>
+                    <td colSpan={3}>Total / closing balance</td>
+                    <td className="num text-slate-900">
+                      {formatMoney(statement.debitTotal)}
+                    </td>
+                    <td className="num text-in">
+                      {formatMoney(statement.creditTotal)}
+                    </td>
+                    <td
+                      className={`num ${balanceClass(statement.closingDue)}`}
+                    >
+                      {formatDueBalance(statement.closingDue)}
+                    </td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          </Section>
         </div>
 
         {statement.otherEntries.length > 0 && (
-          <div className="surface-card p-4 sm:p-6 mb-6">
-            <h3 className="text-lg font-bold text-gray-900 mb-1">
-              Other entries for {member.name}
-            </h3>
-            <p className="text-sm text-gray-600 mb-3">
-              Not adjusted against dues (e.g. transfer fee, donation).
-            </p>
+          <Section
+            flush
+            title={`Other entries for ${member.name}`}
+            description="Not adjusted against dues (e.g. transfer fee, donation)."
+          >
             <div className="overflow-x-auto">
-              <table className="w-full text-sm">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>Date</th>
+                    <th>Details</th>
+                    <th>Receipt</th>
+                    <th className="num">Amount</th>
+                  </tr>
+                </thead>
                 <tbody>
                   {statement.otherEntries.map((t) => (
-                    <tr key={t.id} className="border-b border-gray-100">
-                      <td className="py-2 pr-4">{formatDate(t.date)}</td>
-                      <td className="py-2 pr-4">
+                    <tr key={t.id}>
+                      <td className="whitespace-nowrap">
+                        {formatDate(t.date)}
+                      </td>
+                      <td>
                         {t.transactionType === "income"
                           ? `Received – ${t.incomeType || "Income"}`
                           : `Paid – ${t.expenseType || "Expense"}`}
                       </td>
-                      <td className="py-2 pr-4">{t.receiptNumber || "—"}</td>
+                      <td>{t.receiptNumber || "—"}</td>
                       <td
-                        className={`py-2 text-right font-medium ${
+                        className={`num font-medium ${
                           t.transactionType === "income"
-                            ? "text-green-600"
-                            : "text-red-600"
+                            ? "text-in"
+                            : "text-out"
                         }`}
                       >
-                        {money(t.amount)}
+                        {formatMoney(t.amount)}
                       </td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
-          </div>
+          </Section>
+        )}
+      </>
+    );
+  };
+
+  const renderFlatLedger = (flat: FlatStatement) => {
+    const multi = flat.owners.length > 1;
+    const closingStatus = balanceStatus(flat.closingDue);
+    const chargedHeads = flat.charges.filter((c) => c.demand > 0);
+
+    return (
+      <>
+        {multi && (
+          <Alert tone="info">
+            <div className="space-y-1">
+              <p>
+                Flat <span className="font-semibold">{flat.location}</span>{" "}
+                had {flat.owners.length} owners in FY {yearLabel}:{" "}
+                {flat.owners.map((o, i) => {
+                  const period = membershipLabel(o.member);
+                  return (
+                    <span key={o.member.id}>
+                      {i > 0 && " → "}
+                      <button
+                        type="button"
+                        className={inlineLink}
+                        onClick={() => openMemberLedger(o.member.id)}
+                      >
+                        {o.member.name}
+                      </button>
+                      {period ? ` (${period})` : ""}
+                    </span>
+                  );
+                })}
+                .
+              </p>
+              <p>
+                The balance below is for the flat as a whole. Each
+                owner&apos;s own account – what they owe or get back – is in
+                the Owners table.
+              </p>
+            </div>
+          </Alert>
+        )}
+
+        {flat.doubleCharged && (
+          <Alert tone="warning">
+            More than one member is charged for the same months on this flat.
+            If the flat was sold, record it with{" "}
+            <Link href={membersPath} className={inlineLink}>
+              Transfer flat
+            </Link>{" "}
+            on the seller (each owner is then charged only for their months);
+            if one of them is a duplicate, edit or remove it.
+          </Alert>
+        )}
+
+        {chargedHeads.length === 0 && (
+          <Alert
+            tone="warning"
+            action={
+              <Link href={demandsPath} className="btn btn-secondary btn-sm">
+                Add demands
+              </Link>
+            }
+          >
+            No demand is set for this flat, so the ledger only shows payments.
+            Add demands to see dues and advances.
+          </Alert>
+        )}
+
+        <div className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
+          <StatCard
+            label="Opening balance"
+            value={formatDueBalance(flat.openingDue)}
+            tone={balanceTone(flat.openingDue)}
+            hint={multi ? "All owners together" : "Brought forward"}
+          />
+          <StatCard
+            label="Demand this year"
+            value={formatMoney(flat.demandTotal)}
+          >
+            {demandLines(chargedHeads)}
+          </StatCard>
+          <StatCard
+            label="Paid"
+            value={formatMoney(flat.netPaid)}
+            tone="green"
+            hint={
+              flat.reversalTotal > 0
+                ? `After ${formatMoney(flat.reversalTotal)} reversed/refunded`
+                : "Receipts towards dues"
+            }
+          />
+          <StatCard
+            label="Closing balance"
+            value={formatDueBalance(flat.closingDue)}
+            tone={balanceTone(flat.closingDue)}
+            hint={
+              multi
+                ? "All owners together"
+                : closingStatus === "due"
+                  ? "Owed to the society"
+                  : closingStatus === "advance"
+                    ? "Paid more than demand"
+                    : "Fully settled"
+            }
+          >
+            {flat.hasUpcomingDemand && (
+              <p className="mt-1 text-xs text-slate-600">
+                As of today:{" "}
+                <span
+                  className={`font-semibold ${balanceClass(flat.dueAsOfToday)}`}
+                >
+                  {formatDueBalance(flat.dueAsOfToday)}
+                </span>
+              </p>
+            )}
+          </StatCard>
+        </div>
+
+        {multi && (
+          <Section
+            flush
+            title="Owners"
+            description="Each owner's own account. Click one to open their member ledger."
+          >
+            <div className="overflow-x-auto">
+              <table className="table min-w-175">
+                <thead>
+                  <tr>
+                    <th>Member</th>
+                    <th className="num">Opening</th>
+                    <th className="num">Demand</th>
+                    <th className="num">Paid</th>
+                    <th className="num">Closing</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {flat.owners.map((o) => {
+                    const period = membershipLabel(o.member);
+                    const settle =
+                      o.transferredOut &&
+                      !o.transferredOut.carry &&
+                      balanceStatus(o.closingDue) !== "nil";
+                    return (
+                      <tr
+                        key={o.member.id}
+                        onClick={() => openMemberLedger(o.member.id)}
+                        className="row-link"
+                      >
+                        <td>
+                          {/* No own handler: the click reaches the row. */}
+                          <button
+                            type="button"
+                            className="text-left font-medium text-slate-900 hover:text-blue-700"
+                          >
+                            {o.member.name}
+                          </button>
+                          {period && (
+                            <span className="block text-xs text-slate-500">
+                              {period}
+                            </span>
+                          )}
+                        </td>
+                        <td className={`num ${balanceClass(o.openingDue)}`}>
+                          {formatDueBalance(o.openingDue)}
+                        </td>
+                        <td className="num text-slate-900">
+                          {formatMoney(o.demandTotal)}
+                        </td>
+                        <td className="num text-in">
+                          {formatMoney(o.netPaid)}
+                        </td>
+                        <td
+                          className={`num font-semibold ${balanceClass(o.closingDue)}`}
+                        >
+                          {formatDueBalance(o.closingDue)}
+                          {settle && (
+                            <span className="block text-xs font-normal text-slate-500">
+                              to settle with this member
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </Section>
+        )}
+
+        <div id="ledger-content">
+          <Section
+            flush
+            title={`Flat ledger – ${flat.location}`}
+            description={`${flatOwnersLabel(flat)} · FY ${yearLabel}`}
+            actions={downloadButton}
+          >
+            <div className="overflow-x-auto">
+              <table className="table min-w-175">
+                <thead>
+                  <tr>
+                    <th>Date</th>
+                    {multi && <th>Member</th>}
+                    <th>Particulars</th>
+                    <th>Receipt</th>
+                    <th className="num">Demand</th>
+                    <th className="num">Paid</th>
+                    <th className="num">Balance</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr className="bg-slate-50">
+                    <td className="text-slate-400">—</td>
+                    {multi && <td className="text-slate-400">—</td>}
+                    <td className="font-medium text-slate-900">
+                      Opening balance brought forward
+                    </td>
+                    <td className="text-slate-400">—</td>
+                    <td className="num">{dash}</td>
+                    <td className="num">{dash}</td>
+                    <td
+                      className={`num font-semibold ${balanceClass(flat.openingDue)}`}
+                    >
+                      {formatDueBalance(flat.openingDue)}
+                    </td>
+                  </tr>
+                  {flat.rows.map((row) => (
+                    <tr
+                      key={`${row.memberId}-${row.key}`}
+                      className={`${row.upcoming ? "text-slate-400" : ""} ${
+                        row.kind === "ownership" ||
+                        row.kind === "transfer-in" ||
+                        row.kind === "transfer-out"
+                          ? "bg-blue-50/50"
+                          : ""
+                      }`}
+                    >
+                      <td className="whitespace-nowrap">
+                        {row.date === null ? "—" : formatDate(row.date)}
+                      </td>
+                      {multi && <td>{row.memberName}</td>}
+                      <td>
+                        {row.particulars}
+                        {row.upcoming && (
+                          <span className="ml-2 align-middle">
+                            <Badge tone="slate">Upcoming</Badge>
+                          </span>
+                        )}
+                      </td>
+                      <td>{row.receiptNumber || "—"}</td>
+                      <td className="num">
+                        {row.debit ? (
+                          <span
+                            className={row.upcoming ? "" : "text-slate-900"}
+                          >
+                            {formatMoney(row.debit)}
+                          </span>
+                        ) : (
+                          dash
+                        )}
+                      </td>
+                      <td className="num">
+                        {row.credit ? (
+                          <span className="text-in">
+                            {formatMoney(row.credit)}
+                          </span>
+                        ) : (
+                          dash
+                        )}
+                      </td>
+                      <td
+                        className={`num font-semibold ${
+                          row.upcoming ? "" : balanceClass(row.balance)
+                        }`}
+                      >
+                        {formatDueBalance(row.balance)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+                <tfoot>
+                  <tr>
+                    <td colSpan={multi ? 4 : 3}>Total / closing balance</td>
+                    <td className="num text-slate-900">
+                      {formatMoney(flat.debitTotal)}
+                    </td>
+                    <td className="num text-in">
+                      {formatMoney(flat.creditTotal)}
+                    </td>
+                    <td className={`num ${balanceClass(flat.closingDue)}`}>
+                      {formatDueBalance(flat.closingDue)}
+                    </td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          </Section>
+        </div>
+
+        {flat.otherEntries.length > 0 && (
+          <Section
+            flush
+            title={`Other entries for flat ${flat.location}`}
+            description="Not adjusted against dues (e.g. transfer fee, donation)."
+          >
+            <div className="overflow-x-auto">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>Date</th>
+                    {multi && <th>Member</th>}
+                    <th>Details</th>
+                    <th>Receipt</th>
+                    <th className="num">Amount</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {flat.otherEntries.map(({ memberName, transaction: t }) => (
+                    <tr key={t.id}>
+                      <td className="whitespace-nowrap">
+                        {formatDate(t.date)}
+                      </td>
+                      {multi && <td>{memberName}</td>}
+                      <td>
+                        {t.transactionType === "income"
+                          ? `Received – ${t.incomeType || "Income"}`
+                          : `Paid – ${t.expenseType || "Expense"}`}
+                      </td>
+                      <td>{t.receiptNumber || "—"}</td>
+                      <td
+                        className={`num font-medium ${
+                          t.transactionType === "income"
+                            ? "text-in"
+                            : "text-out"
+                        }`}
+                      >
+                        {formatMoney(t.amount)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </Section>
         )}
       </>
     );
@@ -1087,597 +1596,597 @@ export default function LedgerPage() {
 
     return (
       <>
-        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 mb-6">
-          <div className="kpi-card p-6">
-            <h3 className="text-sm font-semibold text-gray-600 mb-2">
-              Opening Balance
-            </h3>
-            <p className="text-3xl font-bold text-gray-600">
-              {money(ledger.opening)}
-            </p>
-          </div>
-          <div className="kpi-card p-6">
-            <h3 className="text-sm font-semibold text-gray-600 mb-2">
-              Total Income
-            </h3>
-            <p className="text-3xl font-bold text-green-600">
-              {money(totalIncome)}
-            </p>
-          </div>
-          <div className="kpi-card p-6">
-            <h3 className="text-sm font-semibold text-gray-600 mb-2">
-              Total Expense
-            </h3>
-            <p className="text-3xl font-bold text-red-600">
-              {money(totalExpense)}
-            </p>
-          </div>
-          <div className="kpi-card p-6">
-            <h3 className="text-sm font-semibold text-gray-600 mb-2">
-              Net Balance
-            </h3>
-            <p
-              className={`text-3xl font-bold ${
-                netBalance >= 0 ? "text-blue-600" : "text-red-600"
-              }`}
-            >
-              {money(netBalance)}
-            </p>
-          </div>
+        <div className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
+          <StatCard label="Opening balance" value={formatMoney(ledger.opening)} />
+          <StatCard
+            label="Total income"
+            value={formatMoney(totalIncome)}
+            tone="green"
+          />
+          <StatCard
+            label="Total expense"
+            value={formatMoney(totalExpense)}
+            tone="red"
+          />
+          <StatCard
+            label="Net balance"
+            value={formatMoney(netBalance)}
+            tone={netBalance >= 0 ? "default" : "red"}
+          />
         </div>
 
-        <div
-          id="ledger-content"
-          className="bg-white rounded-lg shadow-md overflow-hidden mb-6"
-        >
-          <div className="bg-gray-50 border-b border-gray-200 p-4">
-            <h3 className="text-xl font-bold text-gray-900">
-              Ledger - {ledger.title}
-            </h3>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-175">
-              <thead className="bg-gray-100 border-b border-gray-200">
-                <tr>
-                  <th className="px-6 py-3 text-left text-sm font-semibold text-gray-900">
-                    Date
-                  </th>
-                  <th className="px-6 py-3 text-left text-sm font-semibold text-gray-900">
-                    Details
-                  </th>
-                  <th className="px-6 py-3 text-right text-sm font-semibold text-gray-900">
-                    Income (₹)
-                  </th>
-                  <th className="px-6 py-3 text-right text-sm font-semibold text-gray-900">
-                    Expense (₹)
-                  </th>
-                  <th className="px-6 py-3 text-right text-sm font-semibold text-gray-900">
-                    Balance (₹)
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {ledger.opening !== 0 && (
-                  <tr className="border-b border-gray-200 bg-slate-50">
-                    <td className="px-6 py-3 text-sm text-gray-500">—</td>
-                    <td className="px-6 py-3 text-sm font-medium text-gray-900">
-                      Opening balance
-                    </td>
-                    <td className="px-6 py-3 text-sm text-right text-gray-500">—</td>
-                    <td className="px-6 py-3 text-sm text-right text-gray-500">—</td>
-                    <td className="px-6 py-3 text-sm text-right font-bold text-blue-600">
-                      {money(ledger.opening)}
-                    </td>
+        <div id="ledger-content">
+          <Section
+            flush
+            title={`Ledger – ${ledger.title}`}
+            description={`FY ${yearLabel}`}
+            actions={downloadButton}
+          >
+            <div className="overflow-x-auto">
+              <table className="table min-w-175">
+                <thead>
+                  <tr>
+                    <th>Date</th>
+                    <th>Details</th>
+                    <th className="num">Income</th>
+                    <th className="num">Expense</th>
+                    <th className="num">Balance</th>
                   </tr>
-                )}
-                {ledger.transactions.map((transaction) => {
-                  running += signedAmount(transaction);
-                  return (
-                    <tr
-                      key={transaction.id}
-                      className="border-b border-gray-200 hover:bg-gray-50"
-                    >
-                      <td className="px-6 py-3 text-sm text-gray-900">
-                        {formatDate(transaction.date)}
+                </thead>
+                <tbody>
+                  {ledger.opening !== 0 && (
+                    <tr className="bg-slate-50">
+                      <td className="text-slate-400">—</td>
+                      <td className="font-medium text-slate-900">
+                        Opening balance
                       </td>
-                      <td className="px-6 py-3 text-sm text-gray-900">
-                        {transaction.transactionType === "income"
-                          ? `Income from ${transaction.memberName}`
-                          : `Expense: ${transaction.reason || transaction.expenseType || ""}`}
-                      </td>
-                      <td className="px-6 py-3 text-sm text-right font-medium">
-                        {transaction.transactionType === "income" ? (
-                          <span className="text-green-600">
-                            {money(signedAmount(transaction))}
-                          </span>
-                        ) : (
-                          <span className="text-gray-500">-</span>
-                        )}
-                      </td>
-                      <td className="px-6 py-3 text-sm text-right font-medium">
-                        {transaction.transactionType === "expense" ? (
-                          <span className="text-red-600">
-                            {money(transaction.amount)}
-                          </span>
-                        ) : (
-                          <span className="text-gray-500">-</span>
-                        )}
-                      </td>
-                      <td className="px-6 py-3 text-sm text-right font-bold text-blue-600">
-                        {money(running)}
+                      <td className="num">{dash}</td>
+                      <td className="num">{dash}</td>
+                      <td className="num font-semibold text-slate-900">
+                        {formatMoney(ledger.opening)}
                       </td>
                     </tr>
-                  );
-                })}
-              </tbody>
-              <tfoot className="bg-gray-50 border-t-2 border-gray-200 font-bold">
-                <tr>
-                  <td colSpan={2} className="px-6 py-3 text-sm">
-                    TOTAL
-                  </td>
-                  <td className="px-6 py-3 text-sm text-right text-green-600">
-                    {money(totalIncome)}
-                  </td>
-                  <td className="px-6 py-3 text-sm text-right text-red-600">
-                    {money(totalExpense)}
-                  </td>
-                  <td className="px-6 py-3 text-sm text-right text-blue-600">
-                    {money(netBalance)}
-                  </td>
-                </tr>
-              </tfoot>
-            </table>
-          </div>
+                  )}
+                  {ledger.transactions.map((transaction) => {
+                    running += signedAmount(transaction);
+                    return (
+                      <tr key={transaction.id}>
+                        <td className="whitespace-nowrap">
+                          {formatDate(transaction.date)}
+                        </td>
+                        <td className="text-slate-900">
+                          {transaction.transactionType === "income"
+                            ? `Income from ${transaction.memberName}`
+                            : `Expense: ${transaction.reason || transaction.expenseType || ""}`}
+                        </td>
+                        <td className="num font-medium">
+                          {transaction.transactionType === "income" ? (
+                            <span className="text-in">
+                              {formatMoney(signedAmount(transaction))}
+                            </span>
+                          ) : (
+                            dash
+                          )}
+                        </td>
+                        <td className="num font-medium">
+                          {transaction.transactionType === "expense" ? (
+                            <span className="text-out">
+                              {formatMoney(transaction.amount)}
+                            </span>
+                          ) : (
+                            dash
+                          )}
+                        </td>
+                        <td className="num font-semibold text-slate-900">
+                          {formatMoney(running)}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+                <tfoot>
+                  <tr>
+                    <td colSpan={2}>Total</td>
+                    <td className="num text-in">{formatMoney(totalIncome)}</td>
+                    <td className="num text-out">
+                      {formatMoney(totalExpense)}
+                    </td>
+                    <td className="num text-slate-900">
+                      {formatMoney(netBalance)}
+                    </td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          </Section>
         </div>
       </>
     );
   };
 
-  const hasResults = selectedStatement
-    ? true
-    : !!simpleLedger && simpleLedger.transactions.length > 0;
+  const hasResults =
+    !!selectedFlat ||
+    !!selectedStatement ||
+    (!!simpleLedger && simpleLedger.transactions.length > 0);
 
   return (
-    <ProtectedRoute>
-      <div className="app-shell">
-        <nav className="app-header sticky top-0 z-30 p-4">
-          <div className="container mx-auto flex justify-between items-center gap-3 flex-wrap">
-            <h1 className="text-xl sm:text-2xl font-bold text-slate-900">
-              Ledger Report
-            </h1>
-            <HeaderActions
-              onLogout={async () => {
-                await signOut(auth);
-                router.push("/");
-              }}
-              actions={[
-                {
-                  id: "demands",
-                  label: "Demands",
-                  onClick: () => router.push(demandsPath),
-                  variant: "neutral",
-                },
-                {
-                  id: "back",
-                  label: "Back",
-                  onClick: () => router.back(),
-                  variant: "primary",
-                },
-              ]}
-            />
-          </div>
-        </nav>
+    <div className="page">
+      <PageHeader
+        title="Ledger"
+        description="Each member's dues – what was demanded vs what was paid – or the ledger of any income/expense head."
+        actions={
+          <>
+            <div className="segmented" role="group" aria-label="Ledger view">
+              {(["member", "flat"] as const).map((v) => (
+                <button
+                  key={v}
+                  type="button"
+                  onClick={() => changeView(v)}
+                  aria-pressed={view === v}
+                >
+                  {v === "member" ? "Member-wise" : "Flat-wise"}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={
+                view === "flat" ? downloadAllFlatsExcel : downloadAllMembersExcel
+              }
+              className="btn btn-secondary"
+              title={
+                view === "flat"
+                  ? "Excel file with a summary and every flat's ledger"
+                  : "Excel file with a summary and every member's ledger"
+              }
+            >
+              <Icon name="download" />
+              {view === "flat" ? "Download all flats" : "Download all members"}
+            </button>
+          </>
+        }
+      />
 
-        <main className="container mx-auto p-6 max-w-5xl">
-          {/* Header Info */}
-          <div className="surface-card p-4 sm:p-6 mb-6">
-            <h2 className="text-2xl font-bold text-gray-900 mb-2">
-              {society?.name}
-            </h2>
-            <p className="text-gray-600 mb-1 wrap-break-word">
-              Address: {society?.address}
-            </p>
-            <p className="text-gray-600">Financial Year: {yearLabel}</p>
-          </div>
+      <div className="space-y-6">
+        {/* 1. Find a ledger */}
+        <Section
+          title="Find a ledger"
+          description={
+            view === "flat"
+              ? "Flat-wise shows one ledger per flat. When a flat changed hands, every owner of the year is in it, with one running balance."
+              : "Pick a member to see their dues for the year, or an income/expense head to see all its entries."
+          }
+        >
+          <div className="grid gap-4 md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] md:items-end">
+            <Field label={view === "flat" ? "Flat or person" : "Member or person"}>
+              <SearchableSelect
+                value={selectedPerson}
+                onChange={selectPerson}
+                options={personOptions}
+                placeholder={
+                  view === "flat"
+                    ? "Choose a flat or person"
+                    : "Choose a member or person"
+                }
+                searchPlaceholder="Search by name or flat…"
+                emptyText={view === "flat" ? "No flats found" : "No people found"}
+              />
+            </Field>
 
-          {/* Demands of the year */}
-          <div className="surface-card p-4 sm:p-6 mb-6">
-            <div className="flex flex-wrap items-start justify-between gap-3 mb-3">
-              <div>
-                <h3 className="text-xl font-bold text-gray-900">Demands</h3>
-                <p className="text-sm text-gray-600">
-                  What members are charged in FY {yearLabel}. Dues and
-                  advances are worked out against the total of all demands.
-                </p>
-              </div>
-              <button
-                onClick={() => router.push(demandsPath)}
-                className="px-3 py-1.5 btn-primary text-white rounded-md font-medium text-sm"
-              >
-                {demands.length ? "Manage Demands" : "Add Demands"}
-              </button>
+            <div
+              className="flex items-center gap-3 md:min-h-10"
+              aria-hidden="true"
+            >
+              <span className="h-px flex-1 bg-slate-200 md:hidden" />
+              <span className="text-xs font-semibold uppercase tracking-wide text-slate-400">
+                or
+              </span>
+              <span className="h-px flex-1 bg-slate-200 md:hidden" />
             </div>
 
-            {notSavedYet && (
-              <p className="rounded-lg border border-blue-200 bg-blue-50 p-3 text-sm text-blue-900 mb-3">
-                Your maintenance setting is now the &quot;Maintenance&quot;
-                demand. Add more demands (sinking fund, parking, one-time
-                contributions, …) from Manage Demands.
-              </p>
-            )}
+            <Field label="Income or expense head">
+              <SearchableSelect
+                value={selectedTransactionHead}
+                onChange={selectHead}
+                options={transactionHeadOptions(transactionHeads)}
+                placeholder="Choose an income or expense head"
+                searchPlaceholder="Search heads…"
+                emptyText="No income or expense heads yet"
+              />
+            </Field>
+          </div>
 
-            {anyDemand ? (
+          <div className="mt-4">
+            <button
+              type="button"
+              onClick={handleFetchLedger}
+              className="btn btn-primary w-full sm:w-auto"
+            >
+              <Icon name="search" />
+              Show ledger
+            </button>
+          </div>
+
+          {/* Member opening balance */}
+          {selectedMember && selectedStatement && (
+            <div className="card-muted mt-4 p-4">
+              {editingDues ? (
+                <div className="space-y-3">
+                  <p className="text-sm font-semibold text-slate-900">
+                    Opening balance for {selectedMember.name}
+                  </p>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <Field
+                      label="Amount"
+                      htmlFor="ledger-opening-amount"
+                      hint="Enter 0 if there is none."
+                    >
+                      <input
+                        id="ledger-opening-amount"
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        inputMode="decimal"
+                        value={duesForm.openingAmount}
+                        onChange={(e) =>
+                          setDuesForm({
+                            ...duesForm,
+                            openingAmount: e.target.value,
+                          })
+                        }
+                        className="input"
+                        placeholder="0.00"
+                        autoFocus
+                      />
+                    </Field>
+                    <Field label="Type" htmlFor="ledger-opening-type">
+                      <select
+                        id="ledger-opening-type"
+                        value={duesForm.openingType}
+                        onChange={(e) =>
+                          setDuesForm({
+                            ...duesForm,
+                            openingType: e.target.value as
+                              | "arrears"
+                              | "advance",
+                          })
+                        }
+                        className="input"
+                      >
+                        <option value="arrears">
+                          Arrears – member owes the society
+                        </option>
+                        <option value="advance">
+                          Advance – member paid extra
+                        </option>
+                      </select>
+                    </Field>
+                  </div>
+                  <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+                    <button
+                      type="button"
+                      onClick={() => setEditingDues(false)}
+                      className="btn btn-secondary btn-sm"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleSaveDues}
+                      disabled={saving}
+                      className="btn btn-primary btn-sm"
+                    >
+                      {saving ? "Saving…" : "Save"}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold text-slate-700">
+                      Opening balance for {selectedMember.name}
+                    </p>
+                    <p
+                      className={`tabular mt-0.5 text-lg font-bold ${balanceClass(selectedStatement.openingDue)}`}
+                    >
+                      {formatDueBalance(selectedStatement.openingDue)}
+                    </p>
+                    <p className="mt-0.5 text-xs text-slate-500">
+                      {balanceStatus(selectedStatement.openingDue) === "due"
+                        ? "Arrears: member owes from last year"
+                        : balanceStatus(selectedStatement.openingDue) ===
+                            "advance"
+                          ? "Advance: member paid extra last year"
+                          : "No opening balance"}
+                      {selectedStatement.openingIsLegacy
+                        ? " (from the old opening balance; save to confirm)"
+                        : ""}
+                    </p>
+                    <p className="mt-0.5 text-xs text-slate-500">
+                      {selectedStatement.charges.some((c) => c.amount > 0)
+                        ? `Charged: ${selectedStatement.charges
+                            .filter((c) => c.amount > 0)
+                            .map(describeCharge)
+                            .join(" · ")}`
+                        : "No demand set for this member"}
+                      {" · "}
+                      <Link href={demandsPath} className="link">
+                        Change in Demands
+                      </Link>
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={startEditDues}
+                    className="btn btn-secondary btn-sm self-start"
+                  >
+                    <Icon name="edit" />
+                    Edit
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Non-member opening balance */}
+          {selectedOtherName && (
+            <div className="card-muted mt-4 p-4">
+              {editingOpeningBalance ? (
+                <div className="space-y-3">
+                  <Field
+                    label={`Opening balance for ${selectedOtherName}`}
+                    htmlFor="ledger-other-opening"
+                  >
+                    <input
+                      id="ledger-other-opening"
+                      type="number"
+                      step="0.01"
+                      inputMode="decimal"
+                      value={tempOpeningBalance}
+                      onChange={(e) => setTempOpeningBalance(e.target.value)}
+                      className="input sm:max-w-xs"
+                      placeholder="0.00"
+                      autoFocus
+                    />
+                  </Field>
+                  <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+                    <button
+                      type="button"
+                      onClick={() => setEditingOpeningBalance(false)}
+                      className="btn btn-secondary btn-sm"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleSaveOtherOpening}
+                      disabled={saving}
+                      className="btn btn-primary btn-sm"
+                    >
+                      {saving ? "Saving…" : "Save"}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold text-slate-700">
+                      Opening balance for {selectedOtherName}
+                    </p>
+                    <p className="tabular mt-0.5 text-lg font-bold text-slate-900">
+                      {formatMoney(otherOpeningBalance(selectedOtherName))}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTempOpeningBalance(
+                        String(otherOpeningBalance(selectedOtherName)),
+                      );
+                      setEditingOpeningBalance(true);
+                    }}
+                    className="btn btn-secondary btn-sm self-start"
+                  >
+                    <Icon name="edit" />
+                    Edit
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {selectedFlat && (
+            <p className="card-muted mt-4 p-4 text-sm text-slate-600">
+              Opening balances are kept per member. To change one, open the
+              owner&apos;s ledger from the Owners table or switch to
+              Member-wise.
+            </p>
+          )}
+        </Section>
+
+        {/* 2. Results */}
+        <div
+          ref={resultsRef}
+          className="scroll-mt-40 space-y-6 empty:hidden sm:scroll-mt-32"
+        >
+          {fetched &&
+            (!hasResults ? (
+              <div className="card">
+                <EmptyState
+                  icon="search"
+                  title="Nothing to show"
+                  description={`No transactions found for ${
+                    selectedTransactionHead ||
+                    selectedOtherName ||
+                    `this selection in FY ${yearLabel}`
+                  }.`}
+                />
+              </div>
+            ) : selectedFlat ? (
+              renderFlatLedger(selectedFlat)
+            ) : selectedStatement ? (
+              renderMemberLedger(selectedStatement)
+            ) : (
+              simpleLedger && renderSimpleLedger(simpleLedger)
+            ))}
+        </div>
+
+        {/* 3. Demand vs collection for everyone */}
+        {view === "flat" ? (
+          <Section
+            flush
+            title="Flat-wise demand vs collection"
+            description={`FY ${yearLabel}. One line per flat; when a flat changed hands, all its owners of the year are added together. Click a flat to open its ledger.`}
+          >
+            {flatStatements.length === 0 ? (
+              <EmptyState
+                icon="building"
+                title="No flats yet"
+                description="Add members in the Members tab to see their flats here."
+              />
+            ) : (
               <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead className="border-b border-gray-200 text-gray-600">
+                <table className="table min-w-175">
+                  <thead>
                     <tr>
-                      <th className="py-2 pr-4 text-left font-semibold">
-                        Purpose
-                      </th>
-                      <th className="py-2 pr-4 text-left font-semibold">
-                        Charged
-                      </th>
-                      <th className="py-2 text-right font-semibold">
-                        Total for year
-                      </th>
+                      <th>Flat</th>
+                      <th>Owner(s)</th>
+                      <th className="num">Opening</th>
+                      <th className="num">Demand</th>
+                      <th className="num">Paid</th>
+                      <th className="num">Closing</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {demands.map((d) => {
-                      const totals = demandHeadTotals.get(d.id);
-                      const differs = Object.keys(d.memberAmounts).length;
+                    {flatStatements.map((f) => {
+                      const multi = f.owners.length > 1;
                       return (
-                        <tr key={d.id} className="border-b border-gray-100">
-                          <td className="py-2 pr-4 font-medium text-gray-900">
-                            {d.name}
+                        <tr
+                          key={f.key}
+                          onClick={() => openFlatLedger(f.key)}
+                          className={`row-link ${
+                            selectedFlat?.key === f.key ? "bg-blue-50/60" : ""
+                          }`}
+                        >
+                          <td className="whitespace-nowrap">
+                            {/* No own handler: the click reaches the row. */}
+                            <button
+                              type="button"
+                              className="font-medium text-slate-900 hover:text-blue-700"
+                            >
+                              {f.location}
+                            </button>
+                            {f.doubleCharged && (
+                              <span
+                                className="ml-2 align-middle"
+                                title="More than one member is charged for the same months"
+                              >
+                                <Badge tone="amber">Check</Badge>
+                              </span>
+                            )}
                           </td>
-                          <td className="py-2 pr-4 text-gray-700">
-                            {d.mode === "same"
-                              ? `${money(d.amount)} ${frequencyPer(d.frequency)} per flat${
-                                  d.frequency !== "one-time"
-                                    ? ` (${money(annualAmount(d.amount, d.frequency))} a year)`
-                                    : ""
-                                }${differs ? ` · ${differs} flat${differs === 1 ? "" : "s"} different` : ""}`
-                              : `${frequencyLabel(d.frequency)} · own amount per flat`}
+                          <td>
+                            {f.owners.map((o) => {
+                              const period = membershipLabel(o.member);
+                              return (
+                                <span key={o.member.id} className="block">
+                                  <span className="font-medium text-slate-900">
+                                    {o.member.name}
+                                  </span>
+                                  {period && (
+                                    <span className="text-xs text-slate-500">
+                                      {" "}
+                                      · {period}
+                                    </span>
+                                  )}
+                                </span>
+                              );
+                            })}
                           </td>
-                          <td className="py-2 text-right whitespace-nowrap font-semibold text-gray-900">
-                            {money(totals?.total || 0)}
-                            <span className="block text-xs font-normal text-gray-500">
-                              {totals?.flats || 0} flat
-                              {totals?.flats === 1 ? "" : "s"}
-                            </span>
+                          <td className={`num ${balanceClass(f.openingDue)}`}>
+                            {formatDueBalance(f.openingDue)}
+                          </td>
+                          <td
+                            className="num text-slate-900"
+                            title={f.charges
+                              .filter((c) => c.demand > 0)
+                              .map((c) => `${c.name}: ${formatMoney(c.demand)}`)
+                              .join("\n")}
+                          >
+                            {formatMoney(f.demandTotal)}
+                          </td>
+                          <td className="num text-in">
+                            {formatMoney(f.netPaid)}
+                          </td>
+                          <td
+                            className={`num font-semibold ${balanceClass(f.closingDue)}`}
+                          >
+                            {formatDueBalance(f.closingDue)}
+                            {multi &&
+                              f.owners
+                                .filter(
+                                  (o) => balanceStatus(o.closingDue) !== "nil",
+                                )
+                                .map((o) => (
+                                  <span
+                                    key={o.member.id}
+                                    className="block text-xs font-normal text-slate-500"
+                                  >
+                                    {o.member.name}:{" "}
+                                    {formatDueBalance(o.closingDue)}
+                                  </span>
+                                ))}
                           </td>
                         </tr>
                       );
                     })}
                   </tbody>
-                  <tfoot className="font-bold">
+                  <tfoot>
                     <tr>
-                      <td className="py-2 pr-4" colSpan={2}>
-                        Total demand
+                      <td colSpan={3}>Total ({flatStatements.length} flats)</td>
+                      <td className="num text-slate-900">
+                        {formatMoney(summaryTotals.demand)}
                       </td>
-                      <td className="py-2 text-right whitespace-nowrap">
-                        {money(yearDemandTotal)}
+                      <td className="num text-in">
+                        {formatMoney(summaryTotals.paid)}
+                      </td>
+                      <td className="num">
+                        <span className="block text-out">
+                          {formatMoney(flatTotals.due)} Due
+                        </span>
+                        <span className="block text-in">
+                          {formatMoney(flatTotals.advance)} Advance
+                        </span>
                       </td>
                     </tr>
                   </tfoot>
                 </table>
               </div>
-            ) : (
-              <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">
-                No demands yet. Until they are added, member ledgers only show
-                what was paid, not what is due or paid in advance.
-              </p>
             )}
-
-            <p className="text-xs text-gray-500 mt-3">
-              Counted as paid towards dues:{" "}
-              {countedIncomeHeads(demands).join(", ")}. An &quot;
-              {ADVANCE_REFUND_EXPENSE_TYPE}&quot; expense with the member&apos;s
-              name in its notes is treated as a refund of their advance.
-            </p>
-
-            {previousYear && (
-              <div className="mt-4 flex flex-col sm:flex-row sm:items-center gap-2 border-t border-gray-200 pt-4">
-                <p className="text-sm text-gray-700 flex-1">
-                  Bring each member&apos;s closing balance of FY{" "}
-                  {previousYear.year} in as this year&apos;s opening balance
-                  (arrears or advance).
-                </p>
-                <button
-                  onClick={handleCarryForward}
-                  disabled={saving}
-                  className="px-4 py-2 btn-primary text-white rounded-md font-medium text-sm disabled:opacity-50"
-                >
-                  Carry Forward from FY {previousYear.year}
-                </button>
-              </div>
-            )}
-          </div>
-
-          {/* Filter and Fetch Section */}
-          <div className="surface-card p-4 sm:p-6 mb-6">
-            <h3 className="text-xl font-bold text-gray-900 mb-4">Filter By</h3>
-            <div className="flex flex-col gap-4">
-              {/* Transaction Head Filter */}
-              <div>
-                <label className="block text-sm font-semibold text-gray-700 mb-2">
-                  Transaction Head (Income/Expense Type)
-                </label>
-                <SearchableSelect
-                  value={selectedTransactionHead}
-                  onChange={selectHead}
-                  options={transactionHeadOptions(transactionHeads)}
-                  placeholder="-- Select transaction head --"
-                  searchPlaceholder="Search transaction heads..."
-                  emptyText="No transaction heads found"
-                />
-              </div>
-
-              {transactionHeads.length > 0 && (
-                <div className="flex items-center gap-4">
-                  <div className="flex-1 border-t border-gray-300"></div>
-                  <span className="text-sm text-gray-500">OR</span>
-                  <div className="flex-1 border-t border-gray-300"></div>
-                </div>
-              )}
-
-              {/* Person Filter */}
-              <div>
-                <label className="block text-sm font-semibold text-gray-700 mb-2">
-                  Member / Person
-                </label>
-                <SearchableSelect
-                  value={selectedPerson}
-                  onChange={selectPerson}
-                  options={personOptions}
-                  placeholder="-- Select a member or person --"
-                  searchPlaceholder="Search by name or flat..."
-                  emptyText="No people found"
-                />
-              </div>
-
-              <button
-                onClick={handleFetchLedger}
-                className="w-full px-4 py-2 btn-primary text-white rounded-md font-medium transition-colors"
-              >
-                Fetch Ledger
-              </button>
-
-              {/* Member opening balance + rate */}
-              {selectedMember && selectedStatement && (
-                <div className="surface-card-soft p-4">
-                  <p className="text-sm font-semibold text-gray-700 mb-2">
-                    Opening balance for {selectedMember.name}
-                  </p>
-                  {editingDues ? (
-                    <div className="flex flex-col gap-3">
-                      <div className="flex flex-col sm:flex-row gap-2">
-                        <input
-                          type="number"
-                          min="0"
-                          step="0.01"
-                          value={duesForm.openingAmount}
-                          onChange={(e) =>
-                            setDuesForm({
-                              ...duesForm,
-                              openingAmount: e.target.value,
-                            })
-                          }
-                          className="flex-1 px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
-                          placeholder="Opening amount (0 if none)"
-                          autoFocus
-                        />
-                        <select
-                          value={duesForm.openingType}
-                          onChange={(e) =>
-                            setDuesForm({
-                              ...duesForm,
-                              openingType: e.target.value as
-                                | "arrears"
-                                | "advance",
-                            })
-                          }
-                          className="sm:w-72 px-3 py-2 border border-gray-300 rounded-md"
-                        >
-                          <option value="arrears">
-                            Arrears – member owes the society
-                          </option>
-                          <option value="advance">
-                            Advance – member paid extra
-                          </option>
-                        </select>
-                      </div>
-                      <div className="flex gap-2">
-                        <button
-                          onClick={handleSaveDues}
-                          disabled={saving}
-                          className="px-4 py-2 btn-success text-white rounded-md font-medium text-sm disabled:opacity-50"
-                        >
-                          Save
-                        </button>
-                        <button
-                          onClick={() => setEditingDues(false)}
-                          className="px-4 py-2 btn-neutral rounded-md font-medium text-sm"
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                      <div>
-                        <p
-                          className={`text-2xl font-bold ${balanceClass(selectedStatement.openingDue)}`}
-                        >
-                          {formatDueBalance(selectedStatement.openingDue)}
-                        </p>
-                        <p className="text-xs text-gray-600 mt-1">
-                          {balanceStatus(selectedStatement.openingDue) === "due"
-                            ? "Arrears: member owes from last year"
-                            : balanceStatus(selectedStatement.openingDue) ===
-                                "advance"
-                              ? "Advance: member paid extra last year"
-                              : "No opening balance"}
-                          {selectedStatement.openingIsLegacy
-                            ? " (from the old opening balance; save to confirm)"
-                            : ""}
-                        </p>
-                        <p className="text-xs text-gray-600 mt-1">
-                          {selectedStatement.charges.some((c) => c.amount > 0)
-                            ? `Charged: ${selectedStatement.charges
-                                .filter((c) => c.amount > 0)
-                                .map(describeCharge)
-                                .join(" · ")}`
-                            : "No demand set for this member"}
-                          {" · "}
-                          <button
-                            className="text-blue-600 underline"
-                            onClick={() => router.push(demandsPath)}
-                          >
-                            change in Demands
-                          </button>
-                        </p>
-                      </div>
-                      <button
-                        onClick={startEditDues}
-                        className="px-3 py-1 btn-primary text-white rounded-md font-medium text-sm transition-colors"
-                      >
-                        Edit
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* Non-member opening balance */}
-              {selectedOtherName && (
-                <div className="surface-card-soft p-4">
-                  <p className="text-sm font-semibold text-gray-700 mb-2">
-                    Opening Balance for {selectedOtherName}
-                  </p>
-                  {editingOpeningBalance ? (
-                    <div className="flex flex-col sm:flex-row gap-2">
-                      <input
-                        type="number"
-                        step="0.01"
-                        value={tempOpeningBalance}
-                        onChange={(e) => setTempOpeningBalance(e.target.value)}
-                        className="flex-1 px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
-                        placeholder="Enter amount"
-                        autoFocus
-                      />
-                      <button
-                        onClick={handleSaveOtherOpening}
-                        disabled={saving}
-                        className="px-4 py-2 btn-success text-white rounded-md font-medium text-sm transition-colors disabled:opacity-50"
-                      >
-                        Save
-                      </button>
-                      <button
-                        onClick={() => setEditingOpeningBalance(false)}
-                        className="px-4 py-2 btn-neutral rounded-md font-medium text-sm transition-colors"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  ) : (
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                      <p className="text-2xl font-bold text-blue-600">
-                        {money(otherOpeningBalance(selectedOtherName))}
-                      </p>
-                      <button
-                        onClick={() => {
-                          setTempOpeningBalance(
-                            String(otherOpeningBalance(selectedOtherName)),
-                          );
-                          setEditingOpeningBalance(true);
-                        }}
-                        className="px-3 py-1 btn-primary text-white rounded-md font-medium text-sm transition-colors"
-                      >
-                        Edit
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              <button
-                onClick={downloadAllMembersExcel}
-                className="w-full px-4 py-2 bg-violet-600 text-white rounded-md hover:bg-violet-700 font-medium transition-colors"
-              >
-                📋 Download All Members Ledger
-              </button>
-            </div>
-          </div>
-
-          {/* Ledger Results */}
-          <div ref={resultsRef}>
-            {fetched && (
-              <>
-                {!hasResults ? (
-                  <div className="bg-yellow-50 border border-yellow-200 rounded-lg p-6 mb-6">
-                    <p className="text-yellow-800 text-center">
-                      No transactions found for{" "}
-                      {selectedTransactionHead || selectedOtherName}
-                    </p>
-                  </div>
-                ) : (
-                  <>
-                    {selectedStatement
-                      ? renderMemberLedger(selectedStatement)
-                      : simpleLedger && renderSimpleLedger(simpleLedger)}
-
-                    <div className="flex justify-center gap-4 mb-8">
-                      <button
-                        onClick={downloadExcel}
-                        className="px-6 py-2.5 btn-success text-white rounded-md font-semibold transition-colors flex items-center justify-center gap-2 text-sm"
-                      >
-                        📊 Download Excel
-                      </button>
-                    </div>
-                  </>
-                )}
-              </>
-            )}
-          </div>
-
-          {/* Member-wise Demand vs Collection */}
-          <div className="surface-card overflow-hidden mb-6">
-            <div className="p-4 sm:p-6 border-b border-gray-200">
-              <h3 className="text-xl font-bold text-gray-900">
-                Member-wise Demand vs Collection
-              </h3>
-              <p className="text-sm text-gray-600">
-                FY {yearLabel}. Click a member to open their ledger. When a
-                flat changed hands, each owner is listed for their own months.
-              </p>
-            </div>
+          </Section>
+        ) : (
+          <Section
+            flush
+            title="Member-wise demand vs collection"
+            description={`FY ${yearLabel}. Click a member to open their ledger. When a flat changed hands, each owner is listed for their own months.`}
+          >
             {summaryStatements.length === 0 ? (
-              <p className="p-6 text-sm text-gray-500">No members yet.</p>
+              <EmptyState
+                icon="users"
+                title="No members yet"
+                description="Add members in the Members tab to see their dues here."
+              />
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full min-w-175 text-sm">
-                  <thead className="bg-gray-100 border-b border-gray-200">
+                <table className="table min-w-175">
+                  <thead>
                     <tr>
-                      <th className="px-4 py-3 text-left font-semibold text-gray-900">
-                        Flat
-                      </th>
-                      <th className="px-4 py-3 text-left font-semibold text-gray-900">
-                        Member
-                      </th>
-                      <th className="px-4 py-3 text-right font-semibold text-gray-900">
-                        Opening
-                      </th>
-                      <th className="px-4 py-3 text-right font-semibold text-gray-900">
-                        Demand
-                      </th>
-                      <th className="px-4 py-3 text-right font-semibold text-gray-900">
-                        Paid
-                      </th>
-                      <th className="px-4 py-3 text-right font-semibold text-gray-900">
-                        Closing
-                      </th>
+                      <th>Flat</th>
+                      <th>Member</th>
+                      <th className="num">Opening</th>
+                      <th className="num">Demand</th>
+                      <th className="num">Paid</th>
+                      <th className="num">Closing</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1688,43 +2197,47 @@ export default function LedgerPage() {
                         <tr
                           key={s.member.id}
                           onClick={() => openMemberLedger(s.member.id)}
-                          className={`border-b border-gray-200 cursor-pointer hover:bg-blue-50 ${
-                            isSelected ? "bg-blue-50" : ""
-                          }`}
+                          className={`row-link ${isSelected ? "bg-blue-50/60" : ""}`}
                         >
-                          <td className="px-4 py-3 text-gray-700 whitespace-nowrap">
+                          <td className="whitespace-nowrap text-slate-600">
                             {formatMemberLocation(s.member) || "—"}
                           </td>
-                          <td className="px-4 py-3">
-                            <span className="font-medium text-gray-900">
+                          <td>
+                            {/* No own handler: the click reaches the row. */}
+                            <button
+                              type="button"
+                              className="text-left font-medium text-slate-900 hover:text-blue-700"
+                            >
                               {s.member.name}
-                            </span>
+                            </button>
+                            {isFormerMember(s.member) && (
+                              <span className="ml-2 align-middle">
+                                <Badge tone="slate">Former</Badge>
+                              </span>
+                            )}
                             {period && (
-                              <span className="block text-xs text-gray-500">
+                              <span className="block text-xs text-slate-500">
                                 {period}
-                                {isFormerMember(s.member) ? " · former" : ""}
                               </span>
                             )}
                           </td>
-                          <td
-                            className={`px-4 py-3 text-right whitespace-nowrap ${balanceClass(s.openingDue)}`}
-                          >
+                          <td className={`num ${balanceClass(s.openingDue)}`}>
                             {formatDueBalance(s.openingDue)}
                           </td>
                           <td
-                            className="px-4 py-3 text-right whitespace-nowrap text-slate-800"
+                            className="num text-slate-900"
                             title={s.charges
                               .filter((c) => c.demand > 0)
-                              .map((c) => `${c.name}: ${money(c.demand)}`)
+                              .map((c) => `${c.name}: ${formatMoney(c.demand)}`)
                               .join("\n")}
                           >
-                            {money(s.demandTotal)}
+                            {formatMoney(s.demandTotal)}
                           </td>
-                          <td className="px-4 py-3 text-right whitespace-nowrap text-blue-600">
-                            {money(s.netPaid)}
+                          <td className="num text-in">
+                            {formatMoney(s.netPaid)}
                           </td>
                           <td
-                            className={`px-4 py-3 text-right whitespace-nowrap font-semibold ${balanceClass(s.closingDue)}`}
+                            className={`num font-semibold ${balanceClass(s.closingDue)}`}
                           >
                             {formatDueBalance(s.closingDue)}
                           </td>
@@ -1732,23 +2245,21 @@ export default function LedgerPage() {
                       );
                     })}
                   </tbody>
-                  <tfoot className="bg-gray-50 border-t-2 border-gray-200 font-bold">
+                  <tfoot>
                     <tr>
-                      <td className="px-4 py-3" colSpan={3}>
-                        TOTAL
+                      <td colSpan={3}>Total</td>
+                      <td className="num text-slate-900">
+                        {formatMoney(summaryTotals.demand)}
                       </td>
-                      <td className="px-4 py-3 text-right text-slate-800 whitespace-nowrap">
-                        {money(summaryTotals.demand)}
+                      <td className="num text-in">
+                        {formatMoney(summaryTotals.paid)}
                       </td>
-                      <td className="px-4 py-3 text-right text-blue-600 whitespace-nowrap">
-                        {money(summaryTotals.paid)}
-                      </td>
-                      <td className="px-4 py-3 text-right whitespace-nowrap">
-                        <span className="block text-red-600">
-                          {money(summaryTotals.due)} Due
+                      <td className="num">
+                        <span className="block text-out">
+                          {formatMoney(summaryTotals.due)} Due
                         </span>
-                        <span className="block text-emerald-600">
-                          {money(summaryTotals.advance)} Advance
+                        <span className="block text-in">
+                          {formatMoney(summaryTotals.advance)} Advance
                         </span>
                       </td>
                     </tr>
@@ -1756,9 +2267,121 @@ export default function LedgerPage() {
                 </table>
               </div>
             )}
+          </Section>
+        )}
+
+        {/* 4. Demands of the year (setup) */}
+        <Section
+          flush
+          title="Demands"
+          description={`What members are charged in FY ${yearLabel}. Dues and advances are worked out against the total of all demands.`}
+          actions={
+            <Link href={demandsPath} className="btn btn-secondary btn-sm">
+              <Icon name="receipt" />
+              {demands.length ? "Manage demands" : "Add demands"}
+            </Link>
+          }
+        >
+          {notSavedYet && (
+            <div className="px-4 pt-4 sm:px-5">
+              <Alert tone="info">
+                Your maintenance setting is now the &quot;Maintenance&quot;
+                demand. Add more demands (sinking fund, parking, one-time
+                contributions, …) from Manage demands.
+              </Alert>
+            </div>
+          )}
+
+          {anyDemand ? (
+            <div className={`overflow-x-auto ${notSavedYet ? "mt-4" : ""}`}>
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>Purpose</th>
+                    <th>Charged</th>
+                    <th className="num">Total for year</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {demands.map((d) => {
+                    const totals = demandHeadTotals.get(d.id);
+                    const differs = Object.keys(d.memberAmounts).length;
+                    return (
+                      <tr key={d.id}>
+                        <td className="font-medium text-slate-900">
+                          {d.name}
+                        </td>
+                        <td className="text-slate-600">
+                          {d.mode === "same"
+                            ? `${formatMoney(d.amount)} ${frequencyPer(d.frequency)} per flat${
+                                d.frequency !== "one-time"
+                                  ? ` (${formatMoney(annualAmount(d.amount, d.frequency))} a year)`
+                                  : ""
+                              }${differs ? ` · ${differs} flat${differs === 1 ? "" : "s"} different` : ""}`
+                            : `${frequencyLabel(d.frequency)} · own amount per flat`}
+                        </td>
+                        <td className="num font-semibold text-slate-900">
+                          {formatMoney(totals?.total || 0)}
+                          <span className="block text-xs font-normal text-slate-500">
+                            {totals?.flats || 0} flat
+                            {totals?.flats === 1 ? "" : "s"}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+                <tfoot>
+                  <tr>
+                    <td colSpan={2}>Total demand</td>
+                    <td className="num">{formatMoney(yearDemandTotal)}</td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          ) : (
+            <div className="px-4 pt-4 sm:px-5">
+              <Alert tone="warning">
+                No demands yet. Until they are added, member ledgers only show
+                what was paid, not what is due or paid in advance.
+              </Alert>
+            </div>
+          )}
+
+          <div
+            className={`space-y-4 px-4 py-4 sm:px-5 ${
+              anyDemand ? "border-t border-slate-200" : ""
+            }`}
+          >
+            <p className="text-xs text-slate-500">
+              Counted as paid towards dues:{" "}
+              {countedIncomeHeads(demands).join(", ")}. An &quot;
+              {ADVANCE_REFUND_EXPENSE_TYPE}&quot; expense with the
+              member&apos;s name in its notes is treated as a refund of their
+              advance.
+            </p>
+
+            {previousYear && (
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <p className="text-sm text-slate-600">
+                  Bring each member&apos;s closing balance of FY{" "}
+                  {previousYear.year} in as this year&apos;s opening balance
+                  (arrears or advance).
+                </p>
+                <button
+                  type="button"
+                  onClick={handleCarryForward}
+                  disabled={saving}
+                  className="btn btn-secondary btn-sm shrink-0"
+                >
+                  <Icon name="arrowRight" />
+                  Carry forward from FY {previousYear.year}
+                </button>
+              </div>
+            )}
           </div>
-        </main>
+        </Section>
       </div>
-    </ProtectedRoute>
+    </div>
   );
 }

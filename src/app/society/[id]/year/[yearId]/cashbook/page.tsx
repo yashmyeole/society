@@ -1,17 +1,16 @@
 "use client";
 
-import { useState, useEffect, useMemo } from "react";
-import { useRouter, useParams } from "next/navigation";
-import { signOut } from "firebase/auth";
+import { useState, useEffect, useMemo, type ReactNode } from "react";
+import { useParams } from "next/navigation";
 import { ref, get, set } from "firebase/database";
-import { auth, db } from "@/lib/firebase";
+import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
-import { ProtectedRoute } from "@/components/ProtectedRoute";
-import { HeaderActions } from "@/components/HeaderActions";
 import { SearchableSelect } from "@/components/SearchableSelect";
+import { Icon, type IconName } from "@/components/Icon";
+import { Field, PageHeader, PageLoader, StatCard } from "@/components/ui";
+import { formatMoney } from "@/lib/format";
 import jsPDF from "jspdf";
 import html2canvas from "html2canvas";
-import * as XLSX from "xlsx";
 import ExcelJS, { Alignment, Style, Borders } from "exceljs";
 import { saveAs } from "file-saver";
 import { formatDate } from "@/lib/dateFormat";
@@ -25,6 +24,7 @@ interface Transaction {
   paymentMethod: string;
   amount: number;
   reason?: string;
+  expenseType?: string;
   transactionType: "income" | "expense";
   chequeNumber?: string;
 }
@@ -40,6 +40,272 @@ interface FinancialYear {
 interface Society {
   name: string;
   address: string;
+}
+
+/*
+ * The bank and cash books are captured by html2canvas for the PDF export.
+ * html2canvas cannot read Tailwind's oklch colours (it throws), so
+ * everything inside #cashbook-content uses the design-system classes
+ * (.card, .table, .text-in, .text-out), which are plain hex, or hex values.
+ */
+
+function Dash() {
+  return <span className="text-[#94a3b8]">—</span>;
+}
+
+function BookSection({
+  title,
+  description,
+  children,
+}: {
+  title: string;
+  description: string;
+  children: ReactNode;
+}) {
+  return (
+    <section className="card overflow-hidden">
+      <div className="border-b border-[#e2e8f0] px-4 py-4 sm:px-5">
+        <h2 className="text-base font-semibold text-[#0f172a]">{title}</h2>
+        <p className="mt-0.5 text-sm text-[#64748b]">{description}</p>
+      </div>
+      {children}
+    </section>
+  );
+}
+
+function BookTable({
+  entries,
+  opening,
+  totals,
+  closing,
+  balanceAt,
+  emptyText,
+}: {
+  entries: Transaction[];
+  opening: number;
+  totals: { income: number; expense: number };
+  closing: number;
+  balanceAt: (index: number) => number;
+  emptyText: string;
+}) {
+  return (
+    <div className="overflow-x-auto">
+      <table className="table min-w-[46rem]">
+        <thead>
+          <tr>
+            <th>Date</th>
+            <th>Receipt no.</th>
+            <th>Cheque no.</th>
+            <th>Details</th>
+            <th className="num">Debit</th>
+            <th className="num">Credit</th>
+            <th className="num">Balance</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td colSpan={6} className="font-semibold">
+              Opening balance
+            </td>
+            <td className="num font-bold">{formatMoney(opening)}</td>
+          </tr>
+          {entries.length === 0 ? (
+            <tr>
+              <td colSpan={7} className="py-6 text-center text-[#64748b]">
+                {emptyText}
+              </td>
+            </tr>
+          ) : (
+            entries.map((trans, index) => {
+              const balance = balanceAt(index);
+              const details =
+                trans.transactionType === "income"
+                  ? trans.memberName
+                  : trans.reason || trans.expenseType;
+              return (
+                <tr key={trans.id}>
+                  <td className="whitespace-nowrap">
+                    {formatDate(trans.date)}
+                  </td>
+                  <td>{trans.receiptNumber || <Dash />}</td>
+                  <td>{trans.chequeNumber || <Dash />}</td>
+                  <td>{details || <Dash />}</td>
+                  <td className="num">
+                    {trans.transactionType === "expense" ? (
+                      <span className="text-out">
+                        {formatMoney(trans.amount)}
+                      </span>
+                    ) : (
+                      <Dash />
+                    )}
+                  </td>
+                  <td className="num">
+                    {trans.transactionType === "income" ? (
+                      <span className="text-in">
+                        {formatMoney(trans.amount)}
+                      </span>
+                    ) : (
+                      <Dash />
+                    )}
+                  </td>
+                  <td
+                    className={`num font-bold ${balance < 0 ? "text-out" : ""}`}
+                  >
+                    {formatMoney(balance)}
+                  </td>
+                </tr>
+              );
+            })
+          )}
+        </tbody>
+        <tfoot>
+          {entries.length > 0 && (
+            <tr>
+              <td colSpan={4}>Total</td>
+              <td className="num text-out">{formatMoney(totals.expense)}</td>
+              <td className="num text-in">{formatMoney(totals.income)}</td>
+              <td className="num">{formatMoney(closing)}</td>
+            </tr>
+          )}
+          <tr>
+            <td colSpan={6}>Closing balance</td>
+            <td className={`num ${closing < 0 ? "text-out" : ""}`}>
+              {formatMoney(closing)}
+            </td>
+          </tr>
+        </tfoot>
+      </table>
+    </div>
+  );
+}
+
+function OpeningBalanceCard({
+  label,
+  icon,
+  amount,
+  hint,
+  editing,
+  value,
+  inputId,
+  saving,
+  onEdit,
+  onChange,
+  onSave,
+  onCancel,
+}: {
+  label: string;
+  icon: IconName;
+  amount: number;
+  hint: string;
+  editing: boolean;
+  value: number;
+  inputId: string;
+  saving: boolean;
+  onEdit: () => void;
+  onChange: (value: string) => void;
+  onSave: () => void;
+  onCancel: () => void;
+}) {
+  return (
+    <div className="card p-4 sm:p-5">
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-600">
+            <Icon name={icon} className="h-4 w-4" />
+          </span>
+          <p className="text-sm font-medium text-slate-500">{label}</p>
+        </div>
+        {!editing && (
+          <button
+            type="button"
+            onClick={onEdit}
+            className="btn btn-secondary btn-sm"
+            aria-label={`Edit ${label.toLowerCase()}`}
+          >
+            <Icon name="edit" /> Edit
+          </button>
+        )}
+      </div>
+      {editing ? (
+        <div className="mt-3 space-y-3">
+          <Field
+            label="Opening balance of the year (₹)"
+            htmlFor={inputId}
+            hint="The balance on the first day of this financial year."
+          >
+            <input
+              id={inputId}
+              type="number"
+              inputMode="decimal"
+              value={value}
+              onChange={(e) => onChange(e.target.value)}
+              className="input"
+              autoFocus
+            />
+          </Field>
+          <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+            <button
+              type="button"
+              onClick={onCancel}
+              className="btn btn-secondary btn-sm"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={onSave}
+              disabled={saving}
+              className="btn btn-primary btn-sm"
+            >
+              {saving ? "Saving…" : "Save"}
+            </button>
+          </div>
+        </div>
+      ) : (
+        <>
+          <p
+            className={`tabular mt-2 text-2xl font-bold ${
+              amount < 0 ? "text-red-600" : "text-slate-900"
+            }`}
+          >
+            {formatMoney(amount)}
+          </p>
+          <p className="mt-1 text-xs text-slate-500">{hint}</p>
+        </>
+      )}
+    </div>
+  );
+}
+
+function SummaryLines({
+  opening,
+  income,
+  expense,
+}: {
+  opening: number;
+  income: number;
+  expense: number;
+}) {
+  return (
+    <dl className="mt-3 space-y-1 border-t border-slate-100 pt-3 text-xs">
+      <div className="flex justify-between gap-3">
+        <dt className="text-slate-500">Opening</dt>
+        <dd className="tabular font-medium text-slate-700">
+          {formatMoney(opening)}
+        </dd>
+      </div>
+      <div className="flex justify-between gap-3">
+        <dt className="text-slate-500">Received</dt>
+        <dd className="tabular font-medium text-in">+{formatMoney(income)}</dd>
+      </div>
+      <div className="flex justify-between gap-3">
+        <dt className="text-slate-500">Paid out</dt>
+        <dd className="tabular font-medium text-out">
+          −{formatMoney(expense)}
+        </dd>
+      </div>
+    </dl>
+  );
 }
 
 export default function CashbookPage() {
@@ -59,7 +325,6 @@ export default function CashbookPage() {
   const [savingBalance, setSavingBalance] = useState(false);
   const [selectedMonth, setSelectedMonth] = useState<string>("all");
   const { user } = useAuth();
-  const router = useRouter();
 
   const monthKeyFromDate = (date: number) => {
     const d = new Date(date);
@@ -67,7 +332,7 @@ export default function CashbookPage() {
   };
 
   const monthLabel = (monthKey: string) => {
-    if (monthKey === "all") return "All Months";
+    if (monthKey === "all") return "All months";
     const [yearPart, monthPart] = monthKey.split("-");
     const date = new Date(Number(yearPart), Number(monthPart) - 1, 1);
     return date.toLocaleString(undefined, { month: "short", year: "numeric" });
@@ -360,8 +625,6 @@ export default function CashbookPage() {
       .reduce((sum, t) => sum + t.amount, 0);
     return { income, expense };
   };
-
-  ("file-saver");
 
   const handleDownloadXLSX = async () => {
     try {
@@ -738,11 +1001,9 @@ export default function CashbookPage() {
 
   if (loading) {
     return (
-      <ProtectedRoute>
-        <div className="min-h-screen bg-gray-100 flex items-center justify-center">
-          <p className="text-lg font-semibold">Loading...</p>
-        </div>
-      </ProtectedRoute>
+      <div className="page">
+        <PageLoader />
+      </div>
     );
   }
 
@@ -751,513 +1012,184 @@ export default function CashbookPage() {
   const bankTotals = getBankTotals();
   const cashTotals = getCashTotals();
 
+  const periodLabel = monthLabel(selectedMonth);
+  const openingHint = (yearOpening: number) =>
+    selectedMonth === "all"
+      ? "Opening of the year"
+      : `Balance at the start of ${periodLabel} · year opening ${formatMoney(yearOpening)}`;
+  const totalClosing = bankClosingBalance + cashClosingBalance;
+
   return (
-    <ProtectedRoute>
-      <div className="app-shell">
-        <nav className="app-header sticky top-0 z-30 p-4">
-          <div className="container mx-auto flex justify-between items-center gap-3 flex-wrap">
-            <h1 className="text-xl sm:text-2xl font-bold text-slate-900 wrap-break-word">
-              Cashbook - {society?.name}
-            </h1>
-            <HeaderActions
-              onLogout={async () => {
-                await signOut(auth);
-                router.push("/");
-              }}
-              actions={[
-                {
-                  id: "back",
-                  label: "Back",
-                  onClick: () => router.back(),
-                  variant: "primary",
-                },
-              ]}
-            />
-          </div>
-        </nav>
-
-        <main className="container mx-auto px-4 py-8 max-w-7xl">
-          <div className="surface-card p-4 sm:p-6 mb-8">
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-              <div>
-                <h2 className="text-lg font-bold text-gray-900 mb-1">
-                  View By Month
-                </h2>
-                <p className="text-sm text-gray-600">
-                  Select a month to view and export that month’s cashbook.
-                </p>
-              </div>
-              <div className="w-full sm:w-96">
-                <label className="block text-sm font-medium text-gray-700 mb-2">
-                  Month
-                </label>
-                <SearchableSelect
-                  value={selectedMonth}
-                  onChange={setSelectedMonth}
-                  options={[
-                    { value: "all", label: "All Months" },
-                    ...availableMonths.map((monthKey) => ({
-                      value: monthKey,
-                      label: monthLabel(monthKey),
-                    })),
-                  ]}
-                  placeholder="All Months"
-                  searchPlaceholder="Search months..."
-                  emptyText="No months found"
-                />
-              </div>
-            </div>
-          </div>
-
-          {/* Opening Balances */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8">
-            <div className="surface-card p-6">
-              <h2 className="text-lg font-bold mb-4 text-gray-800">
-                Bank Opening Balance
-              </h2>
-              {editingBankOpening ? (
-                <div className="space-y-4">
-                  <input
-                    type="number"
-                    value={bankOpeningBalance}
-                    onChange={(e) =>
-                      setBankOpeningBalance(parseFloat(e.target.value) || 0)
-                    }
-                    className="w-full px-3 py-2 border border-gray-300 rounded-md"
-                  />
-                  <div className="flex flex-col sm:flex-row gap-2">
-                    <button
-                      onClick={() => handleSaveBalance("bankOpening")}
-                      disabled={savingBalance}
-                      className="flex-1 px-4 py-2 btn-primary text-white rounded-md"
-                    >
-                      {savingBalance ? "Saving..." : "Save"}
-                    </button>
-                    <button
-                      onClick={() => setEditingBankOpening(false)}
-                      className="flex-1 px-4 py-2 btn-neutral rounded-md"
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="space-y-4">
-                  <p className="text-3xl font-bold text-blue-600">
-                    ₹{getOpeningBalancesForMonth.bank.toFixed(2)}
-                  </p>
-                  <button
-                    onClick={() => setEditingBankOpening(true)}
-                    className="w-full px-4 py-2 btn-primary text-white rounded-md"
-                  >
-                    Edit
-                  </button>
-                </div>
-              )}
-            </div>
-
-            <div className="surface-card p-6">
-              <h2 className="text-lg font-bold mb-4 text-gray-800">
-                Cash Opening Balance
-              </h2>
-              {editingCashOpening ? (
-                <div className="space-y-4">
-                  <input
-                    type="number"
-                    value={cashOpeningBalance}
-                    onChange={(e) =>
-                      setCashOpeningBalance(parseFloat(e.target.value) || 0)
-                    }
-                    className="w-full px-3 py-2 border border-gray-300 rounded-md"
-                  />
-                  <div className="flex flex-col sm:flex-row gap-2">
-                    <button
-                      onClick={() => handleSaveBalance("cashOpening")}
-                      disabled={savingBalance}
-                      className="flex-1 px-4 py-2 btn-success text-white rounded-md"
-                    >
-                      {savingBalance ? "Saving..." : "Save"}
-                    </button>
-                    <button
-                      onClick={() => setEditingCashOpening(false)}
-                      className="flex-1 px-4 py-2 btn-neutral rounded-md"
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="space-y-4">
-                  <p className="text-3xl font-bold text-green-600">
-                    ₹{getOpeningBalancesForMonth.cash.toFixed(2)}
-                  </p>
-                  <button
-                    onClick={() => setEditingCashOpening(true)}
-                    className="w-full px-4 py-2 btn-success text-white rounded-md"
-                  >
-                    Edit
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Cashbook Content for PDF */}
-          <div id="cashbook-content">
-            {/* Bank Section */}
-            <div className="surface-card p-4 sm:p-6 mb-8">
-              <h2 className="text-2xl font-bold text-blue-700 mb-6">
-                Bank Transactions
-              </h2>
-
-              <div className="overflow-x-auto mb-6">
-                <table className="w-full min-w-190 border-collapse">
-                  <thead>
-                    <tr className="bg-blue-100">
-                      <th className="border border-gray-300 px-4 py-2 text-left font-bold text-gray-800">
-                        Date
-                      </th>
-                      <th className="border border-gray-300 px-4 py-2 text-left font-bold text-gray-800">
-                        Receipt No
-                      </th>
-                      <th className="border border-gray-300 px-4 py-2 text-left font-bold text-gray-800">
-                        Cheque No
-                      </th>
-                      <th className="border border-gray-300 px-4 py-2 text-left font-bold text-gray-800">
-                        Details
-                      </th>
-                      <th className="border border-gray-300 px-4 py-2 text-right font-bold text-gray-800">
-                        Debit (₹)
-                      </th>
-                      <th className="border border-gray-300 px-4 py-2 text-right font-bold text-gray-800">
-                        Credit (₹)
-                      </th>
-                      <th className="border border-gray-300 px-4 py-2 text-right font-bold text-gray-800">
-                        Balance (₹)
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr className="bg-blue-50">
-                      <td
-                        colSpan={6}
-                        className="border border-gray-300 px-4 py-2 font-bold text-gray-800"
-                      >
-                        Opening Balance
-                      </td>
-                      <td className="border border-gray-300 px-4 py-2 text-right font-bold text-blue-600">
-                        ₹{getOpeningBalancesForMonth.bank.toFixed(2)}
-                      </td>
-                    </tr>
-                    {bankTrans.length === 0 ? (
-                      <tr>
-                        <td
-                          colSpan={6}
-                          className="border border-gray-300 px-4 py-2 text-center text-gray-700"
-                        >
-                          No bank transactions
-                        </td>
-                      </tr>
-                    ) : (
-                      bankTrans.map((trans, index) => (
-                        <tr key={trans.id} className="hover:bg-gray-50">
-                          <td className="border border-gray-300 px-4 py-2 text-gray-800">
-                            {formatDate(trans.date)}
-                          </td>
-                          <td className="border border-gray-300 px-4 py-2 text-gray-800">
-                            {trans.receiptNumber || "-"}
-                          </td>
-                          <td className="border border-gray-300 px-4 py-2 text-gray-800">
-                            {trans.chequeNumber || "-"}
-                          </td>
-                          <td className="border border-gray-300 px-4 py-2 text-gray-800">
-                            {trans.transactionType === "income"
-                              ? trans.memberName
-                              : trans.reason}
-                          </td>
-                          <td className="border border-gray-300 px-4 py-2 text-right text-red-600 font-bold">
-                            {trans.transactionType === "expense"
-                              ? `₹${trans.amount.toFixed(2)}`
-                              : "-"}
-                          </td>
-                          <td className="border border-gray-300 px-4 py-2 text-right text-green-600 font-bold">
-                            {trans.transactionType === "income"
-                              ? `₹${trans.amount.toFixed(2)}`
-                              : "-"}
-                          </td>
-                          <td className="border border-gray-300 px-4 py-2 text-right font-bold text-blue-600">
-                            ₹{calculateBankBalance(index).toFixed(2)}
-                          </td>
-                        </tr>
-                      ))
-                    )}
-                    {bankTrans.length > 0 && (
-                      <>
-                        <tr className="bg-gray-100 font-bold">
-                          <td
-                            colSpan={4}
-                            className="border border-gray-300 px-4 py-2 text-gray-800"
-                          >
-                            Total
-                          </td>
-                          <td className="border border-gray-300 px-4 py-2 text-right text-red-600">
-                            ₹{bankTotals.expense.toFixed(2)}
-                          </td>
-                          <td className="border border-gray-300 px-4 py-2 text-right text-green-600">
-                            ₹{bankTotals.income.toFixed(2)}
-                          </td>
-                          <td className="border border-gray-300 px-4 py-2 text-right text-blue-600">
-                            ₹{bankClosingBalance.toFixed(2)}
-                          </td>
-                        </tr>
-                      </>
-                    )}
-                    <tr className="bg-blue-50 font-bold">
-                      <td
-                        colSpan={6}
-                        className="border border-gray-300 px-4 py-2 text-gray-800"
-                      >
-                        Closing Balance
-                      </td>
-                      <td className="border border-gray-300 px-4 py-2 text-right text-blue-600">
-                        ₹{bankClosingBalance.toFixed(2)}
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-            </div>
-
-            {/* Cash Section */}
-            <div className="surface-card p-4 sm:p-6">
-              <h2 className="text-2xl font-bold text-green-800 mb-6">
-                Cash Transactions
-              </h2>
-
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-190 border-collapse">
-                  <thead>
-                    <tr className="bg-green-100">
-                      <th className="border border-gray-300 px-4 py-2 text-left font-bold text-gray-800">
-                        Date
-                      </th>
-                      <th className="border border-gray-300 px-4 py-2 text-left font-bold text-gray-800">
-                        Receipt No
-                      </th>
-                      <th className="border border-gray-300 px-4 py-2 text-left font-bold text-gray-800">
-                        Cheque No
-                      </th>
-                      <th className="border border-gray-300 px-4 py-2 text-left font-bold text-gray-800">
-                        Details
-                      </th>
-                      <th className="border border-gray-300 px-4 py-2 text-right font-bold text-gray-800">
-                        Debit (₹)
-                      </th>
-                      <th className="border border-gray-300 px-4 py-2 text-right font-bold text-gray-800">
-                        Credit (₹)
-                      </th>
-                      <th className="border border-gray-300 px-4 py-2 text-right font-bold text-gray-800">
-                        Balance (₹)
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr className="bg-green-50">
-                      <td
-                        colSpan={6}
-                        className="border border-gray-300 px-4 py-2 font-bold text-gray-800"
-                      >
-                        Opening Balance
-                      </td>
-                      <td className="border border-gray-300 px-4 py-2 text-right font-bold text-green-600">
-                        ₹{getOpeningBalancesForMonth.cash.toFixed(2)}
-                      </td>
-                    </tr>
-                    {cashTrans.length === 0 ? (
-                      <tr>
-                        <td
-                          colSpan={6}
-                          className="border border-gray-300 px-4 py-2 text-center text-gray-700"
-                        >
-                          No cash transactions
-                        </td>
-                      </tr>
-                    ) : (
-                      cashTrans.map((trans, index) => (
-                        <tr key={trans.id} className="hover:bg-gray-50">
-                          <td className="border border-gray-300 px-4 py-2 text-gray-800">
-                            {formatDate(trans.date)}
-                          </td>
-                          <td className="border border-gray-300 px-4 py-2 text-gray-800">
-                            {trans.receiptNumber || "-"}
-                          </td>
-                          <td className="border border-gray-300 px-4 py-2 text-gray-800">
-                            {trans.chequeNumber || "-"}
-                          </td>
-                          <td className="border border-gray-300 px-4 py-2 text-gray-800">
-                            {trans.transactionType === "income"
-                              ? trans.memberName
-                              : trans.reason}
-                          </td>
-                          <td className="border border-gray-300 px-4 py-2 text-right text-red-600 font-bold">
-                            {trans.transactionType === "expense"
-                              ? `₹${trans.amount.toFixed(2)}`
-                              : "-"}
-                          </td>
-                          <td className="border border-gray-300 px-4 py-2 text-right text-green-600 font-bold">
-                            {trans.transactionType === "income"
-                              ? `₹${trans.amount.toFixed(2)}`
-                              : "-"}
-                          </td>
-                          <td className="border border-gray-300 px-4 py-2 text-right font-bold text-green-600">
-                            ₹{calculateCashBalance(index).toFixed(2)}
-                          </td>
-                        </tr>
-                      ))
-                    )}
-                    {cashTrans.length > 0 && (
-                      <>
-                        <tr className="bg-gray-100 font-bold">
-                          <td
-                            colSpan={4}
-                            className="border border-gray-300 px-4 py-2 text-gray-800"
-                          >
-                            Total
-                          </td>
-                          <td className="border border-gray-300 px-4 py-2 text-right text-red-600">
-                            ₹{cashTotals.expense.toFixed(2)}
-                          </td>
-                          <td className="border border-gray-300 px-4 py-2 text-right text-green-600">
-                            ₹{cashTotals.income.toFixed(2)}
-                          </td>
-                          <td className="border border-gray-300 px-4 py-2 text-right text-green-600">
-                            ₹{cashClosingBalance.toFixed(2)}
-                          </td>
-                        </tr>
-                      </>
-                    )}
-                    <tr className="bg-green-50 font-bold">
-                      <td
-                        colSpan={6}
-                        className="border border-gray-300 px-4 py-2 text-gray-800"
-                      >
-                        Closing Balance
-                      </td>
-                      <td className="border border-gray-300 px-4 py-2 text-right text-green-600">
-                        ₹{cashClosingBalance.toFixed(2)}
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </div>
-
-          {/* Summary */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mt-8">
-            <div className="surface-card-soft p-6">
-              <h3 className="text-lg font-bold text-blue-800 mb-4">
-                Bank Summary{" "}
-                {selectedMonth === "all"
-                  ? ""
-                  : `(${monthLabel(selectedMonth)})`}
-              </h3>
-              <div className="space-y-2 text-sm">
-                <p className="text-gray-800">
-                  Opening: ₹{getOpeningBalancesForMonth.bank.toFixed(2)}
-                </p>
-                <p className="text-gray-800">
-                  Income: ₹{bankTotals.income.toFixed(2)}
-                </p>
-                <p className="text-gray-800">
-                  Expense: ₹{bankTotals.expense.toFixed(2)}
-                </p>
-                <p className="font-bold text-base text-blue-700">
-                  Closing: ₹{bankClosingBalance.toFixed(2)}
-                </p>
-              </div>
-            </div>
-
-            <div className="surface-card-soft p-6">
-              <h3 className="text-lg font-bold text-green-800 mb-4">
-                Cash Summary{" "}
-                {selectedMonth === "all"
-                  ? ""
-                  : `(${monthLabel(selectedMonth)})`}
-              </h3>
-              <div className="space-y-2 text-sm">
-                <p className="text-gray-800">
-                  Opening: ₹{getOpeningBalancesForMonth.cash.toFixed(2)}
-                </p>
-                <p className="text-gray-800">
-                  Income: ₹{cashTotals.income.toFixed(2)}
-                </p>
-                <p className="text-gray-800">
-                  Expense: ₹{cashTotals.expense.toFixed(2)}
-                </p>
-                <p className="font-bold text-base text-green-700">
-                  Closing: ₹{cashClosingBalance.toFixed(2)}
-                </p>
-              </div>
-            </div>
-
-            <div className="surface-card-soft p-6">
-              <h3 className="text-lg font-bold text-gray-800 mb-4">
-                Total Summary
-              </h3>
-              <div className="space-y-2 text-sm">
-                <p className="text-gray-800">
-                  Opening: ₹
-                  {(bankOpeningBalance + cashOpeningBalance).toFixed(2)}
-                </p>
-                <p className="text-gray-800">
-                  Income: ₹{(bankTotals.income + cashTotals.income).toFixed(2)}
-                </p>
-                <p className="text-gray-800">
-                  Expense: ₹
-                  {(bankTotals.expense + cashTotals.expense).toFixed(2)}
-                </p>
-                <p className="font-bold text-base text-gray-800">
-                  Closing: ₹
-                  {(bankClosingBalance + cashClosingBalance).toFixed(2)}
-                </p>
-              </div>
-            </div>
-          </div>
-
-          {/* Download Buttons */}
-          <div className="flex justify-center gap-3 mt-8 flex-wrap">
+    <div className="page">
+      <PageHeader
+        title="Cashbook"
+        description="Bank and cash book with running balances. Choose a month to see or export just that month."
+        actions={
+          <>
             <button
-              onClick={handleDownloadPDF}
-              className="btn-primary px-6 py-2.5 text-white rounded-lg font-semibold text-sm"
-            >
-              📄 Download PDF (
-              {selectedMonth === "all"
-                ? "All Months"
-                : monthLabel(selectedMonth)}
-              )
-            </button>
-            <button
+              type="button"
               onClick={handleDownloadXLSX}
-              className="btn-success px-6 py-2.5 text-white rounded-lg font-semibold text-sm"
+              className="btn btn-secondary"
+              title={`Download Excel for ${periodLabel}`}
             >
-              📊 Download XLSX (
-              {selectedMonth === "all"
-                ? "All Months"
-                : monthLabel(selectedMonth)}
-              )
+              <Icon name="download" />
+              <span>
+                <span className="sr-only">Download </span>Excel ({periodLabel})
+              </span>
             </button>
             <button
-              onClick={() =>
-                router.push(`/society/${societyId}/year/${yearId}/ledger`)
-              }
-              className="px-6 py-2.5 bg-violet-600 text-white rounded-lg hover:bg-violet-700 font-semibold text-sm"
+              type="button"
+              onClick={handleDownloadPDF}
+              className="btn btn-secondary"
+              title={`Download PDF for ${periodLabel}`}
             >
-              📋 View Ledger
+              <Icon name="download" />
+              <span>
+                <span className="sr-only">Download </span>PDF ({periodLabel})
+              </span>
             </button>
+          </>
+        }
+      />
+
+      <div className="space-y-6">
+        {/* Month */}
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:gap-6">
+          <div className="w-full sm:w-60 sm:shrink-0">
+            <Field label="Month">
+              <SearchableSelect
+                value={selectedMonth}
+                onChange={setSelectedMonth}
+                options={[
+                  { value: "all", label: "All months" },
+                  ...availableMonths.map((monthKey) => ({
+                    value: monthKey,
+                    label: monthLabel(monthKey),
+                  })),
+                ]}
+                placeholder="All months"
+                searchPlaceholder="Search months..."
+                emptyText="No months found"
+              />
+            </Field>
           </div>
-        </main>
+          <p className="text-sm text-slate-500 sm:pb-2.5">
+            Cheque and UPI entries go to the bank book, cash entries to the
+            cash book. Debit = money paid out, credit = money received.
+          </p>
+        </div>
+
+        {/* Opening balances */}
+        <div className="grid gap-3 sm:grid-cols-2 sm:gap-4">
+          <OpeningBalanceCard
+            label="Bank opening balance"
+            icon="bank"
+            amount={getOpeningBalancesForMonth.bank}
+            hint={openingHint(year?.bankOpeningBalance || 0)}
+            editing={editingBankOpening}
+            value={bankOpeningBalance}
+            inputId="bank-opening-balance"
+            saving={savingBalance}
+            onEdit={() => setEditingBankOpening(true)}
+            onChange={(value) => setBankOpeningBalance(parseFloat(value) || 0)}
+            onSave={() => handleSaveBalance("bankOpening")}
+            onCancel={() => setEditingBankOpening(false)}
+          />
+          <OpeningBalanceCard
+            label="Cash opening balance"
+            icon="cash"
+            amount={getOpeningBalancesForMonth.cash}
+            hint={openingHint(year?.cashOpeningBalance || 0)}
+            editing={editingCashOpening}
+            value={cashOpeningBalance}
+            inputId="cash-opening-balance"
+            saving={savingBalance}
+            onEdit={() => setEditingCashOpening(true)}
+            onChange={(value) => setCashOpeningBalance(parseFloat(value) || 0)}
+            onSave={() => handleSaveBalance("cashOpening")}
+            onCancel={() => setEditingCashOpening(false)}
+          />
+        </div>
+
+        {/* Bank and cash books – this block is what the PDF captures */}
+        <div id="cashbook-content" className="space-y-6">
+          <BookSection
+            title="Bank book"
+            description={`${periodLabel} · cheque and UPI entries`}
+          >
+            <BookTable
+              entries={bankTrans}
+              opening={getOpeningBalancesForMonth.bank}
+              totals={bankTotals}
+              closing={bankClosingBalance}
+              balanceAt={calculateBankBalance}
+              emptyText="No bank entries for this period"
+            />
+          </BookSection>
+
+          <BookSection
+            title="Cash book"
+            description={`${periodLabel} · cash entries`}
+          >
+            <BookTable
+              entries={cashTrans}
+              opening={getOpeningBalancesForMonth.cash}
+              totals={cashTotals}
+              closing={cashClosingBalance}
+              balanceAt={calculateCashBalance}
+              emptyText="No cash entries for this period"
+            />
+          </BookSection>
+        </div>
+
+        {/* Summary */}
+        <div>
+          <h2 className="mb-3 text-base font-semibold text-slate-900">
+            Closing balances · {periodLabel}
+          </h2>
+          <div className="grid gap-3 sm:gap-4 md:grid-cols-3">
+            <StatCard
+              label="Bank"
+              value={formatMoney(bankClosingBalance)}
+              tone={bankClosingBalance < 0 ? "red" : "default"}
+              icon="bank"
+            >
+              <SummaryLines
+                opening={getOpeningBalancesForMonth.bank}
+                income={bankTotals.income}
+                expense={bankTotals.expense}
+              />
+            </StatCard>
+            <StatCard
+              label="Cash"
+              value={formatMoney(cashClosingBalance)}
+              tone={cashClosingBalance < 0 ? "red" : "default"}
+              icon="cash"
+            >
+              <SummaryLines
+                opening={getOpeningBalancesForMonth.cash}
+                income={cashTotals.income}
+                expense={cashTotals.expense}
+              />
+            </StatCard>
+            <StatCard
+              label="Total (bank + cash)"
+              value={formatMoney(totalClosing)}
+              tone={totalClosing < 0 ? "red" : "blue"}
+              icon="wallet"
+            >
+              <SummaryLines
+                opening={
+                  getOpeningBalancesForMonth.bank +
+                  getOpeningBalancesForMonth.cash
+                }
+                income={bankTotals.income + cashTotals.income}
+                expense={bankTotals.expense + cashTotals.expense}
+              />
+            </StatCard>
+          </div>
+        </div>
       </div>
-    </ProtectedRoute>
+    </div>
   );
 }

@@ -33,12 +33,13 @@ export function DatePicker({
     );
   };
 
-  // Initialize currentDate from value
-  useEffect(() => {
-    if (value) {
+  // Open on the month of the current value (or today when empty)
+  const openPicker = () => {
+    if (/^\d{1,2}\/\d{1,2}\/\d{4}$/.test(value)) {
       setCurrentDate(parseDate(value));
     }
-  }, []);
+    setIsOpen(true);
+  };
 
   // Get days in month
   const getDaysInMonth = (date: Date): number => {
@@ -168,16 +169,18 @@ export function DatePicker({
             }
           }
         }}
-        onFocus={() => setIsOpen(true)}
+        onFocus={() => {
+          if (!isOpen) openPicker();
+        }}
         placeholder="dd/mm/yyyy"
-        className={`ui-input w-full px-3 py-2 rounded-md focus:outline-none cursor-pointer ${className}`}
+        className={`input cursor-pointer pr-10 ${className}`}
       />
 
       {/* Calendar Icon */}
       <button
         type="button"
-        onClick={() => setIsOpen(!isOpen)}
-        className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-gray-400 hover:text-gray-600 focus:outline-none"
+        onClick={() => (isOpen ? setIsOpen(false) : openPicker())}
+        className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-md p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
         aria-label="Open date picker"
       >
         <svg
@@ -200,13 +203,13 @@ export function DatePicker({
 
       {/* Calendar Popup */}
       {isOpen && (
-        <div className="absolute top-full left-0 mt-2 bg-white/95 backdrop-blur border border-slate-200 rounded-2xl shadow-xl z-50 p-3 sm:p-4 w-full min-w-65 sm:w-72">
+        <div className="absolute top-full left-0 z-50 mt-1.5 w-full min-w-65 rounded-xl border border-slate-200 bg-white p-3 shadow-lg sm:w-72">
           {/* Header */}
-          <div className="flex items-center justify-between mb-4">
+          <div className="mb-3 flex items-center justify-between">
             <button
               type="button"
               onClick={handlePrevMonth}
-              className="p-1 hover:bg-gray-100 rounded"
+              className="rounded-md p-1.5 text-slate-600 hover:bg-slate-100"
               aria-label="Previous month"
             >
               <svg
@@ -224,14 +227,14 @@ export function DatePicker({
               </svg>
             </button>
 
-            <div className="text-center font-semibold text-gray-900">
+            <div className="text-center text-sm font-semibold text-slate-900">
               {monthNames[currentDate.getMonth()]} {currentDate.getFullYear()}
             </div>
 
             <button
               type="button"
               onClick={handleNextMonth}
-              className="p-1 hover:bg-gray-100 rounded"
+              className="rounded-md p-1.5 text-slate-600 hover:bg-slate-100"
               aria-label="Next month"
             >
               <svg
@@ -255,7 +258,7 @@ export function DatePicker({
             {dayNames.map((day) => (
               <div
                 key={day}
-                className="text-center text-sm font-semibold text-gray-600 py-1"
+                className="py-1 text-center text-xs font-semibold text-slate-500"
               >
                 {day}
               </div>
@@ -271,15 +274,15 @@ export function DatePicker({
                 onClick={() => day !== null && handleSelectDate(day)}
                 disabled={day === null}
                 className={`
-                    h-9 w-full rounded text-sm font-medium transition-colors
+                    h-9 w-full rounded-md text-sm font-medium transition-colors
                   ${
                     day === null
-                      ? "text-gray-200 cursor-default"
+                      ? "cursor-default text-slate-200"
                       : isSelected(day)
                         ? "bg-blue-600 text-white hover:bg-blue-700"
                         : isToday(day)
-                          ? "bg-blue-100 text-blue-600 hover:bg-blue-200"
-                          : "text-gray-900 hover:bg-gray-100"
+                          ? "bg-blue-50 font-bold text-blue-700 hover:bg-blue-100"
+                          : "text-slate-900 hover:bg-slate-100"
                   }
                 `}
               >
@@ -289,15 +292,16 @@ export function DatePicker({
           </div>
 
           {/* Quick Actions */}
-          <div className="mt-4 pt-4 border-t border-gray-200 flex gap-2">
+          <div className="mt-3 flex gap-2 border-t border-slate-100 pt-3">
             <button
               type="button"
               onClick={() => {
                 const today = new Date();
-                handleSelectDate(today.getDate());
                 setCurrentDate(today);
+                onChange(formatDate(today));
+                setIsOpen(false);
               }}
-              className="flex-1 px-3 py-1 text-sm font-medium text-blue-600 hover:bg-blue-50 rounded transition-colors"
+              className="btn btn-ghost btn-sm flex-1 text-blue-700"
             >
               Today
             </button>
@@ -307,7 +311,7 @@ export function DatePicker({
                 onChange("");
                 setIsOpen(false);
               }}
-              className="flex-1 px-3 py-1 text-sm font-medium text-gray-600 hover:bg-gray-100 rounded transition-colors"
+              className="btn btn-ghost btn-sm flex-1"
             >
               Clear
             </button>

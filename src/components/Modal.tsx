@@ -1,60 +1,85 @@
 "use client";
 
-import { ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
+import { Icon } from "@/components/Icon";
 
 interface ModalProps {
   isOpen: boolean;
   onClose: () => void;
   title: string;
+  /** Optional line under the title. */
+  description?: ReactNode;
+  /** "md" (default) for forms, "lg" for wider content. */
+  size?: "md" | "lg";
   children: ReactNode;
 }
 
-export function Modal({ isOpen, onClose, title, children }: ModalProps) {
+export function Modal({
+  isOpen,
+  onClose,
+  title,
+  description,
+  size = "md",
+  children,
+}: ModalProps) {
+  // Callers pass a new onClose on every render; keep the latest in a ref
+  // so the effect below only runs when the modal opens or closes.
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  });
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onCloseRef.current();
+    };
+    document.addEventListener("keydown", onKey);
+    const previous = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      document.body.style.overflow = previous;
+    };
+  }, [isOpen]);
+
   if (!isOpen) return null;
 
   return (
-    <>
-      {/* Backdrop */}
+    <div
+      className="fixed inset-0 z-50 flex items-end justify-center sm:items-center sm:p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
+    >
       <div
-        className="fixed inset-0 z-40 bg-slate-900/40 backdrop-blur-[2px] transition-opacity cursor-pointer"
+        className="absolute inset-0 bg-slate-900/40"
         onClick={onClose}
         aria-hidden="true"
       />
-
-      {/* Modal Container */}
-      <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 pointer-events-none">
-        {/* Modal Content */}
-        <div className="relative bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-lg w-full pointer-events-auto max-h-[90vh] overflow-hidden">
-          <div className="bg-white px-4 pt-5 pb-4 sm:p-6 sm:pb-4 overflow-y-auto max-h-[90vh]">
-            <div className="flex justify-between items-center mb-4">
-              <h3 className="text-lg leading-6 font-medium text-gray-900">
-                {title}
-              </h3>
-              <button
-                onClick={onClose}
-                className="text-gray-400 hover:text-gray-600 transition-colors shrink-0"
-                aria-label="Close modal"
-                type="button"
-              >
-                <svg
-                  className="w-6 h-6"
-                  fill="none"
-                  stroke="currentColor"
-                  viewBox="0 0 24 24"
-                >
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    strokeWidth={2}
-                    d="M6 18L18 6M6 6l12 12"
-                  />
-                </svg>
-              </button>
-            </div>
-            {children}
+      <div
+        className={`relative flex max-h-[92vh] w-full flex-col overflow-hidden rounded-t-2xl border border-slate-200 bg-white shadow-2xl sm:rounded-2xl ${
+          size === "lg" ? "sm:max-w-2xl" : "sm:max-w-lg"
+        }`}
+      >
+        <div className="flex items-start justify-between gap-4 border-b border-slate-100 px-5 py-4">
+          <div className="min-w-0">
+            <h2 className="text-lg font-semibold text-slate-900">{title}</h2>
+            {description && (
+              <p className="mt-0.5 text-sm text-slate-500">{description}</p>
+            )}
           </div>
+          <button
+            onClick={onClose}
+            className="btn btn-ghost btn-icon btn-sm -mr-2"
+            aria-label="Close"
+            type="button"
+          >
+            <Icon name="x" className="h-5 w-5" />
+          </button>
         </div>
+        <div className="overflow-y-auto px-5 py-5">{children}</div>
       </div>
-    </>
+    </div>
   );
 }

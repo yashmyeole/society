@@ -1,15 +1,24 @@
 "use client";
 
-import { useState, useEffect, useMemo } from "react";
-import { useRouter, useParams } from "next/navigation";
-import { signOut } from "firebase/auth";
+import { useState, useEffect, useMemo, type ReactNode } from "react";
+import Link from "next/link";
+import { useParams } from "next/navigation";
 import { ref, get, push, set, update } from "firebase/database";
-import { auth, db } from "@/lib/firebase";
+import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
 import { Modal } from "@/components/Modal";
 import { DatePicker } from "@/components/DatePicker";
-import { HeaderActions } from "@/components/HeaderActions";
-import { ProtectedRoute } from "@/components/ProtectedRoute";
+import { Icon } from "@/components/Icon";
+import {
+  Alert,
+  Badge,
+  EmptyState,
+  Field,
+  PageHeader,
+  PageLoader,
+  Section,
+} from "@/components/ui";
+import { formatMoney } from "@/lib/format";
 import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
 import {
   type MemberDuesRecord,
@@ -89,11 +98,15 @@ const emptyTransferForm = {
 const dateOrEmpty = (value?: number | null) =>
   typeof value === "number" ? formatDate(value) : "";
 
+/** Hide placeholders like "0" that were saved when no number was known. */
+const hasContact = (value?: string) => Boolean(value && /[1-9]/.test(value));
+
 export default function MembersPage() {
   const params = useParams();
   const societyId = params.id as string;
   const yearId = params.yearId as string;
-  const [society, setSociety] = useState<Society | null>(null);
+  // The society name now shows in the breadcrumbs of the year layout.
+  const [, setSociety] = useState<Society | null>(null);
   const [year, setYear] = useState<FinancialYearRecord | null>(null);
   const [members, setMembers] = useState<Member[]>([]);
   const [receiptCounts, setReceiptCounts] = useState<Record<
@@ -114,8 +127,9 @@ export default function MembersPage() {
   );
   const [transferForm, setTransferForm] = useState(emptyTransferForm);
   const [memberToUndo, setMemberToUndo] = useState<Member | null>(null);
+  const [search, setSearch] = useState("");
+  const [showFormer, setShowFormer] = useState(false);
   const { user } = useAuth();
-  const router = useRouter();
 
   useEffect(() => {
     fetchData();
@@ -307,15 +321,6 @@ export default function MembersPage() {
     }
   };
 
-  const handleLogout = async () => {
-    try {
-      await signOut(auth);
-      router.push("/login");
-    } catch (error) {
-      console.error("Error logging out:", error);
-    }
-  };
-
   const formatMemberLabel = (member: Member) => {
     const parts = [];
     if (member.wing) parts.push(member.wing);
@@ -487,126 +492,259 @@ export default function MembersPage() {
   const currentMembers = members.filter((m) => !isFormerMember(m));
   const formerMembers = members.filter((m) => isFormerMember(m));
 
-  const renderMemberCard = (member: Member) => {
+  // Search by wing / flat number / name ("A-101", "a 101" and "A101" all match).
+  const normaliseSearch = (value: string) =>
+    value.toLowerCase().replace(/[\s-]+/g, "");
+  const query = normaliseSearch(search);
+  const matchesSearch = (member: Member) =>
+    !query ||
+    normaliseSearch(
+      `${member.wing}${member.flatNumber}|${member.name}`,
+    ).includes(query);
+  const shownCurrent = currentMembers.filter(matchesSearch);
+  const shownFormer = formerMembers.filter(matchesSearch);
+  const formerOpen = showFormer || query !== "";
+  const showDemandColumn = demands.length > 0;
+
+  const openAddMember = () => {
+    setFormData(emptyForm);
+    setIsModalOpen(true);
+  };
+
+  /** This year's demand for a member, or null when there is nothing to show. */
+  const demandInfo = (member: Member) => {
+    const statement = yearDemand.get(member.id);
+    const charged = (statement?.charges || []).filter((c) => c.demand > 0);
+    if (demands.length === 0 || (charged.length === 0 && isFormerMember(member)))
+      return null;
+    return { total: statement?.demandTotal || 0, charged };
+  };
+
+  const statusBadge = (member: Member) =>
+    isFormerMember(member) ? (
+      <Badge tone="slate">Former</Badge>
+    ) : member.exitDate ? (
+      <Badge tone="amber">Leaving</Badge>
+    ) : null;
+
+  const renderTransferNotes = (member: Member) => {
     const seller = memberById(member.previousMemberId);
     const buyer = memberById(member.nextMemberId);
-    const period = membershipLabel(member);
-    const former = isFormerMember(member);
-    const receipts = receiptCountFor(member);
-    const canUndo = !!seller && receipts === 0 && !member.nextMemberId;
-
     return (
-      <div
-        key={member.id}
-        className={`surface-card p-4 hover:shadow-xl transition-shadow ${
-          former ? "opacity-90" : ""
-        }`}
-      >
-        <div className="flex items-start justify-between gap-2 mb-2">
-          <h3 className="text-lg font-bold text-gray-900">{member.name}</h3>
-          {former ? (
-            <span className="shrink-0 rounded-full bg-slate-100 border border-slate-200 px-2 py-0.5 text-xs font-semibold text-slate-600">
-              Former
-            </span>
-          ) : member.exitDate ? (
-            <span className="shrink-0 rounded-full bg-amber-50 border border-amber-200 px-2 py-0.5 text-xs font-semibold text-amber-700">
-              Leaving
-            </span>
-          ) : null}
-        </div>
-        <div className="space-y-1.5">
-          <p className="text-gray-600">
-            <span className="font-semibold">Location:</span>{" "}
-            {formatMemberLabel(member) || "-"}
+      <>
+        {seller && member.joinDate && (
+          <p className="mt-1 text-xs text-slate-500">
+            Bought from {seller.name} on {formatDate(member.joinDate)}
+            {member.transferBalance === "carry"
+              ? " (took over the seller's balance)"
+              : ""}
           </p>
-          <p className="text-gray-600">
-            <span className="font-semibold">Contact:</span>
-            {member.contactNumber}
+        )}
+        {member.exitDate && (
+          <p className="mt-1 text-xs text-slate-500">
+            {buyer
+              ? `Transferred to ${buyer.name} on ${formatDate(member.exitDate)}`
+              : `Left on ${formatDate(member.exitDate)}`}
           </p>
-          {period && (
-            <p className="text-gray-600">
-              <span className="font-semibold">Membership:</span> {period}
-            </p>
-          )}
-          {(() => {
-            const statement = yearDemand.get(member.id);
-            const charged = (statement?.charges || []).filter(
-              (c) => c.demand > 0,
-            );
-            if (demands.length === 0 || (charged.length === 0 && former))
-              return null;
-            return (
-              <p className="text-gray-600">
-                <span className="font-semibold">
-                  Demand{year?.year ? ` FY ${year.year}` : ""}:
-                </span>{" "}
-                {charged.length === 0 ? (
-                  <span className="text-gray-500">none</span>
-                ) : (
-                  <>
-                    ₹{(statement?.demandTotal || 0).toFixed(2)}
-                    <span className="block text-xs text-gray-500">
-                      {charged
-                        .map((c) => `${c.name} ₹${c.demand.toFixed(2)}`)
-                        .join(" · ")}
-                    </span>
-                  </>
-                )}
-              </p>
-            );
-          })()}
-          {seller && member.joinDate && (
-            <p className="text-sm text-blue-700">
-              Bought from {seller.name} on {formatDate(member.joinDate)}
-              {member.transferBalance === "carry"
-                ? " (took over seller's balance)"
-                : ""}
-            </p>
-          )}
-          {member.exitDate && (
-            <p className="text-sm text-amber-700">
-              {buyer
-                ? `Transferred to ${buyer.name} on ${formatDate(member.exitDate)}`
-                : `Left on ${formatDate(member.exitDate)}`}
-            </p>
-          )}
-          <p className="text-xs text-gray-500 pt-2">
-            Added: {formatDate(member.createdAt)}
-          </p>
-          <div className="pt-3 flex flex-wrap gap-2">
-            <button
-              onClick={() => handleEditMember(member)}
-              className="px-3 py-1.5 bg-blue-600 text-white rounded-md hover:bg-blue-700 text-sm"
-            >
-              Edit
-            </button>
-            {!member.exitDate && (
-              <button
-                onClick={() => openTransfer(member)}
-                className="px-3 py-1.5 bg-violet-600 text-white rounded-md hover:bg-violet-700 text-sm"
-              >
-                Transfer Flat
-              </button>
-            )}
-            {canUndo && (
-              <button
-                onClick={() => setMemberToUndo(member)}
-                className="px-3 py-1.5 bg-amber-500 text-white rounded-md hover:bg-amber-600 text-sm"
-              >
-                Undo Transfer
-              </button>
-            )}
-            <button
-              onClick={() => confirmDeleteMember(member)}
-              className="px-3 py-1.5 bg-red-600 text-white rounded-md hover:bg-red-700 text-sm"
-            >
-              Delete
-            </button>
-          </div>
-        </div>
-      </div>
+        )}
+      </>
     );
   };
+
+  const renderActions = (member: Member) => {
+    const seller = memberById(member.previousMemberId);
+    const receipts = receiptCountFor(member);
+    const canUndo = !!seller && receipts === 0 && !member.nextMemberId;
+    return (
+      <>
+        <button
+          type="button"
+          onClick={() => handleEditMember(member)}
+          className="btn btn-secondary btn-sm"
+        >
+          <Icon name="edit" />
+          Edit
+        </button>
+        {!member.exitDate && (
+          <button
+            type="button"
+            onClick={() => openTransfer(member)}
+            className="btn btn-secondary btn-sm"
+          >
+            <Icon name="swap" />
+            Transfer flat
+          </button>
+        )}
+        {canUndo && (
+          <button
+            type="button"
+            onClick={() => setMemberToUndo(member)}
+            className="btn btn-secondary btn-sm"
+          >
+            Undo transfer
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => confirmDeleteMember(member)}
+          className="btn btn-danger-ghost btn-icon btn-sm ml-auto"
+          aria-label={`Delete ${member.name}`}
+          title="Delete member"
+        >
+          <Icon name="trash" />
+        </button>
+      </>
+    );
+  };
+
+  /** Phones: one stacked card per member. */
+  const renderCards = (list: Member[]) => (
+    <ul className="divide-y divide-slate-100 md:hidden">
+      {list.map((member) => {
+        const period = membershipLabel(member);
+        const info = demandInfo(member);
+        return (
+          <li key={member.id} className="p-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                  Flat {formatMemberLabel(member) || "—"}
+                </p>
+                <p className="mt-0.5 font-semibold text-slate-900">
+                  {member.name}
+                </p>
+                {hasContact(member.contactNumber) && (
+                  <p className="text-sm text-slate-500">
+                    {member.contactNumber}
+                  </p>
+                )}
+              </div>
+              {statusBadge(member)}
+            </div>
+
+            <dl className="mt-3 space-y-1 text-sm">
+              <div className="flex justify-between gap-3">
+                <dt className="text-slate-500">Membership</dt>
+                <dd className="text-right text-slate-700">
+                  {period || "All months"}
+                </dd>
+              </div>
+              {info && (
+                <div className="flex justify-between gap-3">
+                  <dt className="text-slate-500">Demand this year</dt>
+                  <dd className="tabular text-right">
+                    {info.charged.length === 0 ? (
+                      <span className="text-slate-500">None</span>
+                    ) : (
+                      <span className="font-semibold text-slate-900">
+                        {formatMoney(info.total)}
+                      </span>
+                    )}
+                  </dd>
+                </div>
+              )}
+            </dl>
+            {info && info.charged.length > 0 && (
+              <p className="mt-1 text-xs text-slate-500">
+                {info.charged
+                  .map((c) => `${c.name} ${formatMoney(c.demand)}`)
+                  .join(" · ")}
+              </p>
+            )}
+            {renderTransferNotes(member)}
+            <p className="mt-1 text-xs text-slate-400">
+              Added {formatDate(member.createdAt)}
+            </p>
+
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              {renderActions(member)}
+            </div>
+          </li>
+        );
+      })}
+    </ul>
+  );
+
+  /** Tablets and up: one table row per member. */
+  const renderTable = (list: Member[]) => (
+    <div className="hidden overflow-x-auto md:block">
+      <table className="table">
+        <thead>
+          <tr>
+            <th>Flat</th>
+            <th>Member</th>
+            <th>Membership</th>
+            {showDemandColumn && <th className="num">Demand this year</th>}
+            <th>
+              <span className="sr-only">Actions</span>
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          {list.map((member) => {
+            const period = membershipLabel(member);
+            const info = demandInfo(member);
+            const badge = statusBadge(member);
+            return (
+              <tr key={member.id}>
+                <td className="whitespace-nowrap font-semibold text-slate-900">
+                  {formatMemberLabel(member) || "—"}
+                </td>
+                <td className="min-w-48">
+                  <p className="font-semibold text-slate-900">{member.name}</p>
+                  {hasContact(member.contactNumber) && (
+                    <p className="text-xs text-slate-500">
+                      {member.contactNumber}
+                    </p>
+                  )}
+                  {renderTransferNotes(member)}
+                </td>
+                <td>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="whitespace-nowrap text-slate-700">
+                      {period || "All months"}
+                    </span>
+                    {badge}
+                  </div>
+                  <p className="mt-1 text-xs text-slate-400">
+                    Added {formatDate(member.createdAt)}
+                  </p>
+                </td>
+                {showDemandColumn && (
+                  <td className="num">
+                    {!info ? (
+                      <span className="text-slate-400">—</span>
+                    ) : info.charged.length === 0 ? (
+                      <span className="text-slate-500">None</span>
+                    ) : (
+                      <>
+                        <span className="font-semibold text-slate-900">
+                          {formatMoney(info.total)}
+                        </span>
+                        {info.charged.map((c) => (
+                          <span
+                            key={c.headId}
+                            className="block text-xs text-slate-500"
+                          >
+                            {c.name} {formatMoney(c.demand)}
+                          </span>
+                        ))}
+                      </>
+                    )}
+                  </td>
+                )}
+                <td>
+                  <div className="flex flex-wrap items-center justify-end gap-2">
+                    {renderActions(member)}
+                  </div>
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
 
   const deleteReceipts = memberToDelete ? receiptCountFor(memberToDelete) : 0;
   const transferPreview =
@@ -617,178 +755,313 @@ export default function MembersPage() {
         }
       : null;
 
+  /** Wing, flat, name and contact – shared by the add and edit forms. */
+  const renderMemberFields = (prefix: string, nameHint?: ReactNode) => (
+    <>
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        <Field label="Wing" htmlFor={`${prefix}-wing`} required>
+          <input
+            id={`${prefix}-wing`}
+            type="text"
+            required
+            value={formData.wing}
+            onChange={(e) => setFormData({ ...formData, wing: e.target.value })}
+            className="input"
+            placeholder="e.g. A"
+          />
+        </Field>
+        <Field label="Flat number" htmlFor={`${prefix}-flat`} required>
+          <input
+            id={`${prefix}-flat`}
+            type="text"
+            required
+            value={formData.flatNumber}
+            onChange={(e) =>
+              setFormData({ ...formData, flatNumber: e.target.value })
+            }
+            className="input"
+            placeholder="e.g. A-101"
+          />
+        </Field>
+      </div>
+      <Field
+        label="Member name"
+        htmlFor={`${prefix}-name`}
+        required
+        hint={nameHint}
+      >
+        <input
+          id={`${prefix}-name`}
+          type="text"
+          required
+          value={formData.name}
+          onChange={(e) => setFormData({ ...formData, name: e.target.value })}
+          className="input"
+          placeholder="e.g. Suresh P. Joshi"
+        />
+      </Field>
+      <Field label="Contact number" htmlFor={`${prefix}-contact`} required>
+        <input
+          id={`${prefix}-contact`}
+          type="tel"
+          required
+          value={formData.contactNumber}
+          onChange={(e) =>
+            setFormData({
+              ...formData,
+              contactNumber: e.target.value,
+            })
+          }
+          className="input"
+          placeholder="e.g. 98765 43210"
+        />
+      </Field>
+    </>
+  );
+
+  const closeEditModal = () => {
+    setIsEditModalOpen(false);
+    setMemberToEdit(null);
+  };
+
+  const closeDeleteModal = () => {
+    setIsDeleteModalOpen(false);
+    setMemberToDelete(null);
+  };
+
+  const radioCardClass = (checked: boolean) =>
+    `flex cursor-pointer items-start gap-3 rounded-lg border p-3 text-sm transition-colors ${
+      checked
+        ? "border-blue-500 bg-blue-50"
+        : "border-slate-200 hover:border-slate-300"
+    }`;
+
   return (
-    <ProtectedRoute>
-      <div className="app-shell">
-        {/* Header */}
-        <header className="app-header sticky top-0 z-30">
-          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4">
-            <div className="flex justify-between items-start gap-3 flex-wrap">
-              <div>
-                <button
-                  onClick={() =>
-                    router.push(
-                      `/society/${societyId}/year/${yearId}/transactions`,
-                    )
-                  }
-                  className="text-blue-600 hover:text-blue-700 mb-2"
-                >
-                  ← Back
-                </button>
-                <h1 className="text-xl sm:text-2xl font-bold text-gray-900">
-                  {society?.name}
-                </h1>
-                <p className="text-gray-600">Members Management</p>
-              </div>
-              <HeaderActions
-                onLogout={handleLogout}
-                actions={[
-                  {
-                    id: "demands",
-                    label: "Demands",
-                    onClick: () => router.push(demandsPath),
-                    variant: "primary",
-                  },
-                ]}
-              />
-            </div>
-          </div>
-        </header>
+    <div className="page">
+      <PageHeader
+        title="Members"
+        description="Flats and their owners. When a flat is sold, use Transfer flat so each owner is charged only for their months."
+        actions={
+          <button
+            type="button"
+            onClick={openAddMember}
+            className="btn btn-primary"
+          >
+            <Icon name="plus" />
+            Add member
+          </button>
+        }
+      />
 
-        {/* Main Content */}
-        <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
-          <div className="flex flex-wrap justify-between items-center gap-4 mb-8">
-            <h2 className="text-2xl sm:text-3xl font-bold text-gray-900">
-              Society Members
-            </h2>
-            <button
-              onClick={() => {
-                setFormData(emptyForm);
-                setIsModalOpen(true);
-              }}
-              className="btn-primary px-5 py-2.5 text-white transition-colors font-semibold text-sm"
-            >
-              + Add Member
-            </button>
-          </div>
-
-          {loading ? (
-            <div className="flex justify-center items-center h-64">
-              <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600"></div>
-            </div>
-          ) : members.length === 0 ? (
-            <div className="text-center py-12 surface-card">
-              <p className="text-gray-500 text-lg mb-4">No members yet</p>
+      {loading ? (
+        <PageLoader />
+      ) : members.length === 0 ? (
+        <div className="card">
+          <EmptyState
+            icon="users"
+            title="No members yet"
+            description="Add each flat with its owner's name and phone number. You can then set demands and record payments."
+            action={
               <button
+                type="button"
                 onClick={() => setIsModalOpen(true)}
-                className="btn-primary px-6 py-3 text-white transition-colors font-medium"
+                className="btn btn-primary"
               >
-                Add First Member
+                <Icon name="plus" />
+                Add first member
               </button>
-            </div>
-          ) : (
-            <>
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-                {currentMembers.map(renderMemberCard)}
-              </div>
+            }
+          />
+        </div>
+      ) : (
+        <div className="space-y-6">
+          {!showDemandColumn && (
+            <Alert
+              tone="info"
+              action={
+                <Link href={demandsPath} className="btn btn-secondary btn-sm">
+                  Add demands
+                </Link>
+              }
+            >
+              No demands are set for this year yet. Add them to see what each
+              flat is charged.
+            </Alert>
+          )}
 
-              {formerMembers.length > 0 && (
-                <section className="mt-10">
-                  <h3 className="text-xl font-bold text-gray-900 mb-1">
-                    Former Members
-                  </h3>
-                  <p className="text-sm text-gray-600 mb-4">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="relative w-full sm:max-w-sm">
+              <Icon
+                name="search"
+                className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
+              />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                className="input"
+                style={{ paddingLeft: "2.25rem", paddingRight: "2.5rem" }}
+                placeholder="Search by name, wing or flat no."
+                aria-label="Search members by name, wing or flat number"
+              />
+              {search && (
+                <button
+                  type="button"
+                  onClick={() => setSearch("")}
+                  className="btn btn-ghost btn-icon btn-sm absolute right-1 top-1/2 -translate-y-1/2"
+                  aria-label="Clear search"
+                >
+                  <Icon name="x" />
+                </button>
+              )}
+            </div>
+            <p className="text-sm text-slate-500">
+              {currentMembers.length} current
+              {formerMembers.length > 0
+                ? ` · ${formerMembers.length} former`
+                : ""}
+            </p>
+          </div>
+
+          <Section
+            title={
+              <span className="flex items-center gap-2">
+                Current members
+                <Badge tone="slate">{shownCurrent.length}</Badge>
+              </span>
+            }
+            flush
+          >
+            {shownCurrent.length === 0 ? (
+              <p className="px-4 py-8 text-center text-sm text-slate-500 sm:px-5">
+                {query
+                  ? `No current members match “${search.trim()}”.`
+                  : "No current members."}
+              </p>
+            ) : (
+              <>
+                {renderCards(shownCurrent)}
+                {renderTable(shownCurrent)}
+              </>
+            )}
+          </Section>
+
+          {shownFormer.length > 0 && (
+            <section className="card overflow-hidden">
+              <div
+                className={`flex flex-col gap-3 px-4 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-5 ${
+                  formerOpen ? "border-b border-slate-200" : ""
+                }`}
+              >
+                <div className="min-w-0">
+                  <h2 className="flex items-center gap-2 text-base font-semibold text-slate-900">
+                    Former members
+                    <Badge tone="slate">{shownFormer.length}</Badge>
+                  </h2>
+                  <p className="mt-0.5 text-sm text-slate-500">
                     Owners who sold their flat. They stay here so their
                     payments and dues remain in the ledger for the months they
                     were members.
                   </p>
-                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-                    {formerMembers.map(renderMemberCard)}
-                  </div>
-                </section>
+                </div>
+                {!query && (
+                  <button
+                    type="button"
+                    onClick={() => setShowFormer((v) => !v)}
+                    className="btn btn-secondary btn-sm self-start sm:self-center"
+                    aria-expanded={formerOpen}
+                    aria-controls="former-members"
+                  >
+                    {formerOpen ? "Hide" : "Show"}
+                    <Icon
+                      name="chevronDown"
+                      className={`h-4 w-4 transition-transform ${
+                        formerOpen ? "rotate-180" : ""
+                      }`}
+                    />
+                  </button>
+                )}
+              </div>
+              {formerOpen && (
+                <div id="former-members">
+                  {renderCards(shownFormer)}
+                  {renderTable(shownFormer)}
+                </div>
               )}
-            </>
+            </section>
           )}
-        </main>
+        </div>
+      )}
 
-        {/* Add Member Modal */}
-        <Modal
-          isOpen={isModalOpen}
-          onClose={() => setIsModalOpen(false)}
-          title="Add New Member"
-        >
-          <form onSubmit={handleAddMember} className="space-y-4">
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Wing *
-              </label>
-              <input
-                type="text"
-                required
-                value={formData.wing}
-                onChange={(e) =>
-                  setFormData({ ...formData, wing: e.target.value })
-                }
-                className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500"
-                placeholder="e.g., A"
-              />
-            </div>
+      {/* Add member */}
+      <Modal
+        isOpen={isModalOpen}
+        onClose={() => setIsModalOpen(false)}
+        title="Add member"
+        description="A flat and its owner."
+      >
+        <form onSubmit={handleAddMember} className="space-y-4">
+          {renderMemberFields("add-member")}
+          <Field
+            label="Member since (optional)"
+            hint={
+              <>
+                Leave empty for existing members. Demands are charged from the
+                first month starting on or after this date. If this person
+                bought a flat from a current member, use &quot;Transfer
+                flat&quot; on the seller instead.
+              </>
+            }
+          >
+            <DatePicker
+              value={formData.joinDate}
+              onChange={(value) => setFormData({ ...formData, joinDate: value })}
+              className="w-full"
+            />
+          </Field>
 
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Flat Number *
-              </label>
-              <input
-                type="text"
-                required
-                value={formData.flatNumber}
-                onChange={(e) =>
-                  setFormData({ ...formData, flatNumber: e.target.value })
-                }
-                className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500"
-                placeholder="e.g., A-101"
-              />
-            </div>
+          <div className="flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end">
+            <button
+              type="button"
+              onClick={() => setIsModalOpen(false)}
+              className="btn btn-secondary"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={submitting}
+              className="btn btn-primary"
+            >
+              {submitting ? "Adding…" : "Add member"}
+            </button>
+          </div>
+        </form>
+      </Modal>
 
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Member Name *
-              </label>
-              <input
-                type="text"
-                required
-                value={formData.name}
-                onChange={(e) =>
-                  setFormData({ ...formData, name: e.target.value })
-                }
-                className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500"
-                placeholder="e.g., John Doe"
-              />
-            </div>
+      {/* Edit member */}
+      <Modal
+        isOpen={isEditModalOpen}
+        onClose={closeEditModal}
+        title="Edit member"
+        description={
+          memberToEdit && formatMemberLabel(memberToEdit)
+            ? `Flat ${formatMemberLabel(memberToEdit)}`
+            : undefined
+        }
+      >
+        <form onSubmit={handleUpdateMember} className="space-y-4">
+          {renderMemberFields(
+            "edit-member",
+            <span className="text-amber-700">
+              Only correct the spelling here. If the flat was sold, use
+              &quot;Transfer flat&quot; – renaming would move this
+              member&apos;s past payments to the new owner.
+            </span>,
+          )}
 
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Contact Number *
-              </label>
-              <input
-                type="tel"
-                required
-                value={formData.contactNumber}
-                onChange={(e) =>
-                  setFormData({
-                    ...formData,
-                    contactNumber: e.target.value,
-                  })
-                }
-                className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500"
-                placeholder="e.g., +1 234 567 8900"
-              />
-            </div>
-
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Member Since (optional)
-              </label>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <Field label="Member since">
               <DatePicker
                 value={formData.joinDate}
                 onChange={(value) =>
@@ -796,223 +1069,91 @@ export default function MembersPage() {
                 }
                 className="w-full"
               />
-              <p className="text-xs text-gray-500 mt-1">
-                Leave empty for existing members. Demands are charged from the
-                first month starting on or after this date. If this person
-                bought a flat from a current member, use &quot;Transfer
-                Flat&quot; on the seller instead.
-              </p>
-            </div>
-
-            <div className="flex flex-col sm:flex-row gap-3 pt-4">
-              <button
-                type="submit"
-                disabled={submitting}
-                className="flex-1 px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700 disabled:opacity-50 font-medium"
-              >
-                {submitting ? "Adding..." : "Add Member"}
-              </button>
-              <button
-                type="button"
-                onClick={() => setIsModalOpen(false)}
-                className="flex-1 px-4 py-2 bg-gray-300 text-gray-700 rounded-md hover:bg-gray-400 font-medium"
-              >
-                Cancel
-              </button>
-            </div>
-          </form>
-        </Modal>
-
-        {/* Edit Member Modal */}
-        <Modal
-          isOpen={isEditModalOpen}
-          onClose={() => {
-            setIsEditModalOpen(false);
-            setMemberToEdit(null);
-          }}
-          title="Edit Member"
-        >
-          <form onSubmit={handleUpdateMember} className="space-y-4">
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Wing *
-              </label>
-              <input
-                type="text"
-                required
-                value={formData.wing}
-                onChange={(e) =>
-                  setFormData({ ...formData, wing: e.target.value })
-                }
-                className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500"
-                placeholder="e.g., A"
-              />
-            </div>
-
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Flat Number *
-              </label>
-              <input
-                type="text"
-                required
-                value={formData.flatNumber}
-                onChange={(e) =>
-                  setFormData({ ...formData, flatNumber: e.target.value })
-                }
-                className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500"
-                placeholder="e.g., A-101"
-              />
-            </div>
-
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Member Name *
-              </label>
-              <input
-                type="text"
-                required
-                value={formData.name}
-                onChange={(e) =>
-                  setFormData({ ...formData, name: e.target.value })
-                }
-                className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500"
-                placeholder="e.g., John Doe"
-              />
-              <p className="text-xs text-amber-700 mt-1">
-                Only correct spelling here. If the flat was sold, use
-                &quot;Transfer Flat&quot; — renaming would move this
-                member&apos;s past payments to the new owner.
-              </p>
-            </div>
-
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Contact Number *
-              </label>
-              <input
-                type="tel"
-                required
-                value={formData.contactNumber}
-                onChange={(e) =>
-                  setFormData({
-                    ...formData,
-                    contactNumber: e.target.value,
-                  })
-                }
-                className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500"
-                placeholder="e.g., +1 234 567 8900"
-              />
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">
-                  Member Since
-                </label>
-                <DatePicker
-                  value={formData.joinDate}
-                  onChange={(value) =>
-                    setFormData({ ...formData, joinDate: value })
-                  }
-                  className="w-full"
-                />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">
-                  Left / Transferred On
-                </label>
-                <DatePicker
-                  value={formData.exitDate}
-                  onChange={(value) =>
-                    setFormData({ ...formData, exitDate: value })
-                  }
-                  className="w-full"
-                />
-              </div>
-            </div>
-            {(memberToEdit?.previousMemberId ||
-              memberToEdit?.nextMemberId) && (
-              <p className="text-xs text-gray-600">
-                This member is part of a flat transfer. Changing the transfer
-                date here also updates it for the{" "}
-                {memberToEdit?.previousMemberId ? "seller" : "buyer"}.
-              </p>
-            )}
-
-            <div className="flex flex-col sm:flex-row gap-3 pt-4">
-              <button
-                type="submit"
-                disabled={submitting}
-                className="flex-1 px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700 disabled:opacity-50 font-medium"
-              >
-                {submitting ? "Saving..." : "Save Changes"}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setIsEditModalOpen(false);
-                  setMemberToEdit(null);
-                }}
-                className="flex-1 px-4 py-2 bg-gray-300 text-gray-700 rounded-md hover:bg-gray-400 font-medium"
-              >
-                Cancel
-              </button>
-            </div>
-          </form>
-        </Modal>
-
-        {/* Transfer Flat Modal */}
-        <Modal
-          isOpen={!!memberToTransfer}
-          onClose={() => setMemberToTransfer(null)}
-          title={`Transfer Flat ${
-            memberToTransfer ? formatMemberLabel(memberToTransfer) : ""
-          }`}
-        >
-          <form onSubmit={handleTransfer} className="space-y-4">
-            <p className="text-sm text-gray-700">
-              <span className="font-semibold">{memberToTransfer?.name}</span>{" "}
-              is selling this flat. They stay in the records as a former
-              member with all their payments, and a new member is added for
-              the same flat.
-            </p>
-
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Transfer Date *
-              </label>
+            </Field>
+            <Field label="Left / transferred on">
               <DatePicker
-                required
-                value={transferForm.transferDate}
+                value={formData.exitDate}
                 onChange={(value) =>
-                  setTransferForm({ ...transferForm, transferDate: value })
+                  setFormData({ ...formData, exitDate: value })
                 }
                 className="w-full"
               />
-            </div>
+            </Field>
+          </div>
+          {(memberToEdit?.previousMemberId || memberToEdit?.nextMemberId) && (
+            <Alert tone="info">
+              This member is part of a flat transfer. Changing the transfer
+              date here also updates it for the{" "}
+              {memberToEdit?.previousMemberId ? "seller" : "buyer"}.
+            </Alert>
+          )}
 
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                New Owner Name *
-              </label>
+          <div className="flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end">
+            <button
+              type="button"
+              onClick={closeEditModal}
+              className="btn btn-secondary"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={submitting}
+              className="btn btn-primary"
+            >
+              {submitting ? "Saving…" : "Save changes"}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Transfer flat */}
+      <Modal
+        isOpen={!!memberToTransfer}
+        onClose={() => setMemberToTransfer(null)}
+        title={`Transfer flat ${
+          memberToTransfer ? formatMemberLabel(memberToTransfer) : ""
+        }`}
+        description={
+          <>
+            <span className="font-semibold text-slate-700">
+              {memberToTransfer?.name}
+            </span>{" "}
+            is selling this flat. They stay in the records as a former member
+            with all their payments, and a new member is added for the same
+            flat.
+          </>
+        }
+      >
+        <form onSubmit={handleTransfer} className="space-y-4">
+          <Field label="Transfer date" required>
+            <DatePicker
+              required
+              value={transferForm.transferDate}
+              onChange={(value) =>
+                setTransferForm({ ...transferForm, transferDate: value })
+              }
+              className="w-full"
+            />
+          </Field>
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <Field label="New owner's name" htmlFor="transfer-name" required>
               <input
+                id="transfer-name"
                 type="text"
                 required
                 value={transferForm.name}
                 onChange={(e) =>
                   setTransferForm({ ...transferForm, name: e.target.value })
                 }
-                className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500"
-                placeholder="e.g., Suresh P. Joshi"
+                className="input"
+                placeholder="e.g. Suresh P. Joshi"
               />
-            </div>
-
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                New Owner Contact Number
-              </label>
+            </Field>
+            <Field label="New owner's contact number" htmlFor="transfer-contact">
               <input
+                id="transfer-contact"
                 type="tel"
                 value={transferForm.contactNumber}
                 onChange={(e) =>
@@ -1021,180 +1162,188 @@ export default function MembersPage() {
                     contactNumber: e.target.value,
                   })
                 }
-                className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500"
+                className="input"
               />
-            </div>
+            </Field>
+          </div>
 
-            <fieldset>
-              <legend className="block text-sm font-medium text-gray-700 mb-2">
-                Seller&apos;s balance on the transfer date
-              </legend>
-              <div className="space-y-2">
-                <label className="flex items-start gap-2 text-sm text-gray-700">
-                  <input
-                    type="radio"
-                    name="balanceMode"
-                    className="mt-1"
-                    checked={transferForm.balanceMode === "settle"}
-                    onChange={() =>
-                      setTransferForm({
-                        ...transferForm,
-                        balanceMode: "settle",
-                      })
-                    }
-                  />
-                  <span>
-                    <span className="font-semibold">
-                      Settle with the seller
-                    </span>{" "}
-                    (usual) — any dues are collected from, and any advance is
-                    refunded to, {memberToTransfer?.name || "the seller"}.
-                  </span>
-                </label>
-                <label className="flex items-start gap-2 text-sm text-gray-700">
-                  <input
-                    type="radio"
-                    name="balanceMode"
-                    className="mt-1"
-                    checked={transferForm.balanceMode === "carry"}
-                    onChange={() =>
-                      setTransferForm({
-                        ...transferForm,
-                        balanceMode: "carry",
-                      })
-                    }
-                  />
-                  <span>
-                    <span className="font-semibold">
-                      Carry to the new owner
-                    </span>{" "}
-                    — the new owner takes over the seller&apos;s dues or
-                    advance (only if the sale agreement says so).
-                  </span>
-                </label>
-              </div>
-            </fieldset>
-
-            {transferPreview && (
-              <div className="rounded-lg border border-blue-200 bg-blue-50 p-3 text-sm text-blue-900">
-                Monthly demands up to{" "}
-                <span className="font-semibold">
-                  {transferPreview.sellerTill}
-                </span>{" "}
-                is charged to {memberToTransfer?.name}; from{" "}
-                <span className="font-semibold">
-                  {transferPreview.buyerFrom}
-                </span>{" "}
-                to {transferForm.name.trim() || "the new owner"}, at the same
-                amounts unless you change them in Demands. One-time demands go
-                to whoever owns the flat on their date.
-              </div>
-            )}
-            <p className="text-xs text-gray-500">
-              Record any transfer premium separately as income with the
-              &quot;Transfer Fee&quot; head.
-            </p>
-
-            <div className="flex flex-col sm:flex-row gap-3 pt-2">
-              <button
-                type="submit"
-                disabled={submitting}
-                className="flex-1 px-4 py-2 bg-violet-600 text-white rounded-md hover:bg-violet-700 disabled:opacity-50 font-medium"
+          <fieldset>
+            <legend className="label">
+              Seller&apos;s balance on the transfer date
+            </legend>
+            <div className="space-y-2">
+              <label
+                className={radioCardClass(transferForm.balanceMode === "settle")}
               >
-                {submitting ? "Saving..." : "Record Transfer"}
-              </button>
-              <button
-                type="button"
-                onClick={() => setMemberToTransfer(null)}
-                className="flex-1 px-4 py-2 bg-gray-300 text-gray-700 rounded-md hover:bg-gray-400 font-medium"
+                <input
+                  type="radio"
+                  name="balanceMode"
+                  className="mt-0.5 h-4 w-4 accent-blue-600"
+                  checked={transferForm.balanceMode === "settle"}
+                  onChange={() =>
+                    setTransferForm({
+                      ...transferForm,
+                      balanceMode: "settle",
+                    })
+                  }
+                />
+                <span>
+                  <span className="block font-semibold text-slate-900">
+                    Settle with the seller (usual)
+                  </span>
+                  <span className="mt-0.5 block text-slate-600">
+                    Any dues are collected from, and any advance is refunded
+                    to, {memberToTransfer?.name || "the seller"}.
+                  </span>
+                </span>
+              </label>
+              <label
+                className={radioCardClass(transferForm.balanceMode === "carry")}
               >
-                Cancel
-              </button>
+                <input
+                  type="radio"
+                  name="balanceMode"
+                  className="mt-0.5 h-4 w-4 accent-blue-600"
+                  checked={transferForm.balanceMode === "carry"}
+                  onChange={() =>
+                    setTransferForm({
+                      ...transferForm,
+                      balanceMode: "carry",
+                    })
+                  }
+                />
+                <span>
+                  <span className="block font-semibold text-slate-900">
+                    Carry to the new owner
+                  </span>
+                  <span className="mt-0.5 block text-slate-600">
+                    The new owner takes over the seller&apos;s dues or advance
+                    (only if the sale agreement says so).
+                  </span>
+                </span>
+              </label>
             </div>
-          </form>
-        </Modal>
+          </fieldset>
 
-        {/* Undo Transfer Modal */}
-        <Modal
-          isOpen={!!memberToUndo}
-          onClose={() => setMemberToUndo(null)}
-          title="Undo Transfer"
-        >
-          <div className="space-y-4">
-            <p>
-              Remove <span className="font-semibold">{memberToUndo?.name}</span>{" "}
-              and make{" "}
+          {transferPreview && (
+            <Alert tone="info">
+              Monthly demands up to{" "}
               <span className="font-semibold">
-                {memberById(memberToUndo?.previousMemberId)?.name ||
-                  "the seller"}
+                {transferPreview.sellerTill}
               </span>{" "}
-              the current member of this flat again?
-            </p>
-            <div className="flex flex-col sm:flex-row gap-3">
-              <button
-                onClick={handleUndoTransfer}
-                disabled={submitting}
-                className="flex-1 px-4 py-2 bg-amber-500 text-white rounded-md hover:bg-amber-600 disabled:opacity-50 font-medium"
-              >
-                {submitting ? "Undoing..." : "Undo Transfer"}
-              </button>
-              <button
-                onClick={() => setMemberToUndo(null)}
-                className="flex-1 px-4 py-2 bg-gray-300 text-gray-700 rounded-md hover:bg-gray-400 font-medium"
-              >
-                Cancel
-              </button>
-            </div>
-          </div>
-        </Modal>
+              are charged to {memberToTransfer?.name}; from{" "}
+              <span className="font-semibold">
+                {transferPreview.buyerFrom}
+              </span>{" "}
+              to {transferForm.name.trim() || "the new owner"}, at the same
+              amounts unless you change them in Demands. One-time demands go to
+              whoever owns the flat on their date.
+            </Alert>
+          )}
+          <p className="text-xs text-slate-500">
+            Record any transfer premium separately as income under the
+            &quot;Transfer Fee&quot; head.
+          </p>
 
-        {/* Delete Confirmation Modal */}
-        <Modal
-          isOpen={isDeleteModalOpen}
-          onClose={() => {
-            setIsDeleteModalOpen(false);
-            setMemberToDelete(null);
-          }}
-          title="Delete Member"
-        >
-          <div className="space-y-4">
-            <p>
-              Are you sure you want to delete{" "}
-              <span className="font-semibold">{memberToDelete?.name}</span>?
-              This action cannot be undone.
-            </p>
-            {deleteReceipts !== 0 && (
-              <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">
-                {deleteReceipts === null
-                  ? "This member may have receipts recorded."
-                  : `This member has ${deleteReceipts} receipt${
-                      deleteReceipts === 1 ? "" : "s"
-                    } recorded.`}{" "}
-                Deleting removes them from member ledgers and dues. If the flat
-                was sold, cancel and use &quot;Transfer Flat&quot; instead.
-              </p>
-            )}
-            <div className="flex flex-col sm:flex-row gap-3">
-              <button
-                onClick={handleDeleteConfirm}
-                disabled={deleting}
-                className="flex-1 px-4 py-2 bg-red-600 text-white rounded-md hover:bg-red-700 disabled:opacity-50 font-medium"
-              >
-                {deleting ? "Deleting..." : "Delete"}
-              </button>
-              <button
-                onClick={() => {
-                  setIsDeleteModalOpen(false);
-                  setMemberToDelete(null);
-                }}
-                className="flex-1 px-4 py-2 bg-gray-300 text-gray-700 rounded-md hover:bg-gray-400 font-medium"
-              >
-                Cancel
-              </button>
-            </div>
+          <div className="flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end">
+            <button
+              type="button"
+              onClick={() => setMemberToTransfer(null)}
+              className="btn btn-secondary"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={submitting}
+              className="btn btn-primary"
+            >
+              {submitting ? "Saving…" : "Record transfer"}
+            </button>
           </div>
-        </Modal>
-      </div>
-    </ProtectedRoute>
+        </form>
+      </Modal>
+
+      {/* Undo transfer */}
+      <Modal
+        isOpen={!!memberToUndo}
+        onClose={() => setMemberToUndo(null)}
+        title="Undo transfer"
+      >
+        <div className="space-y-4">
+          <p className="text-sm text-slate-700">
+            Remove <span className="font-semibold">{memberToUndo?.name}</span>{" "}
+            and make{" "}
+            <span className="font-semibold">
+              {memberById(memberToUndo?.previousMemberId)?.name ||
+                "the seller"}
+            </span>{" "}
+            the current member of this flat again?
+          </p>
+          <div className="flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end">
+            <button
+              type="button"
+              onClick={() => setMemberToUndo(null)}
+              className="btn btn-secondary"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={handleUndoTransfer}
+              disabled={submitting}
+              className="btn btn-danger"
+            >
+              {submitting ? "Undoing…" : "Undo transfer"}
+            </button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Delete member */}
+      <Modal
+        isOpen={isDeleteModalOpen}
+        onClose={closeDeleteModal}
+        title="Delete member"
+      >
+        <div className="space-y-4">
+          <p className="text-sm text-slate-700">
+            Delete <span className="font-semibold">{memberToDelete?.name}</span>
+            {memberToDelete && formatMemberLabel(memberToDelete)
+              ? ` (flat ${formatMemberLabel(memberToDelete)})`
+              : ""}
+            ? This can&apos;t be undone.
+          </p>
+          {deleteReceipts !== 0 && (
+            <Alert tone="warning">
+              {deleteReceipts === null
+                ? "This member may have receipts recorded."
+                : `This member has ${deleteReceipts} receipt${
+                    deleteReceipts === 1 ? "" : "s"
+                  } recorded.`}{" "}
+              Deleting removes them from member ledgers and dues. If the flat
+              was sold, cancel and use &quot;Transfer flat&quot; instead.
+            </Alert>
+          )}
+          <div className="flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end">
+            <button
+              type="button"
+              onClick={closeDeleteModal}
+              className="btn btn-secondary"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={handleDeleteConfirm}
+              disabled={deleting}
+              className="btn btn-danger"
+            >
+              {deleting ? "Deleting…" : "Delete member"}
+            </button>
+          </div>
+        </div>
+      </Modal>
+    </div>
   );
 }

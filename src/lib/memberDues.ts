@@ -34,6 +34,8 @@
  *   owed TO the member) -> opening balance fallback.
  */
 
+import { formatMoney } from "./format";
+
 export type BillingCycle = "monthly" | "quarterly" | "half-yearly" | "yearly";
 export type DemandFrequency = BillingCycle | "one-time";
 
@@ -578,10 +580,18 @@ export function isMemberActiveInYear(
   return true;
 }
 
-const flatKey = (m: DuesMember) => {
-  const key = `${(m.wing || "").trim()}|${(m.flatNumber || "").trim()}`;
-  return key === "|" ? `id:${m.id}` : key.toLowerCase();
-};
+/**
+ * Identifies a flat: wing + flat number, ignoring case and extra spaces.
+ * A member without either is treated as a flat of their own.
+ */
+export function flatKeyOf(m: DuesMember): string {
+  const clean = (v?: string) => (v || "").trim().replace(/\s+/g, " ");
+  const wing = clean(m.wing);
+  const flat = clean(m.flatNumber);
+  return wing || flat ? `${wing}|${flat}`.toLowerCase() : `id:${m.id}`;
+}
+
+const flatKey = flatKeyOf;
 
 /**
  * Keep the society's own order of flats (the order members were added) and
@@ -1136,6 +1146,248 @@ export function isStatementRelevant(
 }
 
 // ---------------------------------------------------------------------------
+// Flat-wise statements
+// ---------------------------------------------------------------------------
+
+/** "ownership": the flat changed hands (no amount; replaces the pair of transfer rows). */
+export type FlatRowKind = StatementRowKind | "ownership";
+
+export interface FlatStatementRow extends Omit<StatementRow, "kind"> {
+  kind: FlatRowKind;
+  /** Owner the entry belongs to. */
+  memberId: string;
+  memberName: string;
+}
+
+export interface FlatCharge {
+  headId: string;
+  name: string;
+  demand: number;
+}
+
+export interface FlatStatement {
+  key: string;
+  /** "A - 101" (or the member's name when the flat is not filled in). */
+  location: string;
+  /** Owners in this financial year, earlier owner first. */
+  owners: MemberStatement[];
+  openingDue: number;
+  rows: FlatStatementRow[];
+  /** Demand of the year by purpose, all owners together. */
+  charges: FlatCharge[];
+  demandTotal: number;
+  paymentTotal: number;
+  reversalTotal: number;
+  netPaid: number;
+  /** Balance moved by a transfer to/from a different flat record (normally 0). */
+  transferNet: number;
+  debitTotal: number;
+  creditTotal: number;
+  /** Sum of the owners' closing balances (+ due, - advance). */
+  closingDue: number;
+  dueAsOfToday: number;
+  hasUpcomingDemand: boolean;
+  /**
+   * Two members are charged the same demand for the same period (e.g. a
+   * duplicate member record, or a sale entered without "Transfer Flat").
+   */
+  doubleCharged: boolean;
+  otherEntries: Array<{ memberName: string; transaction: DuesTransaction }>;
+}
+
+const FLAT_KIND_ORDER: Record<FlatRowKind, number> = {
+  ...KIND_ORDER,
+  ownership: -1,
+};
+
+/** "Ranjana S.Patil → Suresh Joshi" */
+export function flatOwnersLabel(flat: FlatStatement): string {
+  return flat.owners.map((o) => o.member.name).join(" → ");
+}
+
+/**
+ * One statement per flat: the statements of everyone who owned the flat in
+ * the year, merged by date with one running balance. The member statements
+ * stay the official record (membership ends on the date of sale); this is
+ * a view of the flat as a whole.
+ *
+ * When both owners are in the flat, the pair of transfer rows (seller hands
+ * over / buyer takes over) is replaced by one "ownership" row without an
+ * amount, because inside the flat the carried balance simply continues.
+ * The flat's closing balance is always the sum of its owners' closing
+ * balances.
+ *
+ * `statements` should be in flat order (see orderMembersByFlat).
+ */
+export function buildFlatStatements(
+  statements: MemberStatement[],
+): FlatStatement[] {
+  const groups = new Map<string, MemberStatement[]>();
+  statements.forEach((st) => {
+    const key = flatKeyOf(st.member);
+    const list = groups.get(key);
+    if (list) list.push(st);
+    else groups.set(key, [st]);
+  });
+
+  return Array.from(groups, ([key, owners]) => {
+    const ownerIds = new Set(owners.map((o) => o.member.id));
+    const byId = new Map(owners.map((o) => [o.member.id, o]));
+
+    type Sortable = { row: FlatStatementRow; owner: number; index: number };
+    const items: Sortable[] = [];
+    owners.forEach((owner, ownerIndex) => {
+      const { member } = owner;
+      owner.rows.forEach((row, index) => {
+        const base = {
+          ...row,
+          memberId: member.id,
+          memberName: member.name,
+        };
+
+        if (row.kind === "transfer-in") {
+          const sellerId = owner.transferredIn?.fromMemberId;
+          const seller = sellerId ? byId.get(sellerId) : undefined;
+          if (seller) {
+            const carried = owner.transferredIn?.carry
+              ? owner.transferredIn.amount
+              : 0;
+            const sellerBalance =
+              seller.transferredOut?.balanceAtTransfer ?? 0;
+            let note = "";
+            if (owner.transferredIn?.carry) {
+              note =
+                balanceStatus(carried) === "nil"
+                  ? " – nothing to carry over"
+                  : ` – ${formatDueBalance(carried)} carried to the new owner`;
+            } else if (balanceStatus(sellerBalance) !== "nil") {
+              note = ` – ${formatDueBalance(sellerBalance)} to be settled by ${seller.member.name}`;
+            }
+            items.push({
+              row: {
+                ...base,
+                key: `ownership-${member.id}`,
+                kind: "ownership",
+                particulars: `Flat transferred from ${seller.member.name} to ${member.name}${note}`,
+                memberName: `${seller.member.name} → ${member.name}`,
+                debit: 0,
+                credit: 0,
+              },
+              owner: ownerIndex,
+              index,
+            });
+            return;
+          }
+        }
+
+        if (row.kind === "transfer-out") {
+          const buyerId = owner.transferredOut?.toMemberId;
+          const buyer = buyerId ? byId.get(buyerId) : undefined;
+          // Shown once, as the buyer's ownership row.
+          if (
+            buyer &&
+            ownerIds.has(buyer.member.id) &&
+            buyer.transferredIn?.fromMemberId === member.id
+          ) {
+            return;
+          }
+        }
+
+        items.push({ row: base, owner: ownerIndex, index });
+      });
+    });
+
+    items.sort((a, b) => {
+      const da = a.row.date ?? Number.NEGATIVE_INFINITY;
+      const dbb = b.row.date ?? Number.NEGATIVE_INFINITY;
+      if (da !== dbb) return da - dbb;
+      const ka = FLAT_KIND_ORDER[a.row.kind];
+      const kb = FLAT_KIND_ORDER[b.row.kind];
+      if (ka !== kb) return ka - kb;
+      if (a.owner !== b.owner) return a.owner - b.owner;
+      return a.index - b.index;
+    });
+
+    const openingDue = round2(owners.reduce((sum, o) => sum + o.openingDue, 0));
+    let balance = openingDue;
+    let dueAsOfToday = openingDue;
+    let hasUpcomingDemand = false;
+    let demandTotal = 0;
+    let paymentTotal = 0;
+    let reversalTotal = 0;
+    let transferNet = 0;
+    let debitTotal = 0;
+    let creditTotal = 0;
+
+    const rows = items.map(({ row }) => {
+      balance = round2(balance + row.debit - row.credit);
+      if (row.upcoming) {
+        if (row.kind === "demand") hasUpcomingDemand = true;
+      } else {
+        dueAsOfToday = round2(dueAsOfToday + row.debit - row.credit);
+      }
+      if (row.kind === "demand") demandTotal += row.debit;
+      if (row.kind === "payment") paymentTotal += row.credit;
+      if (row.kind === "reversal" || row.kind === "refund")
+        reversalTotal += row.debit;
+      if (row.kind === "transfer-in" || row.kind === "transfer-out")
+        transferNet += row.debit - row.credit;
+      debitTotal += row.debit;
+      creditTotal += row.credit;
+      return { ...row, balance };
+    });
+
+    const charges: FlatCharge[] = [];
+    owners.forEach((o) =>
+      o.charges.forEach((c) => {
+        const existing = charges.find((x) => x.headId === c.headId);
+        if (existing) existing.demand = round2(existing.demand + c.demand);
+        else charges.push({ headId: c.headId, name: c.name, demand: c.demand });
+      }),
+    );
+
+    const charged = new Map<string, string>();
+    let doubleCharged = false;
+    owners.forEach((o) =>
+      o.rows.forEach((r) => {
+        if (r.kind !== "demand" || !r.headId) return;
+        const slot = `${r.headId}|${r.date ?? ""}`;
+        const by = charged.get(slot);
+        if (by && by !== o.member.id) doubleCharged = true;
+        charged.set(slot, o.member.id);
+      }),
+    );
+
+    const first = owners[0].member;
+    return {
+      key,
+      location: formatMemberLocation(first) || first.name,
+      owners,
+      openingDue,
+      rows,
+      charges,
+      demandTotal: round2(demandTotal),
+      paymentTotal: round2(paymentTotal),
+      reversalTotal: round2(reversalTotal),
+      netPaid: round2(paymentTotal - reversalTotal),
+      transferNet: round2(transferNet),
+      debitTotal: round2(debitTotal),
+      creditTotal: round2(creditTotal),
+      closingDue: balance,
+      dueAsOfToday,
+      hasUpcomingDemand,
+      doubleCharged,
+      otherEntries: owners.flatMap((o) =>
+        o.otherEntries.map((transaction) => ({
+          memberName: o.member.name,
+          transaction,
+        })),
+      ),
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Formatting
 // ---------------------------------------------------------------------------
 
@@ -1151,7 +1403,7 @@ export function balanceStatus(balance: number): BalanceStatus {
 export function formatDueBalance(balance: number): string {
   const status = balanceStatus(balance);
   if (status === "nil") return "Nil";
-  return `₹${Math.abs(balance).toFixed(2)} ${
+  return `${formatMoney(Math.abs(balance))} ${
     status === "due" ? "Due" : "Advance"
   }`;
 }

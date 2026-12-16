@@ -1,16 +1,25 @@
 "use client";
 
-import { useState, useEffect } from "react";
-import { useRouter, useParams } from "next/navigation";
-import { signOut } from "firebase/auth";
-import { ref, child, get, push, set } from "firebase/database";
-import { auth, db } from "@/lib/firebase";
+import { useState, useEffect, useRef } from "react";
+import { useParams } from "next/navigation";
+import { ref, get, push, set } from "firebase/database";
+import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
 import { Modal } from "@/components/Modal";
 import { DatePicker } from "@/components/DatePicker";
-import { HeaderActions } from "@/components/HeaderActions";
-import { ProtectedRoute } from "@/components/ProtectedRoute";
 import { SearchableSelect } from "@/components/SearchableSelect";
+import { Icon } from "@/components/Icon";
+import {
+  Alert,
+  Badge,
+  EmptyState,
+  Field,
+  PageHeader,
+  PageLoader,
+  Section,
+  StatCard,
+} from "@/components/ui";
+import { formatMoney } from "@/lib/format";
 import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
 import { expenseTypeOptions, incomeTypeOptions } from "@/lib/transactionHeads";
 import {
@@ -63,17 +72,78 @@ const paymentMethodOptions = [
 ];
 
 const typeOptions = [
-  { value: "credit", label: "Credit" },
-  { value: "debit", label: "Debit" },
+  { value: "credit", label: "Credit – money received" },
+  { value: "debit", label: "Debit – reverses a receipt" },
 ];
 
 const formatMemberLabel = (member: Member) => formatMemberOptionLabel(member);
+
+type View = "all" | "income" | "expense";
+
+const viewOptions: Array<{ value: View; label: string }> = [
+  { value: "all", label: "All" },
+  { value: "income", label: "Income" },
+  { value: "expense", label: "Expenses" },
+];
+
+const CONTRA_HINT = "Contra = moving money between cash and bank.";
+
+/** Heads for which the form asks for a member (see handleAddIncome). */
+const headNeedsMember = (incomeType: string) =>
+  incomeType === "Member Contribution A/C" || incomeType === "Transfer Fee";
+
+const methodLabel = (method: string) =>
+  paymentMethodOptions.find((option) => option.value === method)?.label ||
+  (method ? method.charAt(0).toUpperCase() + method.slice(1) : "—");
+
+const isReversal = (t: Transaction) =>
+  t.transactionType === "income" && t.type === "debit";
+
+/** Main line for an entry: who paid (income) or what it was for (expense). */
+const entryTitle = (t: Transaction) =>
+  t.transactionType === "income"
+    ? t.memberName || t.incomeType || "Income"
+    : t.reason || t.expenseType || "Expense";
+
+const entryHead = (t: Transaction) =>
+  (t.transactionType === "income" ? t.incomeType : t.expenseType) || "";
+
+const footerClass = "flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end";
+
+function EntryIcon({ income, size = "md" }: { income: boolean; size?: "sm" | "md" }) {
+  return (
+    <span
+      className={`flex shrink-0 items-center justify-center rounded-full ${
+        size === "sm" ? "mt-0.5 h-6 w-6" : "h-9 w-9"
+      } ${income ? "bg-emerald-50 text-emerald-600" : "bg-red-50 text-red-600"}`}
+    >
+      <Icon
+        name={income ? "arrowDownIn" : "arrowUpOut"}
+        className={size === "sm" ? "h-3.5 w-3.5" : "h-4 w-4"}
+      />
+      <span className="sr-only">{income ? "Income" : "Expense"}</span>
+    </span>
+  );
+}
+
+function EntryAmount({ t }: { t: Transaction }) {
+  // Reversals reduce income, so they read as money going out.
+  const positive = t.transactionType === "income" && !isReversal(t);
+  return (
+    <span
+      className={`tabular font-semibold ${positive ? "text-in" : "text-out"}`}
+    >
+      {positive ? "+" : "−"}
+      {formatMoney(t.amount)}
+    </span>
+  );
+}
 
 export default function TransactionsPage() {
   const params = useParams();
   const societyId = params.id as string;
   const yearId = params.yearId as string;
-  const [society, setSociety] = useState<Society | null>(null);
+  const [, setSociety] = useState<Society | null>(null);
   const [year, setYear] = useState<FinancialYear | null>(null);
   const [members, setMembers] = useState<Member[]>([]);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
@@ -100,12 +170,14 @@ export default function TransactionsPage() {
     chequeNumber: "",
   });
   const { user } = useAuth();
-  const router = useRouter();
 
   // Monthly view state
   const [selectedMonth, setSelectedMonth] = useState<string | "all">("all");
   const [availableMonths, setAvailableMonths] = useState<string[]>([]);
   const [monthInitialized, setMonthInitialized] = useState(false);
+  // Which entries the list shows (display only)
+  const [view, setView] = useState<View>("all");
+  const deepLinkHandled = useRef(false);
 
   // Edit/Delete Transaction State
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
@@ -153,8 +225,20 @@ export default function TransactionsPage() {
     }
   }, [transactions, monthInitialized]);
 
+  // Other pages link here with ?add=income or ?add=expense to open the
+  // matching form straight away. Handle it once, after the data has loaded.
+  useEffect(() => {
+    if (loading || deepLinkHandled.current) return;
+    deepLinkHandled.current = true;
+    const add = new URLSearchParams(window.location.search).get("add");
+    if (add !== "income" && add !== "expense") return;
+    window.history.replaceState(null, "", window.location.pathname);
+    if (add === "income") setIsIncomeModalOpen(true);
+    else setIsExpenseModalOpen(true);
+  }, [loading]);
+
   const monthLabel = (m: string) => {
-    if (m === "all") return "All";
+    if (m === "all") return "All months";
     const [y, mm] = m.split("-");
     const d = new Date(Number(y), Number(mm) - 1, 1);
     return d.toLocaleString(undefined, { month: "short", year: "numeric" });
@@ -244,13 +328,13 @@ export default function TransactionsPage() {
   const validateIncomeForm = () => {
     const missingFields: string[] = [];
 
-    if (!incomeForm.date) missingFields.push("Date of Transaction");
-    if (!incomeForm.receiptNumber) missingFields.push("Receipt Number");
-    if (!incomeForm.incomeType) missingFields.push("Income Type");
-    if (!incomeForm.paymentMethod) missingFields.push("Payment Method");
+    if (!incomeForm.date) missingFields.push("Date");
+    if (!incomeForm.receiptNumber) missingFields.push("Receipt no.");
+    if (!incomeForm.incomeType) missingFields.push("Income head");
+    if (!incomeForm.paymentMethod) missingFields.push("Payment method");
     if (!incomeForm.amount) missingFields.push("Amount");
     if (incomeForm.paymentMethod === "cheque" && !incomeForm.chequeNumber) {
-      missingFields.push("Cheque Number");
+      missingFields.push("Cheque no.");
     }
 
     if (missingFields.length > 0) {
@@ -351,12 +435,12 @@ export default function TransactionsPage() {
   const validateExpenseForm = () => {
     const missingFields: string[] = [];
 
-    if (!expenseForm.date) missingFields.push("Date of Transaction");
-    if (!expenseForm.expenseType) missingFields.push("Expense Type");
-    if (!expenseForm.paymentMethod) missingFields.push("Payment Method");
+    if (!expenseForm.date) missingFields.push("Date");
+    if (!expenseForm.expenseType) missingFields.push("Expense head");
+    if (!expenseForm.paymentMethod) missingFields.push("Payment method");
     if (!expenseForm.amount) missingFields.push("Amount");
     if (expenseForm.paymentMethod === "cheque" && !expenseForm.chequeNumber) {
-      missingFields.push("Cheque Number");
+      missingFields.push("Cheque no.");
     }
 
     if (missingFields.length > 0) {
@@ -447,15 +531,6 @@ export default function TransactionsPage() {
       return `${member.name} became a member on ${formatDate(member.joinDate)}. Dues before that belong to ${seller ? seller.name : "the previous owner"}.`;
     }
     return "";
-  };
-
-  const handleLogout = async () => {
-    try {
-      await signOut(auth);
-      router.push("/login");
-    } catch (error) {
-      console.error("Error logging out:", error);
-    }
   };
 
   const incomeTransactions = transactions.filter(
@@ -556,256 +631,415 @@ export default function TransactionsPage() {
     }
   };
 
+  if (loading) {
+    return (
+      <div className="page">
+        <PageLoader />
+      </div>
+    );
+  }
+
+  const periodLabel =
+    selectedMonth === "all" ? "All months" : monthLabel(selectedMonth);
+  const periodPhrase =
+    selectedMonth === "all" ? "this year" : `in ${monthLabel(selectedMonth)}`;
+
+  // Totals for the chosen month (same formulas as the year totals above).
+  const monthIncome = filterByMonth(incomeTransactions).reduce(
+    (s, t) => s + (t.type === "credit" ? t.amount : -t.amount),
+    0,
+  );
+  const monthExpense = filterByMonth(expenseTransactions).reduce(
+    (s, t) => s + t.amount,
+    0,
+  );
+
+  const monthEntries = filterByMonth(transactions);
+  const visibleEntries =
+    view === "all"
+      ? monthEntries
+      : monthEntries.filter((t) => t.transactionType === view);
+  const entryCount = `${visibleEntries.length} ${
+    visibleEntries.length === 1 ? "entry" : "entries"
+  }`;
+
+  const deletingTransaction =
+    transactions.find((t) => t.id === deletingTransactionId) || null;
+  const deleteKind =
+    deletingTransaction?.transactionType === "expense" ? "expense" : "income";
+
+  const incomeMemberRequired = headNeedsMember(incomeForm.incomeType);
+  const editMemberRequired = headNeedsMember(editForm.incomeType);
+  const incomeMemberHint = memberDateHint(incomeForm.memberId, incomeForm.date);
+  const editMemberHint = memberDateHint(editForm.memberId, editForm.date);
+
+  const memberOptions = members.map((member) => ({
+    value: member.id,
+    label: formatMemberLabel(member),
+  }));
+
+  const closeEdit = () => {
+    setIsEditModalOpen(false);
+    setEditingTransaction(null);
+  };
+  const closeDelete = () => {
+    setIsDeleteConfirmOpen(false);
+    setDeletingTransactionId(null);
+  };
+
+  const addButton =
+    view === "expense" ? (
+      <button
+        type="button"
+        onClick={() => setIsExpenseModalOpen(true)}
+        className="btn btn-primary btn-sm"
+      >
+        <Icon name="minus" /> Add expense
+      </button>
+    ) : (
+      <button
+        type="button"
+        onClick={() => setIsIncomeModalOpen(true)}
+        className="btn btn-primary btn-sm"
+      >
+        <Icon name="plus" /> Add income
+      </button>
+    );
+
   return (
-    <ProtectedRoute>
-      <div className="app-shell">
-        {/* Header */}
-        <header className="app-header sticky top-0 z-30">
-          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4">
-            <div className="flex justify-between items-start gap-3 flex-wrap">
-              <div>
-                <button
-                  onClick={() => router.push(`/society/${societyId}`)}
-                  className="text-blue-600 hover:text-blue-700 mb-2"
-                >
-                  ← Back
-                </button>
-                <h1 className="text-xl sm:text-2xl font-bold text-gray-900">
-                  {society?.name}
-                </h1>
-                <p className="text-gray-600">FY {year?.year}</p>
-              </div>
-              <HeaderActions
-                onLogout={handleLogout}
-                actions={[
-                  {
-                    id: "members",
-                    label: "Members",
-                    onClick: () =>
-                      router.push(
-                        `/society/${societyId}/year/${yearId}/members`,
-                      ),
-                    variant: "primary",
-                  },
+    <div className="page">
+      <PageHeader
+        title="Transactions"
+        description={`Money received (income) and paid out (expenses) in ${
+          year?.year ? `FY ${year.year}` : "this financial year"
+        }.`}
+        actions={
+          <>
+            <button
+              type="button"
+              onClick={() => setIsIncomeModalOpen(true)}
+              className="btn btn-primary"
+            >
+              <Icon name="plus" /> Add income
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsExpenseModalOpen(true)}
+              className="btn btn-secondary"
+            >
+              <Icon name="minus" /> Add expense
+            </button>
+          </>
+        }
+      />
+
+      <div className="space-y-6">
+        {/* Filters */}
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+          <div className="w-full sm:w-60">
+            <Field label="Month">
+              <SearchableSelect
+                value={selectedMonth}
+                onChange={(value) => setSelectedMonth(value as string | "all")}
+                options={[
+                  { value: "all", label: "All months" },
+                  ...availableMonths.map((m) => ({
+                    value: m,
+                    label: monthLabel(m),
+                  })),
                 ]}
+                placeholder="All months"
+                searchPlaceholder="Search months..."
+                emptyText="No months found"
               />
-            </div>
+            </Field>
           </div>
-        </header>
+          <div
+            className="segmented w-full sm:w-auto"
+            role="group"
+            aria-label="Show entries"
+          >
+            {viewOptions.map((option) => (
+              <button
+                key={option.value}
+                type="button"
+                className="flex-1 sm:flex-none"
+                aria-pressed={view === option.value}
+                onClick={() => setView(option.value)}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+        </div>
 
-        {/* Main Content */}
-        <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
-          {loading ? (
-            <div className="flex justify-center items-center h-64">
-              <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600"></div>
+        {/* Totals for the chosen month: one compact card on phones */}
+        <div className="card divide-y divide-slate-100 md:hidden">
+          {[
+            { label: "Income", value: monthIncome, cls: "text-in" },
+            { label: "Expenses", value: monthExpense, cls: "text-out" },
+            {
+              label: "Net",
+              value: monthIncome - monthExpense,
+              cls:
+                monthIncome - monthExpense >= 0 ? "text-blue-600" : "text-out",
+            },
+          ].map((row) => (
+            <div
+              key={row.label}
+              className="flex items-center justify-between gap-3 px-4 py-3"
+            >
+              <span className="text-sm font-medium text-slate-500">
+                {row.label}
+              </span>
+              <span className={`tabular text-base font-bold ${row.cls}`}>
+                {formatMoney(row.value)}
+              </span>
             </div>
-          ) : (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-8 h-[calc(100vh-240px)]">
-              {/* Income Section */}
-              <div className="flex flex-col min-h-0">
-                <div className="flex flex-wrap justify-between items-center gap-3 mb-4 shrink-0">
-                  <div className="flex items-center gap-3">
-                    <h2 className="text-xl sm:text-2xl font-bold text-gray-900">
-                      Income
-                    </h2>
-                    <div className="w-full sm:w-56">
-                      <SearchableSelect
-                        value={selectedMonth}
-                        onChange={(value) =>
-                          setSelectedMonth(value as string | "all")
-                        }
-                        options={[
-                          { value: "all", label: "All" },
-                          ...availableMonths.map((m) => ({
-                            value: m,
-                            label: monthLabel(m),
-                          })),
-                        ]}
-                        placeholder="All"
-                        searchPlaceholder="Search months..."
-                        emptyText="No months found"
-                      />
-                    </div>
-                  </div>
-                  <button
-                    onClick={() => setIsIncomeModalOpen(true)}
-                    className="btn-success px-4 py-2 text-white rounded-lg transition-colors text-sm font-semibold"
-                  >
-                    + Add Income
-                  </button>
-                </div>
+          ))}
+          <p className="px-4 py-2 text-xs text-slate-500">
+            {selectedMonth === "all" ? "Whole year" : periodLabel}
+          </p>
+        </div>
+        <div className="hidden gap-4 md:grid md:grid-cols-3">
+          <StatCard
+            label="Income"
+            value={formatMoney(monthIncome)}
+            tone="green"
+            icon="arrowDownIn"
+            hint={
+              selectedMonth === "all"
+                ? "Whole year"
+                : `${periodLabel} · whole year ${formatMoney(totalIncome)}`
+            }
+          />
+          <StatCard
+            label="Expenses"
+            value={formatMoney(monthExpense)}
+            tone="red"
+            icon="arrowUpOut"
+            hint={
+              selectedMonth === "all"
+                ? "Whole year"
+                : `${periodLabel} · whole year ${formatMoney(totalExpense)}`
+            }
+          />
+          <StatCard
+            label="Net"
+            value={formatMoney(monthIncome - monthExpense)}
+            tone={monthIncome - monthExpense >= 0 ? "blue" : "red"}
+            icon="wallet"
+            hint="Income minus expenses"
+          />
+        </div>
 
-                <div className="kpi-card p-4 mb-4 shrink-0">
-                  <p className="text-gray-600">Total Income</p>
-                  <p className="text-3xl font-bold text-green-600">
-                    ₹
-                    {filterByMonth(incomeTransactions)
-                      .reduce(
-                        (s, t) =>
-                          s + (t.type === "credit" ? t.amount : -t.amount),
-                        0,
-                      )
-                      .toFixed(2)}
-                  </p>
-                </div>
-
-                <div className="space-y-2 overflow-y-auto grow pr-2">
-                  {filterByMonth(incomeTransactions).length === 0 ? (
-                    <div className="text-center py-8 surface-card">
-                      <p className="text-gray-500">
-                        No income transactions yet
-                      </p>
-                    </div>
-                  ) : (
-                    filterByMonth(incomeTransactions).map((transaction) => (
-                      <div key={transaction.id} className="surface-card p-4">
-                        <div className="flex flex-col sm:flex-row justify-between sm:items-start gap-3">
-                          <div>
-                            <p className="font-semibold text-gray-900">
-                              {transaction.memberName}
-                            </p>
-                            <p className="text-sm text-gray-600">
-                              {formatDate(transaction.date)}
-                            </p>
-                            <p className="text-sm text-gray-600">
-                              Receipt: {transaction.receiptNumber}
-                            </p>
-                            <p className="text-xs text-gray-500">
-                              {transaction.paymentMethod.toUpperCase()} |{" "}
-                              {transaction.type}
-                            </p>
-                          </div>
-                          <div className="flex items-center justify-between sm:justify-start gap-2">
-                            <button
-                              title="Edit Transaction"
-                              onClick={() => handleEditTransaction(transaction)}
-                              className="h-8 w-8 rounded-md bg-slate-100 hover:bg-slate-200 flex items-center justify-center"
-                            >
-                              <span aria-hidden="true">✏️</span>
-                            </button>
-                            <button
-                              title="Delete Transaction"
-                              onClick={() =>
-                                handleDeleteTransaction(transaction.id)
-                              }
-                              className="h-8 w-8 rounded-md bg-red-50 hover:bg-red-100 flex items-center justify-center"
-                            >
-                              <span aria-hidden="true">🗑️</span>
-                            </button>
-                            <p className="font-bold text-green-600">
-                              +₹{transaction.amount.toFixed(2)}
-                            </p>
-                          </div>
-                        </div>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
-
-              {/* Expense Section */}
-              <div className="flex flex-col min-h-0">
-                <div className="flex flex-wrap justify-between items-center gap-3 mb-4 shrink-0">
-                  <h2 className="text-2xl font-bold text-gray-900">
-                    Expenditure
-                  </h2>
-                  <button
-                    onClick={() => setIsExpenseModalOpen(true)}
-                    className="btn-danger px-4 py-2 text-white rounded-lg transition-colors text-sm font-semibold"
-                  >
-                    + Add Expense
-                  </button>
-                </div>
-
-                <div className="kpi-card p-4 mb-4 shrink-0">
-                  <p className="text-gray-600">Total Expenditure</p>
-                  <p className="text-3xl font-bold text-red-600">
-                    ₹
-                    {filterByMonth(expenseTransactions)
-                      .reduce((s, t) => s + t.amount, 0)
-                      .toFixed(2)}
-                  </p>
-                </div>
-
-                <div className="space-y-2 overflow-y-auto grow pr-2">
-                  {filterByMonth(expenseTransactions).length === 0 ? (
-                    <div className="text-center py-8 surface-card">
-                      <p className="text-gray-500">
-                        No expense transactions yet
-                      </p>
-                    </div>
-                  ) : (
-                    filterByMonth(expenseTransactions).map((transaction) => (
-                      <div key={transaction.id} className="surface-card p-4">
-                        <div className="flex flex-col sm:flex-row justify-between sm:items-start gap-3">
-                          <div>
-                            <p className="font-semibold text-gray-900">
-                              {transaction.reason}
-                            </p>
-                            <p className="text-sm text-gray-600">
-                              {formatDate(transaction.date)}
-                            </p>
-                            <p className="text-xs text-gray-500">
-                              {transaction.paymentMethod.toUpperCase()}
-                            </p>
-                          </div>
-                          <div className="flex items-center justify-between sm:justify-start gap-2">
-                            <button
-                              title="Edit Transaction"
-                              onClick={() => handleEditTransaction(transaction)}
-                              className="h-8 w-8 rounded-md bg-slate-100 hover:bg-slate-200 flex items-center justify-center"
-                            >
-                              <span aria-hidden="true">✏️</span>
-                            </button>
-                            <button
-                              title="Delete Transaction"
-                              onClick={() =>
-                                handleDeleteTransaction(transaction.id)
-                              }
-                              className="h-8 w-8 rounded-md bg-red-50 hover:bg-red-100 flex items-center justify-center"
-                            >
-                              <span aria-hidden="true">🗑️</span>
-                            </button>
-                            <p className="font-bold text-red-600">
-                              -₹{transaction.amount.toFixed(2)}
-                            </p>
-                          </div>
-                        </div>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
-            </div>
-          )}
-        </main>
-
-        {/* Add Income Modal */}
-        <Modal
-          isOpen={isIncomeModalOpen}
-          onClose={() => setIsIncomeModalOpen(false)}
-          title="Add Income"
+        {/* Entries */}
+        <Section
+          title={
+            view === "income"
+              ? "Income"
+              : view === "expense"
+                ? "Expenses"
+                : "All entries"
+          }
+          description={`${periodLabel} · ${entryCount} · newest first`}
+          flush
         >
-          <form onSubmit={handleAddIncome} className="space-y-4">
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Date of Transaction *
-              </label>
+          {visibleEntries.length === 0 ? (
+            <EmptyState
+              icon="transactions"
+              title={
+                transactions.length === 0
+                  ? "No entries yet"
+                  : `No ${
+                      view === "income"
+                        ? "income"
+                        : view === "expense"
+                          ? "expenses"
+                          : "entries"
+                    } ${periodPhrase}`
+              }
+              description={
+                transactions.length === 0
+                  ? "Record money received from members and money the society pays out. Entries show up here."
+                  : "Choose another month, or add a new entry."
+              }
+              action={addButton}
+            />
+          ) : (
+            <>
+              {/* Phones: stacked cards */}
+              <ul className="divide-y divide-slate-100 md:hidden">
+                {visibleEntries.map((t) => {
+                  const income = t.transactionType === "income";
+                  const head = entryHead(t);
+                  return (
+                    <li key={t.id} className="flex gap-3 px-4 py-3.5">
+                      <EntryIcon income={income} />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-start justify-between gap-3">
+                          <p className="min-w-0 break-words font-semibold text-slate-900">
+                            {entryTitle(t)}
+                          </p>
+                          <span className="shrink-0 text-sm">
+                            <EntryAmount t={t} />
+                          </span>
+                        </div>
+                        <p className="mt-0.5 text-xs text-slate-500">
+                          {formatDate(t.date)} ·{" "}
+                          {head || (income ? "Income" : "Expense")}
+                        </p>
+                        <p className="text-xs text-slate-500">
+                          {methodLabel(t.paymentMethod)}
+                          {t.receiptNumber ? ` · Receipt ${t.receiptNumber}` : ""}
+                          {t.chequeNumber ? ` · Cheque ${t.chequeNumber}` : ""}
+                        </p>
+                        {isReversal(t) && (
+                          <div className="mt-1.5">
+                            <Badge tone="amber">Reversal</Badge>
+                          </div>
+                        )}
+                        <div className="-ml-3 mt-1.5 flex gap-1">
+                          <button
+                            type="button"
+                            onClick={() => handleEditTransaction(t)}
+                            className="btn btn-ghost btn-sm"
+                          >
+                            <Icon name="edit" /> Edit
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteTransaction(t.id)}
+                            className="btn btn-danger-ghost btn-sm"
+                          >
+                            <Icon name="trash" /> Delete
+                          </button>
+                        </div>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+
+              {/* Tablets and up: table */}
+              <div className="hidden overflow-x-auto md:block">
+                <table className="table">
+                  <thead>
+                    <tr>
+                      <th>Date</th>
+                      <th>Details</th>
+                      <th>Head</th>
+                      <th>Receipt / Cheque no.</th>
+                      <th>Method</th>
+                      <th className="num">Amount</th>
+                      <th>
+                        <span className="sr-only">Actions</span>
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {visibleEntries.map((t) => {
+                      const income = t.transactionType === "income";
+                      const details = income ? t.memberName : t.reason;
+                      const head = entryHead(t);
+                      const label = `${entryTitle(t)}, ${formatDate(t.date)}`;
+                      return (
+                        <tr key={t.id}>
+                          <td className="whitespace-nowrap text-slate-600">
+                            {formatDate(t.date)}
+                          </td>
+                          <td>
+                            <div className="flex items-start gap-2.5">
+                              <EntryIcon income={income} size="sm" />
+                              <span className="min-w-0 font-medium text-slate-900">
+                                {details || (
+                                  <span className="text-slate-400">—</span>
+                                )}
+                              </span>
+                            </div>
+                          </td>
+                          <td>
+                            <div className="flex flex-wrap items-center gap-1.5 text-slate-600">
+                              <span>{head || "—"}</span>
+                              {isReversal(t) && (
+                                <Badge tone="amber">Reversal</Badge>
+                              )}
+                            </div>
+                          </td>
+                          <td className="text-slate-600">
+                            {t.receiptNumber || t.chequeNumber ? (
+                              <div className="space-y-0.5">
+                                {t.receiptNumber && <div>{t.receiptNumber}</div>}
+                                {t.chequeNumber && (
+                                  <div className="text-xs text-slate-500">
+                                    Cheque {t.chequeNumber}
+                                  </div>
+                                )}
+                              </div>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </td>
+                          <td className="text-slate-600">
+                            {methodLabel(t.paymentMethod)}
+                          </td>
+                          <td className="num">
+                            <EntryAmount t={t} />
+                          </td>
+                          <td className="w-px">
+                            <div className="flex justify-end gap-1">
+                              <button
+                                type="button"
+                                onClick={() => handleEditTransaction(t)}
+                                className="btn btn-ghost btn-icon btn-sm"
+                                aria-label={`Edit entry: ${label}`}
+                                title="Edit"
+                              >
+                                <Icon name="edit" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteTransaction(t.id)}
+                                className="btn btn-danger-ghost btn-icon btn-sm"
+                                aria-label={`Delete entry: ${label}`}
+                                title="Delete"
+                              >
+                                <Icon name="trash" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+        </Section>
+      </div>
+
+      {/* Add income */}
+      <Modal
+        isOpen={isIncomeModalOpen}
+        onClose={() => setIsIncomeModalOpen(false)}
+        title="Add income"
+        description="Money received, for example maintenance paid by a member."
+      >
+        <form onSubmit={handleAddIncome} className="space-y-4">
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="Date" required>
               <DatePicker
                 required
                 value={incomeForm.date}
                 onChange={(ddmmyyyy) =>
                   setIncomeForm({ ...incomeForm, date: ddmmyyyy })
                 }
-                className="w-full"
               />
-            </div>
-
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Receipt Number *
-              </label>
+            </Field>
+            <Field label="Receipt no." htmlFor="income-receipt" required>
               <input
+                id="income-receipt"
                 type="text"
                 required
                 value={incomeForm.receiptNumber}
@@ -815,82 +1049,53 @@ export default function TransactionsPage() {
                     receiptNumber: e.target.value,
                   })
                 }
-                className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500"
-                placeholder="e.g., REC-001"
+                className="input"
+                placeholder="e.g. REC-001"
               />
-            </div>
+            </Field>
+          </div>
 
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Income Type *
-              </label>
-              <SearchableSelect
-                value={incomeForm.incomeType}
-                onChange={(value) =>
-                  setIncomeForm({
-                    ...incomeForm,
-                    incomeType: value,
-                    memberId: "", // Reset member when income type changes
-                  })
-                }
-                options={incomeTypeOptions}
-                placeholder="Select income type"
-                searchPlaceholder="Search income types..."
-                emptyText="No income types found"
-              />
-            </div>
+          <Field
+            label="Income head"
+            required
+            hint={incomeForm.incomeType === "Contra" ? CONTRA_HINT : undefined}
+          >
+            <SearchableSelect
+              value={incomeForm.incomeType}
+              onChange={(value) =>
+                setIncomeForm({
+                  ...incomeForm,
+                  incomeType: value,
+                  memberId: "", // Reset member when income type changes
+                })
+              }
+              options={incomeTypeOptions}
+              placeholder="Select income head"
+              searchPlaceholder="Search income heads..."
+              emptyText="No income heads found"
+            />
+          </Field>
 
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Member{" "}
-                {incomeForm.incomeType === "Member Contribution A/C" ||
-                incomeForm.incomeType === "Transfer Fee"
-                  ? "*"
-                  : "(Optional)"}
-              </label>
-              <SearchableSelect
-                value={incomeForm.memberId}
-                onChange={(value) =>
-                  setIncomeForm({ ...incomeForm, memberId: value })
-                }
-                options={members.map((member) => ({
-                  value: member.id,
-                  label: formatMemberLabel(member),
-                }))}
-                placeholder="Select a member"
-                searchPlaceholder="Search members..."
-                emptyText="No members found"
-              />
-              {memberDateHint(incomeForm.memberId, incomeForm.date) && (
-                <p className="text-xs text-amber-700 mt-1">
-                  {memberDateHint(incomeForm.memberId, incomeForm.date)}
-                </p>
-              )}
-            </div>
+          <Field
+            label="Paid by (member)"
+            required={incomeMemberRequired}
+            hint={incomeMemberRequired ? undefined : "Optional for this head."}
+          >
+            <SearchableSelect
+              value={incomeForm.memberId}
+              onChange={(value) =>
+                setIncomeForm({ ...incomeForm, memberId: value })
+              }
+              options={memberOptions}
+              placeholder="Select a member"
+              searchPlaceholder="Search members..."
+              emptyText="No members found"
+            />
+          </Field>
+          {incomeMemberHint && <Alert tone="warning">{incomeMemberHint}</Alert>}
 
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Type *
-              </label>
-              <SearchableSelect
-                value={incomeForm.type}
-                onChange={(value) =>
-                  setIncomeForm({
-                    ...incomeForm,
-                    type: value as "debit" | "credit",
-                  })
-                }
-                options={typeOptions}
-                placeholder="Select type"
-                searchPlaceholder="Search type..."
-                emptyText="No types found"
-              />
-            </div>
-
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Payment Method *
-              </label>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="Payment method" required>
               <SearchableSelect
                 value={incomeForm.paymentMethod}
                 onChange={(value) =>
@@ -904,14 +1109,11 @@ export default function TransactionsPage() {
                 searchPlaceholder="Search payment methods..."
                 emptyText="No payment methods found"
               />
-            </div>
-
+            </Field>
             {incomeForm.paymentMethod === "cheque" && (
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">
-                  Cheque Number *
-                </label>
+              <Field label="Cheque no." htmlFor="income-cheque" required>
                 <input
+                  id="income-cheque"
                   type="text"
                   required
                   value={incomeForm.chequeNumber}
@@ -921,106 +1123,142 @@ export default function TransactionsPage() {
                       chequeNumber: e.target.value,
                     })
                   }
-                  className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500"
+                  className="input"
                 />
-              </div>
+              </Field>
             )}
+          </div>
 
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Amount *
-              </label>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="Amount (₹)" htmlFor="income-amount" required>
               <input
+                id="income-amount"
                 type="number"
+                inputMode="decimal"
                 required
                 step="0.01"
                 value={incomeForm.amount}
                 onChange={(e) =>
                   setIncomeForm({ ...incomeForm, amount: e.target.value })
                 }
-                className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500"
+                className="input"
                 placeholder="0.00"
               />
-            </div>
+            </Field>
+            <Field
+              label="Entry type"
+              required
+              hint="Use Debit only to reverse an earlier receipt."
+            >
+              <SearchableSelect
+                value={incomeForm.type}
+                onChange={(value) =>
+                  setIncomeForm({
+                    ...incomeForm,
+                    type: value as "debit" | "credit",
+                  })
+                }
+                options={typeOptions}
+                placeholder="Select entry type"
+                searchPlaceholder="Search..."
+                emptyText="No types found"
+              />
+            </Field>
+          </div>
 
-            <div className="flex flex-col sm:flex-row gap-3 pt-4">
-              <button
-                type="submit"
-                disabled={submitting}
-                className="flex-1 px-4 py-2 bg-green-600 text-white rounded-md hover:bg-green-700 disabled:opacity-50 font-medium"
-              >
-                {submitting ? "Adding..." : "Add Income"}
-              </button>
-              <button
-                type="button"
-                onClick={() => setIsIncomeModalOpen(false)}
-                className="flex-1 px-4 py-2 bg-gray-300 text-gray-700 rounded-md hover:bg-gray-400 font-medium"
-              >
-                Cancel
-              </button>
-            </div>
-          </form>
-        </Modal>
+          <div className={footerClass}>
+            <button
+              type="button"
+              onClick={() => setIsIncomeModalOpen(false)}
+              className="btn btn-secondary"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={submitting}
+              className="btn btn-primary"
+            >
+              {submitting ? "Saving…" : "Add income"}
+            </button>
+          </div>
+        </form>
+      </Modal>
 
-        {/* Add Expense Modal */}
-        <Modal
-          isOpen={isExpenseModalOpen}
-          onClose={() => setIsExpenseModalOpen(false)}
-          title="Add Expense"
-        >
-          <form onSubmit={handleAddExpense} className="space-y-4">
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Date of Transaction *
-              </label>
+      {/* Add expense */}
+      <Modal
+        isOpen={isExpenseModalOpen}
+        onClose={() => setIsExpenseModalOpen(false)}
+        title="Add expense"
+        description="Money the society paid out, for example a salary or a bill."
+      >
+        <form onSubmit={handleAddExpense} className="space-y-4">
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="Date" required>
               <DatePicker
                 required
                 value={expenseForm.date}
                 onChange={(ddmmyyyy) =>
                   setExpenseForm({ ...expenseForm, date: ddmmyyyy })
                 }
-                className="w-full"
               />
-            </div>
-
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Expense Type *
-              </label>
-              <SearchableSelect
-                value={expenseForm.expenseType}
-                onChange={(value) =>
-                  setExpenseForm({
-                    ...expenseForm,
-                    expenseType: value,
-                  })
-                }
-                options={expenseTypeOptions}
-                placeholder="Select expense type"
-                searchPlaceholder="Search expense types..."
-                emptyText="No expense types found"
-              />
-            </div>
-
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Description / Notes
-              </label>
+            </Field>
+            <Field label="Amount (₹)" htmlFor="expense-amount" required>
               <input
-                type="text"
-                value={expenseForm.reason}
+                id="expense-amount"
+                type="number"
+                inputMode="decimal"
+                required
+                step="0.01"
+                value={expenseForm.amount}
                 onChange={(e) =>
-                  setExpenseForm({ ...expenseForm, reason: e.target.value })
+                  setExpenseForm({ ...expenseForm, amount: e.target.value })
                 }
-                className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500"
-                placeholder="e.g., Monthly sweeper salary, Repair details, etc."
+                className="input"
+                placeholder="0.00"
               />
-            </div>
+            </Field>
+          </div>
 
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Payment Method *
-              </label>
+          <Field
+            label="Expense head"
+            required
+            hint={expenseForm.expenseType === "Contra" ? CONTRA_HINT : undefined}
+          >
+            <SearchableSelect
+              value={expenseForm.expenseType}
+              onChange={(value) =>
+                setExpenseForm({
+                  ...expenseForm,
+                  expenseType: value,
+                })
+              }
+              options={expenseTypeOptions}
+              placeholder="Select expense head"
+              searchPlaceholder="Search expense heads..."
+              emptyText="No expense heads found"
+            />
+          </Field>
+
+          <Field
+            label="Notes"
+            htmlFor="expense-notes"
+            hint="What it was for or who was paid. Shown in the cashbook."
+          >
+            <input
+              id="expense-notes"
+              type="text"
+              value={expenseForm.reason}
+              onChange={(e) =>
+                setExpenseForm({ ...expenseForm, reason: e.target.value })
+              }
+              className="input"
+              placeholder="e.g. Sweeper salary for April"
+            />
+          </Field>
+
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="Payment method" required>
               <SearchableSelect
                 value={expenseForm.paymentMethod}
                 onChange={(value) =>
@@ -1034,14 +1272,11 @@ export default function TransactionsPage() {
                 searchPlaceholder="Search payment methods..."
                 emptyText="No payment methods found"
               />
-            </div>
-
+            </Field>
             {expenseForm.paymentMethod === "cheque" && (
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">
-                  Cheque Number *
-                </label>
+              <Field label="Cheque no." htmlFor="expense-cheque" required>
                 <input
+                  id="expense-cheque"
                   type="text"
                   required
                   value={expenseForm.chequeNumber}
@@ -1051,132 +1286,113 @@ export default function TransactionsPage() {
                       chequeNumber: e.target.value,
                     })
                   }
-                  className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500"
+                  className="input"
                 />
-              </div>
+              </Field>
             )}
+          </div>
 
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Amount *
-              </label>
-              <input
-                type="number"
-                required
-                step="0.01"
-                value={expenseForm.amount}
-                onChange={(e) =>
-                  setExpenseForm({ ...expenseForm, amount: e.target.value })
-                }
-                className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500"
-                placeholder="0.00"
-              />
-            </div>
+          <div className={footerClass}>
+            <button
+              type="button"
+              onClick={() => setIsExpenseModalOpen(false)}
+              className="btn btn-secondary"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={submitting}
+              className="btn btn-primary"
+            >
+              {submitting ? "Saving…" : "Add expense"}
+            </button>
+          </div>
+        </form>
+      </Modal>
 
-            <div className="flex flex-col sm:flex-row gap-3 pt-4">
-              <button
-                type="submit"
-                disabled={submitting}
-                className="flex-1 px-4 py-2 bg-red-600 text-white rounded-md hover:bg-red-700 disabled:opacity-50 font-medium"
-              >
-                {submitting ? "Adding..." : "Add Expense"}
-              </button>
-              <button
-                type="button"
-                onClick={() => setIsExpenseModalOpen(false)}
-                className="flex-1 px-4 py-2 bg-gray-300 text-gray-700 rounded-md hover:bg-gray-400 font-medium"
-              >
-                Cancel
-              </button>
-            </div>
-          </form>
-        </Modal>
-
-        {/* Edit Transaction Modal */}
-        <Modal
-          isOpen={isEditModalOpen}
-          onClose={() => {
-            setIsEditModalOpen(false);
-            setEditingTransaction(null);
-          }}
-          title="Edit Transaction"
-        >
-          <form onSubmit={handleUpdateTransaction} className="space-y-4">
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Date *
-              </label>
+      {/* Edit entry */}
+      <Modal
+        isOpen={isEditModalOpen}
+        onClose={closeEdit}
+        title={
+          editForm.transactionType === "income" ? "Edit income" : "Edit expense"
+        }
+      >
+        <form onSubmit={handleUpdateTransaction} className="space-y-4">
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="Date" required>
               <DatePicker
                 required
                 value={editForm.date}
                 onChange={(ddmmyyyy) =>
                   setEditForm({ ...editForm, date: ddmmyyyy })
                 }
-                className="w-full"
               />
-            </div>
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Receipt Number
-              </label>
+            </Field>
+            <Field label="Receipt no." htmlFor="edit-receipt">
               <input
+                id="edit-receipt"
                 type="text"
                 value={editForm.receiptNumber}
                 onChange={(e) =>
                   setEditForm({ ...editForm, receiptNumber: e.target.value })
                 }
-                className="w-full px-3 py-2 border border-gray-300 rounded-md"
+                className="input"
               />
-            </div>
+            </Field>
+          </div>
 
-            {editForm.transactionType === "income" && (
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">
-                  Income Type *
-                </label>
-                <SearchableSelect
-                  value={editForm.incomeType}
-                  onChange={(value) =>
-                    setEditForm({
-                      ...editForm,
-                      incomeType: value,
-                    })
-                  }
-                  options={incomeTypeOptions}
-                  placeholder="Select income type"
-                  searchPlaceholder="Search income types..."
-                  emptyText="No income types found"
-                />
-              </div>
-            )}
+          {editForm.transactionType === "income" && (
+            <Field
+              label="Income head"
+              required
+              hint={editForm.incomeType === "Contra" ? CONTRA_HINT : undefined}
+            >
+              <SearchableSelect
+                value={editForm.incomeType}
+                onChange={(value) =>
+                  setEditForm({
+                    ...editForm,
+                    incomeType: value,
+                  })
+                }
+                options={incomeTypeOptions}
+                placeholder="Select income head"
+                searchPlaceholder="Search income heads..."
+                emptyText="No income heads found"
+              />
+            </Field>
+          )}
 
-            {editForm.transactionType === "expense" && (
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">
-                  Expense Type *
-                </label>
-                <SearchableSelect
-                  value={editForm.expenseType}
-                  onChange={(value) =>
-                    setEditForm({ ...editForm, expenseType: value })
-                  }
-                  options={expenseTypeOptions}
-                  placeholder="Select expense type"
-                  searchPlaceholder="Search expense types..."
-                  emptyText="No expense types found"
-                />
-              </div>
-            )}
+          {editForm.transactionType === "expense" && (
+            <Field
+              label="Expense head"
+              required
+              hint={editForm.expenseType === "Contra" ? CONTRA_HINT : undefined}
+            >
+              <SearchableSelect
+                value={editForm.expenseType}
+                onChange={(value) =>
+                  setEditForm({ ...editForm, expenseType: value })
+                }
+                options={expenseTypeOptions}
+                placeholder="Select expense head"
+                searchPlaceholder="Search expense heads..."
+                emptyText="No expense heads found"
+              />
+            </Field>
+          )}
 
-            {editForm.transactionType === "income" && (
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">
-                  Member{" "}
-                  {editForm.incomeType === "Member Contribution A/C" ||
-                  editForm.incomeType === "Transfer Fee"
-                    ? "*"
-                    : "(Optional)"}
-                </label>
+          {editForm.transactionType === "income" && (
+            <>
+              <Field
+                label="Paid by (member)"
+                required={editMemberRequired}
+                hint={
+                  editMemberRequired ? undefined : "Optional for this head."
+                }
+              >
                 <SearchableSelect
                   value={editForm.memberId}
                   onChange={(value) => {
@@ -1189,66 +1405,48 @@ export default function TransactionsPage() {
                       memberName: selectedMember?.name || editForm.memberName,
                     });
                   }}
-                  options={members.map((member) => ({
-                    value: member.id,
-                    label: formatMemberLabel(member),
-                  }))}
+                  options={memberOptions}
                   placeholder="Select a member"
                   searchPlaceholder="Search members..."
                   emptyText="No members found"
                 />
-                {memberDateHint(editForm.memberId, editForm.date) && (
-                  <p className="text-xs text-amber-700 mt-1">
-                    {memberDateHint(editForm.memberId, editForm.date)}
-                  </p>
-                )}
-              </div>
-            )}
+              </Field>
+              {editMemberHint && <Alert tone="warning">{editMemberHint}</Alert>}
+            </>
+          )}
 
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                {editForm.transactionType === "income"
-                  ? "Member Name / Description"
-                  : "Reason / Notes"}
-              </label>
-              {editForm.transactionType === "income" ? (
-                <input
-                  type="text"
-                  value={editForm.memberName}
-                  onChange={(e) =>
-                    setEditForm({ ...editForm, memberName: e.target.value })
-                  }
-                  className="w-full px-3 py-2 border border-gray-300 rounded-md"
-                />
-              ) : (
-                <input
-                  type="text"
-                  value={editForm.reason}
-                  onChange={(e) =>
-                    setEditForm({ ...editForm, reason: e.target.value })
-                  }
-                  className="w-full px-3 py-2 border border-gray-300 rounded-md"
-                />
-              )}
-            </div>
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Amount *
-              </label>
+          {editForm.transactionType === "income" ? (
+            <Field
+              label="Name shown on the entry"
+              htmlFor="edit-name"
+              hint="Filled in from the member you pick. Change it only if needed."
+            >
               <input
-                type="number"
-                required
-                value={editForm.amount}
+                id="edit-name"
+                type="text"
+                value={editForm.memberName}
                 onChange={(e) =>
-                  setEditForm({ ...editForm, amount: e.target.value })
+                  setEditForm({ ...editForm, memberName: e.target.value })
                 }
-                className="w-full px-3 py-2 border border-gray-300 rounded-md"
+                className="input"
               />
-            </div>
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Payment Method *
-              </label>
+            </Field>
+          ) : (
+            <Field label="Notes" htmlFor="edit-notes">
+              <input
+                id="edit-notes"
+                type="text"
+                value={editForm.reason}
+                onChange={(e) =>
+                  setEditForm({ ...editForm, reason: e.target.value })
+                }
+                className="input"
+              />
+            </Field>
+          )}
+
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="Payment method" required>
               <SearchableSelect
                 value={editForm.paymentMethod}
                 onChange={(value) =>
@@ -1259,13 +1457,11 @@ export default function TransactionsPage() {
                 searchPlaceholder="Search payment methods..."
                 emptyText="No payment methods found"
               />
-            </div>
+            </Field>
             {editForm.paymentMethod === "cheque" && (
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">
-                  Cheque Number *
-                </label>
+              <Field label="Cheque no." htmlFor="edit-cheque" required>
                 <input
+                  id="edit-cheque"
                   type="text"
                   required
                   value={editForm.chequeNumber}
@@ -1275,69 +1471,103 @@ export default function TransactionsPage() {
                       chequeNumber: e.target.value,
                     })
                   }
-                  className="w-full px-3 py-2 border border-gray-300 rounded-md"
+                  className="input"
                 />
-              </div>
+              </Field>
             )}
-            <div className="flex flex-col sm:flex-row gap-3 pt-4">
-              <button
-                type="submit"
-                disabled={submitting}
-                className="flex-1 px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700 font-medium"
-              >
-                {submitting ? "Saving..." : "Save Changes"}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setIsEditModalOpen(false);
-                  setEditingTransaction(null);
-                }}
-                disabled={submitting}
-                className="flex-1 px-4 py-2 bg-gray-300 text-gray-700 rounded-md hover:bg-gray-400 font-medium"
-              >
-                Cancel
-              </button>
-            </div>
-          </form>
-        </Modal>
-
-        {/* Delete Transaction Modal */}
-        <Modal
-          isOpen={isDeleteConfirmOpen}
-          onClose={() => {
-            setIsDeleteConfirmOpen(false);
-            setDeletingTransactionId(null);
-          }}
-          title="Delete Transaction"
-        >
-          <div className="space-y-4">
-            <p className="text-gray-700">
-              Are you sure you want to delete this transaction? This action
-              cannot be undone.
-            </p>
-            <div className="flex flex-col sm:flex-row gap-3">
-              <button
-                onClick={confirmDeleteTransaction}
-                disabled={submitting}
-                className="flex-1 px-4 py-2 bg-red-600 text-white rounded-md hover:bg-red-700 font-medium"
-              >
-                {submitting ? "Deleting..." : "Delete"}
-              </button>
-              <button
-                onClick={() => {
-                  setIsDeleteConfirmOpen(false);
-                  setDeletingTransactionId(null);
-                }}
-                disabled={submitting}
-                className="flex-1 px-4 py-2 bg-gray-300 text-gray-700 rounded-md hover:bg-gray-400 font-medium"
-              >
-                Cancel
-              </button>
-            </div>
           </div>
-        </Modal>
-      </div>
-    </ProtectedRoute>
+
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="Amount (₹)" htmlFor="edit-amount" required>
+              <input
+                id="edit-amount"
+                type="number"
+                inputMode="decimal"
+                required
+                step="0.01"
+                value={editForm.amount}
+                onChange={(e) =>
+                  setEditForm({ ...editForm, amount: e.target.value })
+                }
+                className="input"
+              />
+            </Field>
+          </div>
+
+          <div className={footerClass}>
+            <button
+              type="button"
+              onClick={closeEdit}
+              disabled={submitting}
+              className="btn btn-secondary"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={submitting}
+              className="btn btn-primary"
+            >
+              {submitting ? "Saving…" : "Save changes"}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Delete entry */}
+      <Modal
+        isOpen={isDeleteConfirmOpen}
+        onClose={closeDelete}
+        title="Delete this entry?"
+      >
+        <div className="space-y-4">
+          {deletingTransaction && (
+            <div className="card-muted px-4 py-3 text-sm">
+              <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5">
+                <dt className="text-slate-500">Date</dt>
+                <dd className="font-medium text-slate-900">
+                  {formatDate(deletingTransaction.date)}
+                </dd>
+                <dt className="text-slate-500">
+                  {deletingTransaction.transactionType === "income"
+                    ? "Paid by"
+                    : "Details"}
+                </dt>
+                <dd className="font-medium text-slate-900">
+                  {entryTitle(deletingTransaction)}
+                </dd>
+                <dt className="text-slate-500">Amount</dt>
+                <dd>
+                  <EntryAmount t={deletingTransaction} />
+                </dd>
+              </dl>
+            </div>
+          )}
+          <p className="text-sm text-slate-600">
+            This {deleteKind} entry will be removed and will no longer count
+            in the cashbook or ledger. This can&apos;t be undone.
+          </p>
+          <div className={footerClass}>
+            <button
+              type="button"
+              onClick={closeDelete}
+              disabled={submitting}
+              className="btn btn-secondary"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={confirmDeleteTransaction}
+              disabled={submitting}
+              className="btn btn-danger"
+            >
+              <Icon name="trash" />
+              {submitting ? "Deleting…" : "Delete entry"}
+            </button>
+          </div>
+        </div>
+      </Modal>
+    </div>
   );
 }

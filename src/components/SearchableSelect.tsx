@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { Icon } from "@/components/Icon";
 
 export interface SearchableSelectOption {
   value: string;
@@ -84,7 +85,7 @@ export function SearchableSelect({
 
       setPopupStyle({
         position: "fixed",
-        top: rect.bottom + 8,
+        top: rect.bottom + 6,
         left,
         width,
         zIndex: 1000,
@@ -108,7 +109,6 @@ export function SearchableSelect({
   useEffect(() => {
     if (!isOpen) return;
 
-    setQuery("");
     window.requestAnimationFrame(() => {
       searchRef.current?.focus({ preventScroll: true });
     });
@@ -119,16 +119,21 @@ export function SearchableSelect({
       <button
         type="button"
         disabled={disabled}
-        onClick={() => setIsOpen((current) => !current)}
-        className={`w-full flex items-center justify-between gap-3 rounded-md border border-gray-300 bg-white px-3 py-2 text-left focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 disabled:cursor-not-allowed disabled:opacity-60 ${triggerClassName}`}
+        onClick={() => {
+          if (!isOpen) setQuery("");
+          setIsOpen(!isOpen);
+        }}
+        className={`input flex items-center justify-between gap-3 text-left disabled:cursor-not-allowed disabled:opacity-60 ${triggerClassName}`}
         aria-haspopup="listbox"
         aria-expanded={isOpen}
       >
-        <span className={selectedOption ? "text-gray-900" : "text-gray-400"}>
+        <span
+          className={`truncate ${selectedOption ? "text-slate-900" : "text-slate-400"}`}
+        >
           {selectedOption?.label ?? placeholder}
         </span>
         <svg
-          className={`h-4 w-4 text-gray-400 transition-transform ${isOpen ? "rotate-180" : ""}`}
+          className={`h-4 w-4 shrink-0 text-slate-400 transition-transform ${isOpen ? "rotate-180" : ""}`}
           viewBox="0 0 20 20"
           fill="currentColor"
           aria-hidden="true"
@@ -146,7 +151,7 @@ export function SearchableSelect({
             <div
               ref={popupRef}
               style={popupStyle}
-              className="rounded-xl border border-slate-200 bg-white shadow-2xl"
+              className="rounded-xl border border-slate-200 bg-white shadow-lg"
             >
               <div className="border-b border-slate-100 p-2">
                 <input
@@ -154,12 +159,13 @@ export function SearchableSelect({
                   value={query}
                   onChange={(event) => setQuery(event.target.value)}
                   placeholder={searchPlaceholder}
-                  className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+                  className="input text-sm"
+                  aria-label={searchPlaceholder}
                 />
               </div>
               <div className="max-h-60 overflow-y-auto p-1" role="listbox">
                 {filteredOptions.length === 0 ? (
-                  <div className="px-3 py-3 text-sm text-gray-500">
+                  <div className="px-3 py-3 text-sm text-slate-500">
                     {emptyText}
                   </div>
                 ) : (
@@ -170,6 +176,8 @@ export function SearchableSelect({
                       <button
                         key={option.value}
                         type="button"
+                        role="option"
+                        aria-selected={isSelected}
                         disabled={option.disabled}
                         onClick={() => {
                           if (option.disabled) return;
@@ -178,12 +186,14 @@ export function SearchableSelect({
                         }}
                         className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-sm transition-colors ${
                           isSelected
-                            ? "bg-blue-50 text-blue-700"
-                            : "text-gray-700 hover:bg-slate-100"
+                            ? "bg-blue-50 font-semibold text-blue-700"
+                            : "text-slate-700 hover:bg-slate-100"
                         } ${option.disabled ? "cursor-not-allowed opacity-50" : ""}`}
                       >
                         <span>{option.label}</span>
-                        {isSelected && <span aria-hidden="true">✓</span>}
+                        {isSelected && (
+                          <Icon name="check" className="h-4 w-4" />
+                        )}
                       </button>
                     );
                   })

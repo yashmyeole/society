@@ -1,14 +1,21 @@
 "use client";
 
 import { useState, useEffect, useMemo, useRef } from "react";
-import { useRouter, useParams } from "next/navigation";
-import { signOut } from "firebase/auth";
+import { useParams } from "next/navigation";
 import { ref, get, push, update } from "firebase/database";
-import { auth, db } from "@/lib/firebase";
+import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
-import { ProtectedRoute } from "@/components/ProtectedRoute";
-import { HeaderActions } from "@/components/HeaderActions";
 import { DatePicker } from "@/components/DatePicker";
+import { Icon } from "@/components/Icon";
+import {
+  Alert,
+  EmptyState,
+  Field,
+  PageHeader,
+  PageLoader,
+  Section,
+} from "@/components/ui";
+import { formatMoney } from "@/lib/format";
 import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
 import { incomeTypeOptions } from "@/lib/transactionHeads";
 import {
@@ -76,8 +83,6 @@ interface DemandForm {
   memberAmounts: Record<string, string>;
 }
 
-const money = (n: number) => `₹${n.toFixed(2)}`;
-
 const paidViaOptions = incomeTypeOptions.filter((o) => o.value !== "Contra");
 
 const parseAmount = (value: string): number | null => {
@@ -90,7 +95,8 @@ export default function DemandsPage() {
   const params = useParams();
   const societyId = params.id as string;
   const yearId = params.yearId as string;
-  const [society, setSociety] = useState<Society | null>(null);
+  // The society name now shows in the breadcrumbs of the year layout.
+  const [, setSociety] = useState<Society | null>(null);
   const [year, setYear] = useState<FinancialYearRecord | null>(null);
   const [societyYears, setSocietyYears] = useState<FinancialYearEntry[]>([]);
   const [members, setMembers] = useState<DuesMember[]>([]);
@@ -101,7 +107,6 @@ export default function DemandsPage() {
   const [fillAmount, setFillAmount] = useState("");
   const editorRef = useRef<HTMLDivElement>(null);
   const { user } = useAuth();
-  const router = useRouter();
 
   useEffect(() => {
     fetchData();
@@ -485,18 +490,16 @@ export default function DemandsPage() {
 
   if (loading) {
     return (
-      <ProtectedRoute>
-        <div className="min-h-screen bg-gray-100 flex items-center justify-center">
-          <p className="text-lg font-semibold text-gray-700">Loading...</p>
-        </div>
-      </ProtectedRoute>
+      <div className="page">
+        <PageLoader />
+      </div>
     );
   }
 
   const describeChargedTo = (head: DemandHead) => {
     const exceptions = Object.keys(head.memberAmounts).length;
     if (head.mode === "same") {
-      return `Every flat · ${money(head.amount)} ${frequencyPer(head.frequency)}${
+      return `Every flat · ${formatMoney(head.amount)} ${frequencyPer(head.frequency)}${
         exceptions
           ? ` · ${exceptions} flat${exceptions === 1 ? "" : "s"} different`
           : ""
@@ -516,7 +519,7 @@ export default function DemandsPage() {
     for (let depth = 0; seller && depth < 20; depth++) {
       const n = parseAmount(form.memberAmounts[seller.id] ?? "");
       if (n !== null && !Number.isNaN(n)) {
-        return `Same as seller (${money(n)})`;
+        return `Same as seller (${formatMoney(n)})`;
       }
       seller = seller.previousMemberId
         ? membersById.get(seller.previousMemberId)
@@ -530,194 +533,233 @@ export default function DemandsPage() {
     0,
   );
 
+  const fyText = yearLabel ? `FY ${yearLabel}` : "this year";
+  const flatsText = (n: number) => `${n} flat${n === 1 ? "" : "s"}`;
+  const canCopy = !!previousYear && previousHeads.length > 0;
+
+  const whenText = (head: DemandHead) =>
+    `${frequencyLabel(head.frequency)}${
+      head.frequency === "one-time" && head.dueDate
+        ? ` · ${formatDate(head.dueDate)}`
+        : ""
+    }`;
+
+  const editButton = (head: DemandHead) => (
+    <button
+      type="button"
+      onClick={() => openEditor(head)}
+      className="btn btn-secondary btn-sm"
+    >
+      <Icon name="edit" />
+      Edit
+    </button>
+  );
+
+  const deleteButton = (head: DemandHead, className = "") => (
+    <button
+      type="button"
+      onClick={() => handleDelete(head)}
+      disabled={saving}
+      className={`btn btn-danger-ghost btn-icon btn-sm ${className}`}
+      aria-label={`Delete ${head.name}`}
+      title="Delete demand"
+    >
+      <Icon name="trash" />
+    </button>
+  );
+
+  const radioCardClass = (checked: boolean) =>
+    `flex cursor-pointer items-start gap-3 rounded-lg border p-3 text-sm transition-colors ${
+      checked
+        ? "border-blue-500 bg-blue-50"
+        : "border-slate-200 hover:border-slate-300"
+    }`;
+
   return (
-    <ProtectedRoute>
-      <div className="app-shell">
-        <nav className="app-header sticky top-0 z-30 p-4">
-          <div className="container mx-auto flex justify-between items-center gap-3 flex-wrap">
-            <div>
-              <button
-                onClick={() => router.back()}
-                className="text-blue-600 hover:text-blue-700 mb-1"
-              >
-                ← Back
-              </button>
-              <h1 className="text-xl sm:text-2xl font-bold text-slate-900">
-                Demands
-              </h1>
-              <p className="text-gray-600 text-sm">
-                {society?.name} · FY {yearLabel}
-              </p>
-            </div>
-            <HeaderActions
-              onLogout={async () => {
-                await signOut(auth);
-                router.push("/");
-              }}
-              actions={[
-                {
-                  id: "ledger",
-                  label: "Ledger",
-                  onClick: () =>
-                    router.push(`/society/${societyId}/year/${yearId}/ledger`),
-                  variant: "primary",
-                },
-              ]}
-            />
-          </div>
-        </nav>
+    <div className="page">
+      <PageHeader
+        title="Demands"
+        description={`What each flat is charged in ${fyText} – maintenance, sinking fund, parking, one-time contributions. All demands add up in each member's account.`}
+        actions={
+          <button
+            type="button"
+            onClick={() => openEditor()}
+            className="btn btn-primary"
+          >
+            <Icon name="plus" />
+            Add demand
+          </button>
+        }
+      />
 
-        <main className="container mx-auto p-6 max-w-6xl">
-          {/* Demand heads */}
-          <div className="surface-card p-4 sm:p-6 mb-6">
-            <div className="flex flex-wrap items-start justify-between gap-3 mb-4">
-              <div>
-                <h2 className="text-xl font-bold text-gray-900">
-                  What members are charged in FY {yearLabel}
-                </h2>
-                <p className="text-sm text-gray-600">
-                  Add a demand for each purpose. Charge every flat the same
-                  amount, or give each flat its own amount. All demands add up
-                  in the member&apos;s ledger and every payment reduces it.
-                </p>
-              </div>
-              <button
-                onClick={() => openEditor()}
-                className="px-4 py-2 btn-primary text-white rounded-md font-semibold text-sm"
-              >
-                + Add Demand
-              </button>
-            </div>
+      <div className="space-y-6">
+        {notSavedYet && (
+          <Alert tone="info">
+            Your earlier maintenance setting is shown below as
+            &quot;Maintenance&quot;. It is saved as a demand the next time you
+            add, edit or delete a demand.
+          </Alert>
+        )}
 
-            {notSavedYet && (
-              <p className="rounded-lg border border-blue-200 bg-blue-50 p-3 text-sm text-blue-900 mb-4">
-                Your earlier maintenance setting is shown below as
-                &quot;Maintenance&quot;. It is saved as a demand the next time
-                you add, edit or delete a demand.
-              </p>
-            )}
-
-            {heads.length === 0 ? (
-              <div className="rounded-lg border border-dashed border-gray-300 p-6 text-center">
-                <p className="text-gray-600 mb-3">
-                  No demands for this year yet.
-                </p>
-                {previousYear && previousHeads.length > 0 && (
+        {/* Demand list */}
+        <Section
+          title={`Demands for ${fyText}`}
+          description="Charge every flat the same amount, or give each flat its own amount. Every payment reduces what the member owes."
+          flush
+        >
+          {heads.length === 0 ? (
+            <EmptyState
+              icon="receipt"
+              title="No demands for this year yet"
+              description={
+                canCopy
+                  ? `Add what flats pay this year, for example monthly maintenance, or copy the recurring demands of FY ${previousYear?.year} with the same amounts.`
+                  : "Add what flats pay this year, for example monthly maintenance."
+              }
+              action={
+                <div className="flex flex-wrap justify-center gap-2">
+                  {canCopy && (
+                    <button
+                      type="button"
+                      onClick={handleCopyFromPrevious}
+                      disabled={saving}
+                      className="btn btn-primary"
+                      title={`Copy recurring demands from FY ${previousYear?.year}`}
+                    >
+                      <Icon name="file" />
+                      Copy from FY {previousYear?.year}
+                    </button>
+                  )}
                   <button
-                    onClick={handleCopyFromPrevious}
-                    disabled={saving}
-                    className="px-4 py-2 btn-neutral rounded-md font-medium text-sm disabled:opacity-50"
+                    type="button"
+                    onClick={() => openEditor()}
+                    className={canCopy ? "btn btn-secondary" : "btn btn-primary"}
                   >
-                    Copy recurring demands from FY {previousYear.year}
+                    <Icon name="plus" />
+                    Add demand
                   </button>
-                )}
-              </div>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-175 text-sm">
-                  <thead className="bg-gray-100 border-b border-gray-200">
+                </div>
+              }
+            />
+          ) : (
+            <>
+              {/* Phones */}
+              <ul className="divide-y divide-slate-100 md:hidden">
+                {heads.map((head) => (
+                  <li
+                    key={head.id}
+                    className={`p-4 ${form?.id === head.id ? "bg-blue-50" : ""}`}
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <p className="font-semibold text-slate-900">
+                        {head.name}
+                      </p>
+                      <p className="tabular shrink-0 text-right font-semibold text-slate-900">
+                        {formatMoney(headTotals[head.id]?.total || 0)}
+                        <span className="block text-xs font-normal text-slate-500">
+                          {flatsText(headTotals[head.id]?.flats || 0)} · year
+                        </span>
+                      </p>
+                    </div>
+                    <p className="mt-1 text-sm text-slate-600">
+                      {whenText(head)}
+                    </p>
+                    <p className="text-sm text-slate-600">
+                      {describeChargedTo(head)}
+                    </p>
+                    <p className="mt-1 text-xs text-slate-500">
+                      Paid via {head.incomeHead}
+                    </p>
+                    <div className="mt-3 flex items-center gap-2">
+                      {editButton(head)}
+                      {deleteButton(head, "ml-auto")}
+                    </div>
+                  </li>
+                ))}
+                <li className="flex items-center justify-between gap-3 bg-slate-50 p-4 text-sm font-bold text-slate-900">
+                  <span>Total demand for the year</span>
+                  <span className="tabular">{formatMoney(totalPerYear)}</span>
+                </li>
+              </ul>
+
+              {/* Tablets and up */}
+              <div className="hidden overflow-x-auto md:block">
+                <table className="table">
+                  <thead>
                     <tr>
-                      <th className="px-3 py-2 text-left font-semibold text-gray-900">
-                        Purpose
+                      <th>Purpose</th>
+                      <th>Frequency</th>
+                      <th>Charged to</th>
+                      <th>Paid via</th>
+                      <th className="num">Total for year</th>
+                      <th>
+                        <span className="sr-only">Actions</span>
                       </th>
-                      <th className="px-3 py-2 text-left font-semibold text-gray-900">
-                        Frequency
-                      </th>
-                      <th className="px-3 py-2 text-left font-semibold text-gray-900">
-                        Charged to
-                      </th>
-                      <th className="px-3 py-2 text-left font-semibold text-gray-900">
-                        Paid via
-                      </th>
-                      <th className="px-3 py-2 text-right font-semibold text-gray-900">
-                        Total for year
-                      </th>
-                      <th className="px-3 py-2"></th>
                     </tr>
                   </thead>
                   <tbody>
                     {heads.map((head) => (
                       <tr
                         key={head.id}
-                        className={`border-b border-gray-200 ${
-                          form?.id === head.id ? "bg-blue-50" : ""
-                        }`}
+                        className={form?.id === head.id ? "bg-blue-50" : ""}
                       >
-                        <td className="px-3 py-3 font-semibold text-gray-900">
+                        <td className="font-semibold text-slate-900">
                           {head.name}
                         </td>
-                        <td className="px-3 py-3 text-gray-700">
-                          {frequencyLabel(head.frequency)}
-                          {head.frequency === "one-time" && head.dueDate
-                            ? ` · ${formatDate(head.dueDate)}`
-                            : ""}
+                        <td className="whitespace-nowrap text-slate-700">
+                          {whenText(head)}
                         </td>
-                        <td className="px-3 py-3 text-gray-700">
+                        <td className="text-slate-700">
                           {describeChargedTo(head)}
                         </td>
-                        <td className="px-3 py-3 text-gray-700">
-                          {head.incomeHead}
-                        </td>
-                        <td className="px-3 py-3 text-right font-semibold text-gray-900 whitespace-nowrap">
-                          {money(headTotals[head.id]?.total || 0)}
-                          <span className="block text-xs font-normal text-gray-500">
-                            {headTotals[head.id]?.flats || 0} flat
-                            {headTotals[head.id]?.flats === 1 ? "" : "s"}
+                        <td className="text-slate-700">{head.incomeHead}</td>
+                        <td className="num">
+                          <span className="font-semibold text-slate-900">
+                            {formatMoney(headTotals[head.id]?.total || 0)}
+                          </span>
+                          <span className="block text-xs text-slate-500">
+                            {flatsText(headTotals[head.id]?.flats || 0)}
                           </span>
                         </td>
-                        <td className="px-3 py-3 text-right whitespace-nowrap">
-                          <button
-                            onClick={() => openEditor(head)}
-                            className="px-3 py-1 bg-blue-600 text-white rounded-md hover:bg-blue-700 text-xs mr-2"
-                          >
-                            Edit
-                          </button>
-                          <button
-                            onClick={() => handleDelete(head)}
-                            disabled={saving}
-                            className="px-3 py-1 bg-red-600 text-white rounded-md hover:bg-red-700 text-xs disabled:opacity-50"
-                          >
-                            Delete
-                          </button>
+                        <td>
+                          <div className="flex items-center justify-end gap-1">
+                            {editButton(head)}
+                            {deleteButton(head)}
+                          </div>
                         </td>
                       </tr>
                     ))}
                   </tbody>
-                  <tfoot className="bg-gray-50 border-t-2 border-gray-200 font-bold">
+                  <tfoot>
                     <tr>
-                      <td className="px-3 py-2" colSpan={4}>
-                        Total demand for the year
-                      </td>
-                      <td className="px-3 py-2 text-right whitespace-nowrap">
-                        {money(totalPerYear)}
-                      </td>
+                      <td colSpan={4}>Total demand for the year</td>
+                      <td className="num">{formatMoney(totalPerYear)}</td>
                       <td></td>
                     </tr>
                   </tfoot>
                 </table>
               </div>
-            )}
-          </div>
+            </>
+          )}
+        </Section>
 
-          {/* Editor */}
-          <div ref={editorRef}>
-            {form && (
-              <div className="surface-card p-4 sm:p-6 mb-6 ring-2 ring-blue-200">
-                <h3 className="text-lg font-bold text-gray-900 mb-4">
-                  {form.id ? `Edit "${form.name}"` : "Add Demand"}
-                </h3>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
-                  <div>
-                    <label className="block text-sm font-semibold text-gray-700 mb-1">
-                      Purpose *
-                    </label>
+        {/* Editor */}
+        {form && (
+          <div ref={editorRef} className="scroll-mt-40">
+            <Section
+              title={form.id ? `Edit "${form.name}"` : "Add demand"}
+              description="Saved demands show up straight away in every member's account."
+            >
+              <div className="space-y-5">
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <Field label="Purpose" htmlFor="demand-name" required>
                     <input
+                      id="demand-name"
                       type="text"
                       list="demand-name-suggestions"
                       value={form.name}
                       onChange={(e) => setForm({ ...form, name: e.target.value })}
-                      className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      className="input"
                       placeholder="e.g. Sinking Fund"
                     />
                     <datalist id="demand-name-suggestions">
@@ -725,12 +767,10 @@ export default function DemandsPage() {
                         <option key={n} value={n} />
                       ))}
                     </datalist>
-                  </div>
-                  <div>
-                    <label className="block text-sm font-semibold text-gray-700 mb-1">
-                      Frequency *
-                    </label>
+                  </Field>
+                  <Field label="Frequency" htmlFor="demand-frequency" required>
                     <select
+                      id="demand-frequency"
                       value={form.frequency}
                       onChange={(e) =>
                         setForm({
@@ -738,7 +778,7 @@ export default function DemandsPage() {
                           frequency: e.target.value as DemandFrequency,
                         })
                       }
-                      className="w-full px-3 py-2 border border-gray-300 rounded-md"
+                      className="input"
                     >
                       {DEMAND_FREQUENCY_OPTIONS.map((f) => (
                         <option key={f.value} value={f.value}>
@@ -746,32 +786,32 @@ export default function DemandsPage() {
                         </option>
                       ))}
                     </select>
-                  </div>
+                  </Field>
                   {form.frequency === "one-time" && (
-                    <div>
-                      <label className="block text-sm font-semibold text-gray-700 mb-1">
-                        Demand date *
-                      </label>
+                    <Field
+                      label="Demand date"
+                      required
+                      hint="Charged to whoever owns the flat on this date."
+                    >
                       <DatePicker
                         value={form.dueDate}
                         onChange={(value) => setForm({ ...form, dueDate: value })}
                         className="w-full"
                       />
-                      <p className="text-xs text-gray-500 mt-1">
-                        Charged to whoever owns the flat on this date.
-                      </p>
-                    </div>
+                    </Field>
                   )}
-                  <div>
-                    <label className="block text-sm font-semibold text-gray-700 mb-1">
-                      Paid via (income head)
-                    </label>
+                  <Field
+                    label="Paid via (income head)"
+                    htmlFor="demand-income-head"
+                    hint="Receipts entered under this head reduce the member's dues."
+                  >
                     <select
+                      id="demand-income-head"
                       value={form.incomeHead}
                       onChange={(e) =>
                         setForm({ ...form, incomeHead: e.target.value })
                       }
-                      className="w-full px-3 py-2 border border-gray-300 rounded-md"
+                      className="input"
                     >
                       {paidViaOptions.map((o) => (
                         <option key={o.value} value={o.value}>
@@ -779,60 +819,44 @@ export default function DemandsPage() {
                         </option>
                       ))}
                     </select>
-                    <p className="text-xs text-gray-500 mt-1">
-                      Receipts entered under this head reduce the member&apos;s
-                      dues.
-                    </p>
-                  </div>
+                  </Field>
                 </div>
 
-                <fieldset className="mb-4">
-                  <legend className="block text-sm font-semibold text-gray-700 mb-2">
-                    Who is charged
-                  </legend>
-                  <div className="flex flex-col sm:flex-row gap-3">
-                    <label
-                      className={`flex-1 flex items-start gap-2 rounded-lg border p-3 text-sm cursor-pointer ${
-                        form.mode === "same"
-                          ? "border-blue-400 bg-blue-50"
-                          : "border-gray-200"
-                      }`}
-                    >
+                <fieldset>
+                  <legend className="label">Who is charged</legend>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <label className={radioCardClass(form.mode === "same")}>
                       <input
                         type="radio"
-                        className="mt-1"
+                        name="demand-mode"
+                        className="mt-0.5 h-4 w-4 accent-blue-600"
                         checked={form.mode === "same"}
                         onChange={() => setForm({ ...form, mode: "same" })}
                       />
                       <span>
-                        <span className="font-semibold">
+                        <span className="block font-semibold text-slate-900">
                           Same amount for every flat
                         </span>
-                        <span className="block text-gray-600">
-                          Optionally change it for some flats below (0 =
+                        <span className="mt-0.5 block text-slate-600">
+                          You can still change it for some flats below (0 =
                           exempt).
                         </span>
                       </span>
                     </label>
-                    <label
-                      className={`flex-1 flex items-start gap-2 rounded-lg border p-3 text-sm cursor-pointer ${
-                        form.mode === "per-member"
-                          ? "border-blue-400 bg-blue-50"
-                          : "border-gray-200"
-                      }`}
-                    >
+                    <label className={radioCardClass(form.mode === "per-member")}>
                       <input
                         type="radio"
-                        className="mt-1"
+                        name="demand-mode"
+                        className="mt-0.5 h-4 w-4 accent-blue-600"
                         checked={form.mode === "per-member"}
                         onChange={() => setForm({ ...form, mode: "per-member" })}
                       />
                       <span>
-                        <span className="font-semibold">
-                          Different amount per flat / selected flats
+                        <span className="block font-semibold text-slate-900">
+                          Different amount per flat, or only some flats
                         </span>
-                        <span className="block text-gray-600">
-                          Only flats with an amount below are charged — one
+                        <span className="mt-0.5 block text-slate-600">
+                          Only flats with an amount below are charged – one
                           member, a few, or each with its own amount.
                         </span>
                       </span>
@@ -841,285 +865,312 @@ export default function DemandsPage() {
                 </fieldset>
 
                 {form.mode === "same" && (
-                  <div className="mb-4 sm:w-1/2">
-                    <label className="block text-sm font-semibold text-gray-700 mb-1">
-                      Amount for every flat (₹ {frequencyPer(form.frequency)}) *
-                    </label>
-                    <input
-                      type="number"
-                      min="0"
-                      step="0.01"
-                      value={form.amount}
-                      onChange={(e) => setForm({ ...form, amount: e.target.value })}
-                      className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
-                      placeholder="e.g. 500"
-                    />
-                  </div>
-                )}
-
-                {/* Per-member amounts */}
-                <div className="rounded-lg border border-gray-200 mb-4">
-                  <div className="flex flex-col lg:flex-row lg:items-center gap-2 p-3 border-b border-gray-200 bg-slate-50">
-                    <p className="text-sm font-semibold text-gray-700 flex-1">
-                      {form.mode === "same"
-                        ? "Different amount for some flats (leave empty to use the common amount)"
-                        : "Amount for each flat (leave empty = not charged)"}
-                    </p>
-                    <input
-                      type="text"
-                      value={memberSearch}
-                      onChange={(e) => setMemberSearch(e.target.value)}
-                      className="px-3 py-1.5 border border-gray-300 rounded-md text-sm lg:w-56"
-                      placeholder="Search flat or name..."
-                    />
-                    <div className="flex gap-2">
+                  <div className="sm:max-w-xs">
+                    <Field
+                      label={`Amount for every flat (₹ ${frequencyPer(form.frequency)})`}
+                      htmlFor="demand-amount"
+                      required
+                    >
                       <input
+                        id="demand-amount"
                         type="number"
                         min="0"
                         step="0.01"
-                        value={fillAmount}
-                        onChange={(e) => setFillAmount(e.target.value)}
-                        className="w-28 px-3 py-1.5 border border-gray-300 rounded-md text-sm"
-                        placeholder="₹ amount"
+                        inputMode="decimal"
+                        value={form.amount}
+                        onChange={(e) =>
+                          setForm({ ...form, amount: e.target.value })
+                        }
+                        className="input"
+                        placeholder="e.g. 500"
                       />
-                      <button
-                        type="button"
-                        onClick={fillVisible}
-                        className="px-3 py-1.5 btn-neutral rounded-md text-xs font-semibold whitespace-nowrap"
-                      >
-                        Fill {memberSearch ? "shown" : "all"}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={clearVisible}
-                        className="px-3 py-1.5 btn-neutral rounded-md text-xs font-semibold whitespace-nowrap"
-                      >
-                        Clear {memberSearch ? "shown" : "all"}
-                      </button>
+                    </Field>
+                  </div>
+                )}
+
+                {/* Per-flat amounts */}
+                <div className="overflow-hidden rounded-lg border border-slate-200">
+                  <div className="space-y-3 border-b border-slate-200 bg-slate-50 p-3 sm:p-4">
+                    <div>
+                      <p className="text-sm font-semibold text-slate-900">
+                        {form.mode === "same"
+                          ? "Different amount for some flats"
+                          : "Amount for each flat"}
+                      </p>
+                      <p className="text-xs text-slate-500">
+                        {form.mode === "same"
+                          ? "Leave empty to use the common amount. Enter 0 to exempt a flat."
+                          : "Leave empty and the flat is not charged."}
+                      </p>
+                    </div>
+                    <div className="flex flex-col gap-2 lg:flex-row lg:items-center">
+                      <div className="relative w-full lg:max-w-xs">
+                        <Icon
+                          name="search"
+                          className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
+                        />
+                        <input
+                          type="text"
+                          value={memberSearch}
+                          onChange={(e) => setMemberSearch(e.target.value)}
+                          className="input"
+                          style={{ paddingLeft: "2.25rem" }}
+                          placeholder="Search flat or name"
+                          aria-label="Search flat or name"
+                        />
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 lg:ml-auto">
+                        <div className="w-32">
+                          <input
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            inputMode="decimal"
+                            value={fillAmount}
+                            onChange={(e) => setFillAmount(e.target.value)}
+                            className="input"
+                            placeholder="₹ amount"
+                            aria-label="Amount to fill in"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={fillVisible}
+                          className="btn btn-secondary"
+                        >
+                          Fill {memberSearch ? "shown" : "all"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={clearVisible}
+                          className="btn btn-secondary"
+                        >
+                          Clear {memberSearch ? "shown" : "all"}
+                        </button>
+                      </div>
                     </div>
                   </div>
                   <div className="max-h-105 overflow-y-auto">
                     {visibleEditorMembers.length === 0 ? (
-                      <p className="p-4 text-sm text-gray-500">
+                      <p className="p-4 text-sm text-slate-500">
                         No members found.
                       </p>
                     ) : (
-                      <table className="w-full text-sm">
-                        <tbody>
-                          {visibleEditorMembers.map((m) => {
-                            const value = form.memberAmounts[m.id] ?? "";
-                            const inherited = value === "" ? sellerAmountHint(m) : "";
-                            const placeholder =
-                              inherited ||
-                              (form.mode === "same"
-                                ? form.amount
-                                  ? `${money(parseFloat(form.amount) || 0)} (common)`
-                                  : "Common amount"
-                                : "Not charged");
-                            const period = membershipLabel(m);
-                            return (
-                              <tr key={m.id} className="border-b border-gray-100">
-                                <td className="px-3 py-2 text-gray-600 whitespace-nowrap w-28">
-                                  {formatMemberLocation(m) || "—"}
-                                </td>
-                                <td className="px-3 py-2">
-                                  <span className="font-medium text-gray-900">
-                                    {m.name}
+                      <ul className="divide-y divide-slate-100">
+                        {visibleEditorMembers.map((m) => {
+                          const value = form.memberAmounts[m.id] ?? "";
+                          const inherited =
+                            value === "" ? sellerAmountHint(m) : "";
+                          const placeholder =
+                            inherited ||
+                            (form.mode === "same"
+                              ? form.amount
+                                ? `${formatMoney(parseFloat(form.amount) || 0)} (common)`
+                                : "Common amount"
+                              : "Not charged");
+                          const period = membershipLabel(m);
+                          const location = formatMemberLocation(m);
+                          return (
+                            <li
+                              key={m.id}
+                              className="flex items-start gap-3 px-3 py-2.5 sm:px-4"
+                            >
+                              <div className="min-w-0 flex-1 text-sm">
+                                <p className="font-semibold text-slate-900">
+                                  {location || "—"}
+                                </p>
+                                <p className="text-slate-700">{m.name}</p>
+                                {period && (
+                                  <p className="text-xs text-slate-500">
+                                    {period}
+                                  </p>
+                                )}
+                                {inherited && (
+                                  <p className="text-xs text-blue-700">
+                                    {inherited}
+                                  </p>
+                                )}
+                              </div>
+                              <div className="w-36 shrink-0 sm:w-56">
+                                <input
+                                  type="number"
+                                  min="0"
+                                  step="0.01"
+                                  inputMode="decimal"
+                                  value={value}
+                                  onChange={(e) =>
+                                    setMemberAmount(m.id, e.target.value)
+                                  }
+                                  className={`input text-right ${
+                                    value === "0" ? "ring-1 ring-amber-400" : ""
+                                  }`}
+                                  placeholder={placeholder}
+                                  title={placeholder}
+                                  aria-label={`Amount for ${
+                                    location ? `${location} ` : ""
+                                  }${m.name}`}
+                                />
+                                {value === "0" && (
+                                  <span className="mt-1 block text-right text-xs font-semibold text-amber-700">
+                                    Exempt
                                   </span>
-                                  {period && (
-                                    <span className="block text-xs text-gray-500">
-                                      {period}
-                                    </span>
-                                  )}
-                                </td>
-                                <td className="px-3 py-2 w-56">
-                                  <input
-                                    type="number"
-                                    min="0"
-                                    step="0.01"
-                                    value={value}
-                                    onChange={(e) =>
-                                      setMemberAmount(m.id, e.target.value)
-                                    }
-                                    className={`w-full px-3 py-1.5 border rounded-md text-right ${
-                                      value === "0"
-                                        ? "border-amber-300"
-                                        : "border-gray-300"
-                                    }`}
-                                    placeholder={placeholder}
-                                  />
-                                  {value === "0" && (
-                                    <span className="block text-xs text-amber-700 text-right">
-                                      Exempt
-                                    </span>
-                                  )}
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
+                                )}
+                              </div>
+                            </li>
+                          );
+                        })}
+                      </ul>
                     )}
                   </div>
                 </div>
 
                 {editorPreview && (
-                  <p className="text-sm text-gray-700 mb-4">
+                  <Alert tone="info">
                     This demand charges{" "}
                     <span className="font-semibold">{editorPreview.flats}</span>{" "}
                     flat{editorPreview.flats === 1 ? "" : "s"} a total of{" "}
                     <span className="font-semibold">
-                      {money(editorPreview.total)}
+                      {formatMoney(editorPreview.total)}
                     </span>{" "}
                     in FY {yearLabel}
                     {form.frequency !== "one-time"
                       ? " (owners who joined or left mid-year pay only their months)"
                       : ""}
                     .
-                  </p>
+                  </Alert>
                 )}
 
-                <div className="flex gap-2">
+                <div className="flex flex-col-reverse gap-2 border-t border-slate-200 pt-4 sm:flex-row sm:justify-end">
                   <button
-                    onClick={handleSave}
-                    disabled={saving}
-                    className="px-5 py-2 btn-success text-white rounded-md font-semibold text-sm disabled:opacity-50"
-                  >
-                    {saving ? "Saving..." : "Save Demand"}
-                  </button>
-                  <button
+                    type="button"
                     onClick={() => setForm(null)}
-                    className="px-5 py-2 btn-neutral rounded-md font-semibold text-sm"
+                    className="btn btn-secondary"
                   >
                     Cancel
                   </button>
+                  <button
+                    type="button"
+                    onClick={handleSave}
+                    disabled={saving}
+                    className="btn btn-primary"
+                  >
+                    {saving ? "Saving…" : "Save demand"}
+                  </button>
                 </div>
               </div>
-            )}
+            </Section>
           </div>
+        )}
 
-          {/* Demand per flat */}
-          {heads.length > 0 && (
-            <div className="surface-card overflow-hidden mb-6">
-              <div className="p-4 sm:p-6 border-b border-gray-200">
-                <h3 className="text-xl font-bold text-gray-900">
-                  Demand per flat
-                </h3>
-                <p className="text-sm text-gray-600">
-                  Each member&apos;s amount per bill, and what that adds up to
-                  for FY {yearLabel}.
-                </p>
-              </div>
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-175 text-sm">
-                  <thead className="bg-gray-100 border-b border-gray-200">
+        {/* Demand per flat */}
+        {heads.length > 0 && (
+          <Section
+            title="Demand per flat"
+            description={`Each member's amount per bill, and what it adds up to for ${fyText}.`}
+            flush
+          >
+            <div className="overflow-x-auto">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>Flat</th>
+                    <th>Member</th>
+                    {heads.map((h) => (
+                      <th key={h.id} className="num">
+                        {h.name}
+                        <span className="block text-xs font-normal normal-case tracking-normal">
+                          {frequencyPer(h.frequency)}
+                        </span>
+                      </th>
+                    ))}
+                    <th className="num">Year total</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {yearMembers.length === 0 && (
                     <tr>
-                      <th className="px-3 py-2 text-left font-semibold text-gray-900">
-                        Flat
-                      </th>
-                      <th className="px-3 py-2 text-left font-semibold text-gray-900">
-                        Member
-                      </th>
-                      {heads.map((h) => (
-                        <th
-                          key={h.id}
-                          className="px-3 py-2 text-right font-semibold text-gray-900"
-                        >
-                          {h.name}
-                          <span className="block text-xs font-normal text-gray-500">
-                            {frequencyPer(h.frequency)}
-                          </span>
-                        </th>
-                      ))}
-                      <th className="px-3 py-2 text-right font-semibold text-gray-900">
-                        Year total
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {yearMembers.map((m) => {
-                      const s = statements.get(m.id);
-                      const period = membershipLabel(m);
-                      return (
-                        <tr key={m.id} className="border-b border-gray-100">
-                          <td className="px-3 py-2 text-gray-600 whitespace-nowrap">
-                            {formatMemberLocation(m) || "—"}
-                          </td>
-                          <td className="px-3 py-2">
-                            <span className="font-medium text-gray-900">
-                              {m.name}
-                            </span>
-                            {period && (
-                              <span className="block text-xs text-gray-500">
-                                {period}
-                              </span>
-                            )}
-                          </td>
-                          {heads.map((h) => {
-                            const c = s?.charges.find((x) => x.headId === h.id);
-                            return (
-                              <td
-                                key={h.id}
-                                className="px-3 py-2 text-right whitespace-nowrap"
-                              >
-                                {c && c.amount > 0 ? (
-                                  <span
-                                    className={
-                                      c.source === "member" ||
-                                      c.source === "inherited"
-                                        ? "font-semibold text-blue-700"
-                                        : "text-gray-800"
-                                    }
-                                    title={
-                                      c.source === "inherited"
-                                        ? "Same as the seller of this flat"
-                                        : c.source === "member"
-                                          ? "Set for this flat"
-                                          : "Common amount"
-                                    }
-                                  >
-                                    {money(c.amount)}
-                                  </span>
-                                ) : (
-                                  <span className="text-gray-400">—</span>
-                                )}
-                              </td>
-                            );
-                          })}
-                          <td className="px-3 py-2 text-right font-semibold whitespace-nowrap">
-                            {money(s?.demandTotal || 0)}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                  <tfoot className="bg-gray-50 border-t-2 border-gray-200 font-bold">
-                    <tr>
-                      <td className="px-3 py-2" colSpan={2}>
-                        TOTAL
+                      <td
+                        colSpan={heads.length + 3}
+                        className="text-center text-slate-500"
+                      >
+                        No members for this year.
                       </td>
-                      {heads.map((h) => (
-                        <td key={h.id} className="px-3 py-2 text-right whitespace-nowrap">
-                          {money(headTotals[h.id]?.total || 0)}
+                    </tr>
+                  )}
+                  {yearMembers.map((m) => {
+                    const s = statements.get(m.id);
+                    const period = membershipLabel(m);
+                    return (
+                      <tr key={m.id}>
+                        <td className="whitespace-nowrap font-semibold text-slate-900">
+                          {formatMemberLocation(m) || "—"}
                         </td>
-                      ))}
-                      <td className="px-3 py-2 text-right whitespace-nowrap">
-                        {money(totalPerYear)}
+                        <td>
+                          <span className="text-slate-900">{m.name}</span>
+                          {period && (
+                            <span className="block text-xs text-slate-500">
+                              {period}
+                            </span>
+                          )}
+                        </td>
+                        {heads.map((h) => {
+                          const c = s?.charges.find((x) => x.headId === h.id);
+                          return (
+                            <td key={h.id} className="num">
+                              {c && c.amount > 0 ? (
+                                <span
+                                  className={
+                                    c.source === "member" ||
+                                    c.source === "inherited"
+                                      ? "font-semibold text-blue-700"
+                                      : "text-slate-800"
+                                  }
+                                  title={
+                                    c.source === "inherited"
+                                      ? "Same as the seller of this flat"
+                                      : c.source === "member"
+                                        ? "Set for this flat"
+                                        : "Common amount"
+                                  }
+                                >
+                                  {formatMoney(c.amount)}
+                                </span>
+                              ) : (
+                                <span className="text-slate-400">—</span>
+                              )}
+                            </td>
+                          );
+                        })}
+                        <td className="num font-semibold text-slate-900">
+                          {formatMoney(s?.demandTotal || 0)}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+                <tfoot>
+                  <tr>
+                    <td colSpan={2}>Total</td>
+                    {heads.map((h) => (
+                      <td key={h.id} className="num">
+                        {formatMoney(headTotals[h.id]?.total || 0)}
                       </td>
-                    </tr>
-                  </tfoot>
-                </table>
-              </div>
-              <p className="px-4 sm:px-6 py-3 text-xs text-gray-500">
-                Blue amounts are set for that flat (or taken over from the
-                seller of the flat); others are the common amount. Year totals
-                count only the months each owner held the flat.
-              </p>
+                    ))}
+                    <td className="num">{formatMoney(totalPerYear)}</td>
+                  </tr>
+                </tfoot>
+              </table>
             </div>
-          )}
-
-        </main>
+            <p className="border-t border-slate-200 px-4 py-3 text-xs text-slate-500 sm:px-5">
+              Amounts in{" "}
+              <span className="font-semibold text-blue-700">blue</span> are set
+              for that flat (or taken over from the seller of the flat); the
+              others are the common amount. Year totals count only the months
+              each owner held the flat.
+            </p>
+          </Section>
+        )}
       </div>
-    </ProtectedRoute>
+    </div>
   );
 }

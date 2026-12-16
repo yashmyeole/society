@@ -1,6 +1,6 @@
 # Member Dues: Demands vs Actual, Opening Balances and Flat Transfers
 
-Logic: `src/lib/memberDues.ts` · Excel: `src/lib/ledgerExcel.ts` · UI: Demands, Ledger and Members pages.
+Logic: `src/lib/memberDues.ts` · Excel: `src/lib/ledgerExcel.ts` · UI: Demands, Ledger (member-wise and flat-wise) and Members pages.
 
 ## How a member's balance is worked out
 
@@ -62,6 +62,19 @@ Use **Transfer Flat** on the seller's card (Members page). Never rename the sell
   - **Carry to the new owner**: the buyer takes over the seller's arrears or advance (only if the sale agreement says so).
 - The Ledger's **Member-wise Demand vs Collection** table and the Excel export list both owners, each with their own months.
 - A wrong transfer can be removed with **Undo Transfer** on the buyer as long as no receipts were recorded for the buyer. The transfer date can be changed with **Edit** (both sides stay in sync).
+
+## Member-wise or flat-wise ledger
+
+The Ledger page has a **Member-wise / Flat-wise** switch (the choice is remembered in the browser).
+
+- **Member-wise** – one ledger per member. This is the official record: membership ends on the date of sale, and dues, no-dues and refunds are settled with the member.
+- **Flat-wise** – one ledger per flat (wing + flat number). Everyone who owned the flat during the year is in it, with a *Member* column and one running balance:
+  - Opening = the owners' openings added together; closing = the owners' closing balances added together.
+  - The change of owner is one row, e.g. *Flat transferred from Ranjana S.Patil to Suresh Joshi – ₹900.00 Due to be settled by Ranjana S.Patil*. With **Carry to the new owner** the balance simply continues, so no amount is shown on that row.
+  - An **Owners** table shows each owner's own account; click an owner to open their member ledger. A member ledger links back to the whole flat.
+  - **Flat-wise Demand vs Collection** lists one line per flat, with each owner's balance under the flat's closing.
+  - A ⚠ marks a flat where two members are charged for the same months (a duplicate member, or a sale entered without **Transfer Flat**).
+  - **Download All Flats Ledger** gives a *Flat Summary* sheet plus one sheet per flat.
 
 ## Where it is stored (Firebase Realtime Database)
 

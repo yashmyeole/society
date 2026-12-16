@@ -11,7 +11,8 @@ const manrope = Manrope({
 
 export const metadata: Metadata = {
   title: "Housing Society Manager",
-  description: "Manage your housing society finances efficiently",
+  description:
+    "Income, expenses, cashbook and member dues for housing societies – simple and clear.",
 };
 
 export default function RootLayout({

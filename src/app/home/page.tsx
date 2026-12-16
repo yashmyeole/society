@@ -1,8 +1,7 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import { useRouter } from "next/navigation";
-import { signOut } from "firebase/auth";
+import Link from "next/link";
 import {
   ref,
   get,
@@ -14,11 +13,13 @@ import {
   orderByChild,
   equalTo,
 } from "firebase/database";
-import { auth, db } from "@/lib/firebase";
+import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
 import { Modal } from "@/components/Modal";
-import { HeaderActions } from "@/components/HeaderActions";
 import { ProtectedRoute } from "@/components/ProtectedRoute";
+import { AppShell } from "@/components/AppShell";
+import { Icon } from "@/components/Icon";
+import { Alert, EmptyState, Field, PageHeader, PageLoader } from "@/components/ui";
 
 interface Society {
   id: string;
@@ -57,7 +58,6 @@ export default function HomePage() {
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState("");
   const { user } = useAuth();
-  const router = useRouter();
 
   useEffect(() => {
     fetchSocieties();
@@ -110,12 +110,9 @@ export default function HomePage() {
 
     setSubmitting(true);
     setSubmitError("");
-    console.log("Starting society creation...");
     try {
-      console.log("Creating ref to societies...");
       const societiesRef = ref(db, "societies");
       const newSocietyRef = push(societiesRef);
-      console.log("Pushing new society with ID:", newSocietyRef.key);
 
       await set(newSocietyRef, {
         ...formData,
@@ -123,7 +120,6 @@ export default function HomePage() {
         createdAt: Date.now(),
       });
 
-      console.log("Society created successfully!");
       setFormData({
         name: "",
         address: "",
@@ -137,20 +133,9 @@ export default function HomePage() {
         (error as Error).message ||
         "Failed to create society. Please try again.";
       console.error("Error adding society:", error);
-      console.error("Full error details:", JSON.stringify(error));
       setSubmitError(errorMessage);
-      alert(`❌ Error: ${errorMessage}`);
     } finally {
       setSubmitting(false);
-    }
-  };
-
-  const handleLogout = async () => {
-    try {
-      await signOut(auth);
-      router.push("/login");
-    } catch (error) {
-      console.error("Error logging out:", error);
     }
   };
 
@@ -193,13 +178,13 @@ export default function HomePage() {
     } catch (error) {
       console.error("Error updating society:", error);
       setSubmitError("Failed to update society. Please try again.");
-      alert("❌ Failed to update society. Please try again.");
     } finally {
       setSubmitting(false);
     }
   };
 
   const handleDeleteSociety = (societyId: string) => {
+    setSubmitError("");
     setDeletingSocietyId(societyId);
     setIsDeleteConfirmOpen(true);
   };
@@ -218,396 +203,285 @@ export default function HomePage() {
       fetchSocieties();
     } catch (error) {
       console.error("Error deleting society:", error);
-      alert("❌ Failed to delete society. Please try again.");
+      setSubmitError("Couldn't delete the society. Please try again.");
     } finally {
       setSubmitting(false);
     }
   };
 
+
+  const emptyForm = { name: "", address: "", contactNumber: "", ownerName: "" };
+
+  const closeCreate = () => {
+    setIsModalOpen(false);
+    setSubmitError("");
+  };
+
+  const closeEdit = () => {
+    setIsEditModalOpen(false);
+    setEditingSocietyId(null);
+    setSubmitError("");
+    setFormData(emptyForm);
+  };
+
+  const closeDelete = () => {
+    setIsDeleteConfirmOpen(false);
+    setDeletingSocietyId(null);
+    setSubmitError("");
+  };
+
+  const deletingSociety = societies.find((s) => s.id === deletingSocietyId);
+
+  const renderSocietyFields = () => (
+    <>
+      <Field label="Society name" htmlFor="society-name" required>
+        <input
+          id="society-name"
+          type="text"
+          required
+          value={formData.name}
+          onChange={(e) => setFormData({ ...formData, name: e.target.value })}
+          className="input"
+          placeholder="e.g. Shanti Co-operative Housing Society"
+          disabled={submitting}
+        />
+      </Field>
+      <Field label="Address" htmlFor="society-address" required>
+        <input
+          id="society-address"
+          type="text"
+          required
+          value={formData.address}
+          onChange={(e) => setFormData({ ...formData, address: e.target.value })}
+          className="input"
+          placeholder="e.g. Plot 12, Sector 5, Pune"
+          disabled={submitting}
+        />
+      </Field>
+      <div className="grid gap-4 sm:grid-cols-2">
+        <Field
+          label="Secretary / contact person"
+          htmlFor="society-owner"
+          required
+        >
+          <input
+            id="society-owner"
+            type="text"
+            required
+            value={formData.ownerName}
+            onChange={(e) =>
+              setFormData({ ...formData, ownerName: e.target.value })
+            }
+            className="input"
+            placeholder="Full name"
+            disabled={submitting}
+          />
+        </Field>
+        <Field label="Contact number" htmlFor="society-contact" required>
+          <input
+            id="society-contact"
+            type="tel"
+            required
+            value={formData.contactNumber}
+            onChange={(e) =>
+              setFormData({ ...formData, contactNumber: e.target.value })
+            }
+            className="input"
+            placeholder="e.g. 98765 43210"
+            disabled={submitting}
+          />
+        </Field>
+      </div>
+    </>
+  );
+
   return (
     <ProtectedRoute>
-      <div className="app-shell">
-        {/* Header */}
-        <header className="app-header sticky top-0 z-30">
-          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4 flex justify-between items-center gap-3 flex-wrap">
-            <h1 className="text-xl sm:text-2xl font-bold text-gray-900">
-              Housing Society Manager
-            </h1>
-            <HeaderActions onLogout={handleLogout} />
-          </div>
-        </header>
-
-        {/* Main Content */}
-        <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
-          <div className="flex flex-wrap justify-between items-center gap-4 mb-8">
-            <h2 className="text-2xl sm:text-3xl font-bold text-gray-900">
-              My Societies
-            </h2>
-            <button
-              onClick={() => setIsModalOpen(true)}
-              className="btn-primary px-5 py-2.5 text-white transition-colors text-sm"
-            >
-              + Create Society
-            </button>
-          </div>
+      <AppShell crumbs={[{ label: "Your societies" }]}>
+        <div className="page">
+          <PageHeader
+            title="Your societies"
+            description="Open a society to see its financial years, members and accounts."
+            actions={
+              societies.length > 0 && (
+                <button
+                  onClick={() => {
+                    setFormData(emptyForm);
+                    setIsModalOpen(true);
+                  }}
+                  className="btn btn-primary"
+                >
+                  <Icon name="plus" /> Add society
+                </button>
+              )
+            }
+          />
 
           {loading ? (
-            <div className="flex justify-center items-center h-64">
-              <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600"></div>
-            </div>
+            <PageLoader />
           ) : societies.length === 0 ? (
-            <div className="text-center py-12 surface-card">
-              <p className="text-gray-500 text-lg">
-                No societies yet. Create your first society!
-              </p>
+            <div className="card">
+              <EmptyState
+                icon="building"
+                title="Add your first society"
+                description="Start with the society's name and address. You can then add financial years, members and entries."
+                action={
+                  <button
+                    onClick={() => {
+                      setFormData(emptyForm);
+                      setIsModalOpen(true);
+                    }}
+                    className="btn btn-primary"
+                  >
+                    <Icon name="plus" /> Add society
+                  </button>
+                }
+              />
             </div>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
               {societies.map((society) => (
                 <div
                   key={society.id}
-                  className="surface-card overflow-hidden flex flex-col"
+                  className="card card-link flex flex-col overflow-hidden"
                 >
-                  <div
-                    onClick={() => router.push(`/society/${society.id}`)}
-                    className="p-6 flex-1 hover:bg-gray-50 cursor-pointer transition-colors"
+                  <Link
+                    href={`/society/${society.id}`}
+                    className="flex flex-1 items-start gap-3 p-5"
                   >
-                    <h3 className="text-xl font-bold text-gray-900 mb-2">
-                      {society.name}
-                    </h3>
-                    <div className="space-y-2 text-gray-600">
-                      <p className="flex items-start">
-                        <span className="font-semibold mr-2">Address:</span>
-                        <span>{society.address}</span>
-                      </p>
-                      <p>
-                        <span className="font-semibold">Owner:</span>{" "}
-                        {society.ownerName}
-                      </p>
-                      <p>
-                        <span className="font-semibold">Contact:</span>{" "}
-                        {society.contactNumber}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="px-6 py-3 flex gap-2 border-t border-slate-200 bg-slate-50/60">
+                    <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-blue-50 text-blue-600">
+                      <Icon name="building" className="h-5 w-5" />
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-base font-semibold text-slate-900">
+                        {society.name}
+                      </span>
+                      {society.address && (
+                        <span className="mt-0.5 block text-sm text-slate-500">
+                          {society.address}
+                        </span>
+                      )}
+                      {(society.ownerName || society.contactNumber) && (
+                        <span className="mt-2 block text-xs text-slate-500">
+                          {[society.ownerName, society.contactNumber]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </span>
+                      )}
+                    </span>
+                    <Icon
+                      name="chevronRight"
+                      className="mt-2 h-5 w-5 text-slate-400"
+                    />
+                  </Link>
+                  <div className="flex items-center justify-end gap-1 border-t border-slate-100 px-3 py-2">
                     <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleEditSociety(society);
-                      }}
-                      className="flex-1 inline-flex items-center justify-center gap-2 px-3 py-2 rounded-lg border border-blue-200 bg-blue-50 text-blue-700 font-semibold transition-colors text-sm hover:bg-blue-100"
+                      onClick={() => handleEditSociety(society)}
+                      className="btn btn-ghost btn-sm"
                     >
-                      <svg
-                        className="h-4 w-4"
-                        fill="none"
-                        viewBox="0 0 24 24"
-                        stroke="currentColor"
-                        strokeWidth={2}
-                      >
-                        <path
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.5-9.5a2.121 2.121 0 113 3L12 15l-4 1 1-4 8.5-8.5z"
-                        />
-                      </svg>
-                      Edit
+                      <Icon name="edit" /> Edit
                     </button>
                     <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleDeleteSociety(society.id);
-                      }}
-                      className="flex-1 inline-flex items-center justify-center gap-2 px-3 py-2 rounded-lg border border-red-200 bg-red-50 text-red-700 font-semibold transition-colors text-sm hover:bg-red-100"
+                      onClick={() => handleDeleteSociety(society.id)}
+                      className="btn btn-danger-ghost btn-sm"
                     >
-                      <svg
-                        className="h-4 w-4"
-                        fill="none"
-                        viewBox="0 0 24 24"
-                        stroke="currentColor"
-                        strokeWidth={2}
-                      >
-                        <path
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6M9 7V4a1 1 0 011-1h4a1 1 0 011 1v3m-7 0h8"
-                        />
-                      </svg>
-                      Delete
+                      <Icon name="trash" /> Delete
                     </button>
                   </div>
                 </div>
               ))}
             </div>
           )}
-        </main>
+        </div>
 
-        {/* Create Society Modal */}
+        {/* Add society */}
         <Modal
           isOpen={isModalOpen}
-          onClose={() => {
-            setIsModalOpen(false);
-            setSubmitError("");
-          }}
-          title="Create New Society"
+          onClose={closeCreate}
+          title="Add society"
+          description="You can change these details later."
         >
           <form onSubmit={handleAddSociety} className="space-y-4">
-            {submitError && (
-              <div className="rounded-md bg-red-50 p-4 border border-red-200">
-                <p className="text-sm font-medium text-red-800">
-                  {submitError}
-                </p>
-              </div>
-            )}
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Society Name *
-              </label>
-              <input
-                type="text"
-                required
-                value={formData.name}
-                onChange={(e) =>
-                  setFormData({ ...formData, name: e.target.value })
-                }
-                className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500"
-                placeholder="e.g., Yash Housing Society"
+            {submitError && <Alert tone="danger">{submitError}</Alert>}
+            {renderSocietyFields()}
+            <div className="flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end">
+              <button
+                type="button"
+                onClick={closeCreate}
                 disabled={submitting}
-              />
-            </div>
-
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Address *
-              </label>
-              <input
-                type="text"
-                required
-                value={formData.address}
-                onChange={(e) =>
-                  setFormData({ ...formData, address: e.target.value })
-                }
-                className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500"
-                placeholder="e.g., 123 Main Street, City"
-                disabled={submitting}
-              />
-            </div>
-
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Owner Name *
-              </label>
-              <input
-                type="text"
-                required
-                value={formData.ownerName}
-                onChange={(e) =>
-                  setFormData({ ...formData, ownerName: e.target.value })
-                }
-                className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500"
-                placeholder="e.g., John Doe"
-                disabled={submitting}
-              />
-            </div>
-
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Contact Number *
-              </label>
-              <input
-                type="tel"
-                required
-                value={formData.contactNumber}
-                onChange={(e) =>
-                  setFormData({ ...formData, contactNumber: e.target.value })
-                }
-                className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500"
-                placeholder="e.g., +1 234 567 8900"
-                disabled={submitting}
-              />
-            </div>
-
-            <div className="flex flex-col sm:flex-row gap-3 pt-4">
+                className="btn btn-secondary"
+              >
+                Cancel
+              </button>
               <button
                 type="submit"
                 disabled={submitting}
-                className="flex-1 px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed font-medium transition-colors"
+                className="btn btn-primary"
               >
-                {submitting ? "Creating..." : "Create Society"}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setIsModalOpen(false);
-                  setSubmitError("");
-                }}
-                disabled={submitting}
-                className="flex-1 px-4 py-2 bg-gray-300 text-gray-700 rounded-md hover:bg-gray-400 disabled:opacity-50 disabled:cursor-not-allowed font-medium transition-colors"
-              >
-                Cancel
+                {submitting ? "Saving…" : "Add society"}
               </button>
             </div>
           </form>
         </Modal>
 
-        {/* Edit Society Modal */}
-        <Modal
-          isOpen={isEditModalOpen}
-          onClose={() => {
-            setIsEditModalOpen(false);
-            setSubmitError("");
-            setEditingSocietyId(null);
-            setFormData({
-              name: "",
-              address: "",
-              contactNumber: "",
-              ownerName: "",
-            });
-          }}
-          title="Edit Society"
-        >
+        {/* Edit society */}
+        <Modal isOpen={isEditModalOpen} onClose={closeEdit} title="Edit society">
           <form onSubmit={handleUpdateSociety} className="space-y-4">
-            {submitError && (
-              <div className="rounded-md bg-red-50 p-4 border border-red-200">
-                <p className="text-sm font-medium text-red-800">
-                  {submitError}
-                </p>
-              </div>
-            )}
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Society Name *
-              </label>
-              <input
-                type="text"
-                required
-                value={formData.name}
-                onChange={(e) =>
-                  setFormData({ ...formData, name: e.target.value })
-                }
-                className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500"
-                placeholder="e.g., Yash Housing Society"
+            {submitError && <Alert tone="danger">{submitError}</Alert>}
+            {renderSocietyFields()}
+            <div className="flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end">
+              <button
+                type="button"
+                onClick={closeEdit}
                 disabled={submitting}
-              />
-            </div>
-
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Address *
-              </label>
-              <input
-                type="text"
-                required
-                value={formData.address}
-                onChange={(e) =>
-                  setFormData({ ...formData, address: e.target.value })
-                }
-                className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500"
-                placeholder="e.g., 123 Main Street, City"
-                disabled={submitting}
-              />
-            </div>
-
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Owner Name *
-              </label>
-              <input
-                type="text"
-                required
-                value={formData.ownerName}
-                onChange={(e) =>
-                  setFormData({ ...formData, ownerName: e.target.value })
-                }
-                className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500"
-                placeholder="e.g., John Doe"
-                disabled={submitting}
-              />
-            </div>
-
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Contact Number *
-              </label>
-              <input
-                type="tel"
-                required
-                value={formData.contactNumber}
-                onChange={(e) =>
-                  setFormData({ ...formData, contactNumber: e.target.value })
-                }
-                className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500"
-                placeholder="e.g., +1 234 567 8900"
-                disabled={submitting}
-              />
-            </div>
-
-            <div className="flex flex-col sm:flex-row gap-3 pt-4">
+                className="btn btn-secondary"
+              >
+                Cancel
+              </button>
               <button
                 type="submit"
                 disabled={submitting}
-                className="flex-1 px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed font-medium transition-colors"
+                className="btn btn-primary"
               >
-                {submitting ? "Updating..." : "Update Society"}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setIsEditModalOpen(false);
-                  setSubmitError("");
-                  setEditingSocietyId(null);
-                  setFormData({
-                    name: "",
-                    address: "",
-                    contactNumber: "",
-                    ownerName: "",
-                  });
-                }}
-                disabled={submitting}
-                className="flex-1 px-4 py-2 bg-gray-300 text-gray-700 rounded-md hover:bg-gray-400 disabled:opacity-50 disabled:cursor-not-allowed font-medium transition-colors"
-              >
-                Cancel
+                {submitting ? "Saving…" : "Save changes"}
               </button>
             </div>
           </form>
         </Modal>
 
-        {/* Delete Confirmation Modal */}
+        {/* Delete society */}
         <Modal
           isOpen={isDeleteConfirmOpen}
-          onClose={() => {
-            setIsDeleteConfirmOpen(false);
-            setDeletingSocietyId(null);
-          }}
-          title="Delete Society"
+          onClose={closeDelete}
+          title="Delete society?"
         >
           <div className="space-y-4">
-            <p className="text-gray-700">
-              Are you sure you want to delete this society? This action cannot
-              be undone.
+            <p className="text-sm text-slate-700">
+              <span className="font-semibold">
+                {deletingSociety?.name || "This society"}
+              </span>{" "}
+              will be removed from your list. This can&apos;t be undone.
             </p>
-            <div className="flex flex-col sm:flex-row gap-3">
+            {submitError && <Alert tone="danger">{submitError}</Alert>}
+            <div className="flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end">
+              <button
+                onClick={closeDelete}
+                disabled={submitting}
+                className="btn btn-secondary"
+              >
+                Cancel
+              </button>
               <button
                 onClick={confirmDeleteSociety}
                 disabled={submitting}
-                className="flex-1 px-4 py-2 bg-red-600 text-white rounded-md hover:bg-red-700 disabled:opacity-50 disabled:cursor-not-allowed font-medium transition-colors"
+                className="btn btn-danger"
               >
-                {submitting ? "Deleting..." : "Delete"}
-              </button>
-              <button
-                onClick={() => {
-                  setIsDeleteConfirmOpen(false);
-                  setDeletingSocietyId(null);
-                }}
-                disabled={submitting}
-                className="flex-1 px-4 py-2 bg-gray-300 text-gray-700 rounded-md hover:bg-gray-400 disabled:opacity-50 disabled:cursor-not-allowed font-medium transition-colors"
-              >
-                Cancel
+                {submitting ? "Deleting…" : "Delete society"}
               </button>
             </div>
           </div>
         </Modal>
-      </div>
+      </AppShell>
     </ProtectedRoute>
   );
 }

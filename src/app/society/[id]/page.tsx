@@ -1,15 +1,18 @@
 "use client";
 
 import { useState, useEffect } from "react";
+import Link from "next/link";
 import { useRouter, useParams } from "next/navigation";
-import { signOut } from "firebase/auth";
 import { ref, get, push, set, remove } from "firebase/database";
-import { auth, db } from "@/lib/firebase";
+import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
 import { Modal } from "@/components/Modal";
-import { HeaderActions } from "@/components/HeaderActions";
 import { ProtectedRoute } from "@/components/ProtectedRoute";
+import { AppShell } from "@/components/AppShell";
+import { Icon, type IconName } from "@/components/Icon";
+import { Alert, EmptyState, Field, PageHeader, PageLoader } from "@/components/ui";
 import { formatDate } from "@/lib/dateFormat";
+import { nextFinancialYearLabel } from "@/lib/format";
 
 interface FinancialYear {
   id: string;
@@ -45,6 +48,8 @@ export default function SocietyPage() {
   const [year, setYear] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [addError, setAddError] = useState("");
+  const [deleteError, setDeleteError] = useState("");
   const { user } = useAuth();
   const router = useRouter();
 
@@ -89,6 +94,7 @@ export default function SocietyPage() {
           }
         });
 
+        userYears.sort((a, b) => b.year.localeCompare(a.year));
         setYears(userYears);
       } else {
         setYears([]);
@@ -105,6 +111,7 @@ export default function SocietyPage() {
     if (!user || !societyId) return;
 
     setSubmitting(true);
+    setAddError("");
     try {
       const yearsRef = ref(db, "financialYears");
       const newYearRef = push(yearsRef);
@@ -118,15 +125,21 @@ export default function SocietyPage() {
 
       setYear("");
       setIsModalOpen(false);
-      fetchSocietyAndYears();
+      if (newYearRef.key) {
+        router.push(`/society/${societyId}/year/${newYearRef.key}`);
+      } else {
+        fetchSocietyAndYears();
+      }
     } catch (error) {
       console.error("Error adding year:", error);
+      setAddError("Couldn't add the financial year. Please try again.");
     } finally {
       setSubmitting(false);
     }
   };
 
   const confirmDelete = (id: string, yearStr: string) => {
+    setDeleteError("");
     setYearToDelete({ id, year: yearStr });
     setIsDeleteConfirmOpen(true);
   };
@@ -142,240 +155,228 @@ export default function SocietyPage() {
       fetchSocietyAndYears();
     } catch (error) {
       console.error("Error deleting year:", error);
+      setDeleteError("Couldn't delete the financial year. Please try again.");
     } finally {
       setDeleting(false);
     }
   };
 
-  const handleLogout = async () => {
-    try {
-      await signOut(auth);
-      router.push("/login");
-    } catch (error) {
-      console.error("Error logging out:", error);
-    }
+  const openAddYear = () => {
+    setYear(nextFinancialYearLabel(years.map((y) => y.year)));
+    setAddError("");
+    setIsModalOpen(true);
   };
+
+  const closeAddYear = () => {
+    setIsModalOpen(false);
+    setYear("");
+    setAddError("");
+  };
+
+  const closeDelete = () => {
+    setIsDeleteConfirmOpen(false);
+    setYearToDelete(null);
+    setDeleteError("");
+  };
+
+  const duplicateYear = years.some(
+    (y) => y.year.trim().toLowerCase() === year.trim().toLowerCase(),
+  );
+
+  const quickLinks: Array<{ path: string; label: string; icon: IconName }> = [
+    { path: "/transactions", label: "Transactions", icon: "transactions" },
+    { path: "/cashbook", label: "Cashbook", icon: "book" },
+    { path: "/ledger", label: "Ledger", icon: "ledger" },
+    { path: "/members", label: "Members", icon: "users" },
+  ];
 
   return (
     <ProtectedRoute>
-      <div className="app-shell">
-        {/* Header */}
-        <header className="app-header sticky top-0 z-30">
-          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4 flex justify-between items-center gap-3 flex-wrap">
-            <div>
-              <button
-                onClick={() => router.push("/home")}
-                className="text-blue-600 hover:text-blue-700 mb-2"
-              >
-                ← Back to Home
-              </button>
-              <h1 className="text-xl sm:text-2xl font-bold text-gray-900">
-                {society?.name}
-              </h1>
-              <p className="text-gray-600 wrap-break-word">
-                {society?.address}
-              </p>
-            </div>
-            <HeaderActions onLogout={handleLogout} />
-          </div>
-        </header>
+      <AppShell
+        crumbs={[
+          { label: "Societies", href: "/home" },
+          { label: society?.name || "Society" },
+        ]}
+      >
+        <div className="page">
+          <PageHeader
+            title={society?.name || "Society"}
+            description={
+              society?.address ||
+              "Each financial year (April to March) keeps its own accounts."
+            }
+            actions={
+              years.length > 0 && (
+                <button onClick={openAddYear} className="btn btn-primary">
+                  <Icon name="plus" /> Add financial year
+                </button>
+              )
+            }
+          />
 
-        {/* Main Content */}
-        <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
-          <div className="flex flex-wrap justify-between items-center gap-4 mb-8">
-            <h2 className="text-2xl sm:text-3xl font-bold text-gray-900">
-              Financial Years
-            </h2>
-            <button
-              onClick={() => setIsModalOpen(true)}
-              className="btn-primary px-5 py-2.5 text-white transition-colors text-sm"
-            >
-              + Add Report
-            </button>
-          </div>
+          <h2 className="mb-3 text-base font-semibold text-slate-900">
+            Financial years
+          </h2>
 
           {loading ? (
-            <div className="flex justify-center items-center h-64">
-              <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600"></div>
-            </div>
+            <PageLoader />
           ) : years.length === 0 ? (
-            <div className="text-center py-12 surface-card">
-              <p className="text-gray-500 text-lg">
-                No financial years yet. Add your first report!
-              </p>
+            <div className="card">
+              <EmptyState
+                icon="calendar"
+                title="Add your first financial year"
+                description="A financial year runs from 1 April to 31 March. All entries, members' dues and reports are kept per year."
+                action={
+                  <button onClick={openAddYear} className="btn btn-primary">
+                    <Icon name="plus" /> Add financial year
+                  </button>
+                }
+              />
             </div>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-              {years.map((fy) => (
-                <div
-                  key={fy.id}
-                  className="relative surface-card overflow-hidden hover:shadow-xl transition-shadow"
-                >
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      confirmDelete(fy.id, fy.year);
-                    }}
-                    aria-label={`Delete ${fy.year}`}
-                    className="absolute top-3 right-3 p-2 rounded-full bg-red-50 border border-red-200 text-red-700 hover:bg-red-100"
-                  >
-                    <svg
-                      xmlns="http://www.w3.org/2000/svg"
-                      fill="none"
-                      viewBox="0 0 24 24"
-                      strokeWidth={2}
-                      stroke="currentColor"
-                      className="w-4 h-4"
-                    >
-                      <path
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        d="M14.74 9l-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.164M7 9h10M5 6h14M6 6l1 14a2 2 0 002 2h6a2 2 0 002-2l1-14"
-                      />
-                    </svg>
-                  </button>
-
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+              {years.map((fy) => {
+                const base = `/society/${societyId}/year/${fy.id}`;
+                return (
                   <div
-                    onClick={() =>
-                      router.push(
-                        `/society/${societyId}/year/${fy.id}/transactions`,
-                      )
-                    }
-                    className="p-6 cursor-pointer"
+                    key={fy.id}
+                    className="card card-link flex flex-col overflow-hidden"
                   >
-                    <h3 className="text-xl font-bold text-gray-900 mb-2">
-                      FY {fy.year}
-                    </h3>
-                    <p className="text-gray-600 text-sm">
-                      Created: {formatDate(fy.createdAt)}
-                    </p>
+                    <div className="flex items-start gap-3 p-5">
+                      <Link
+                        href={base}
+                        className="flex min-w-0 flex-1 items-start gap-3"
+                      >
+                        <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-blue-50 text-blue-600">
+                          <Icon name="calendar" className="h-5 w-5" />
+                        </span>
+                        <span className="min-w-0">
+                          <span className="block text-lg font-bold text-slate-900">
+                            FY {fy.year}
+                          </span>
+                          <span className="block text-xs text-slate-500">
+                            Added {formatDate(fy.createdAt)}
+                          </span>
+                        </span>
+                      </Link>
+                      <button
+                        onClick={() => confirmDelete(fy.id, fy.year)}
+                        className="btn btn-danger-ghost btn-icon btn-sm"
+                        aria-label={`Delete FY ${fy.year}`}
+                        title="Delete financial year"
+                      >
+                        <Icon name="trash" />
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1 border-t border-slate-100 p-2">
+                      {quickLinks.map((q) => (
+                        <Link
+                          key={q.path}
+                          href={`${base}${q.path}`}
+                          className="btn btn-ghost btn-sm justify-start"
+                        >
+                          <Icon name={q.icon} className="h-4 w-4 text-slate-500" />
+                          {q.label}
+                        </Link>
+                      ))}
+                    </div>
+                    <Link
+                      href={base}
+                      className="flex items-center justify-center gap-1 border-t border-slate-100 py-2.5 text-sm font-semibold text-blue-700 hover:bg-blue-50"
+                    >
+                      Open year <Icon name="arrowRight" />
+                    </Link>
                   </div>
-
-                  <div className="px-6 py-3 bg-slate-50/60 border-t border-slate-200 grid grid-cols-2 sm:grid-cols-4 gap-2">
-                    <button
-                      onClick={() =>
-                        router.push(
-                          `/society/${societyId}/year/${fy.id}/transactions`,
-                        )
-                      }
-                      className="flex-1 px-3 py-2 rounded-lg border border-blue-200 bg-blue-50 text-blue-700 text-sm transition-colors font-semibold hover:bg-blue-100"
-                    >
-                      Transactions
-                    </button>
-                    <button
-                      onClick={() =>
-                        router.push(
-                          `/society/${societyId}/year/${fy.id}/cashbook`,
-                        )
-                      }
-                      className="flex-1 px-3 py-2 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-700 text-sm transition-colors font-semibold hover:bg-emerald-100"
-                    >
-                      Cashbook
-                    </button>
-                    <button
-                      onClick={() =>
-                        router.push(
-                          `/society/${societyId}/year/${fy.id}/ledger`,
-                        )
-                      }
-                      className="flex-1 px-3 py-2 rounded-lg border border-violet-200 bg-violet-50 text-violet-700 text-sm transition-colors font-semibold hover:bg-violet-100"
-                    >
-                      Ledger
-                    </button>
-                    <button
-                      onClick={() =>
-                        router.push(
-                          `/society/${societyId}/year/${fy.id}/demands`,
-                        )
-                      }
-                      className="flex-1 px-3 py-2 rounded-lg border border-amber-200 bg-amber-50 text-amber-700 text-sm transition-colors font-semibold hover:bg-amber-100"
-                    >
-                      Demands
-                    </button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
-        </main>
+        </div>
 
-        {/* Add Financial Year Modal */}
+        {/* Add financial year */}
         <Modal
           isOpen={isModalOpen}
-          onClose={() => setIsModalOpen(false)}
-          title="Add Financial Year Report"
+          onClose={closeAddYear}
+          title="Add financial year"
+          description="A financial year runs from 1 April to 31 March."
         >
           <form onSubmit={handleAddYear} className="space-y-4">
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Financial Year (e.g., 2024-2025) *
-              </label>
+            <Field
+              label="Financial year"
+              htmlFor="fy-label"
+              required
+              hint="Write it as start year–end year, e.g. 2025-2026."
+            >
               <input
+                id="fy-label"
                 type="text"
                 required
                 value={year}
                 onChange={(e) => setYear(e.target.value)}
-                className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-blue-500 focus:border-blue-500"
-                placeholder="e.g., 2024-2025"
-              />
-            </div>
-
-            <div className="flex flex-col sm:flex-row gap-3 pt-4">
-              <button
-                type="submit"
+                className="input"
+                placeholder="e.g. 2025-2026"
                 disabled={submitting}
-                className="flex-1 px-4 py-2 bg-blue-600 text-white rounded-md hover:bg-blue-700 disabled:opacity-50 font-medium"
-              >
-                {submitting ? "Creating..." : "Create Report"}
-              </button>
+                autoFocus
+              />
+            </Field>
+            {duplicateYear && (
+              <Alert tone="warning">
+                FY {year.trim()} already exists for this society.
+              </Alert>
+            )}
+            {addError && <Alert tone="danger">{addError}</Alert>}
+            <div className="flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end">
               <button
                 type="button"
-                onClick={() => setIsModalOpen(false)}
-                className="flex-1 px-4 py-2 bg-gray-300 text-gray-700 rounded-md hover:bg-gray-400 font-medium"
+                onClick={closeAddYear}
+                disabled={submitting}
+                className="btn btn-secondary"
               >
                 Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={submitting || !year.trim()}
+                className="btn btn-primary"
+              >
+                {submitting ? "Adding…" : "Add and open"}
               </button>
             </div>
           </form>
         </Modal>
 
-        {/* Delete Confirmation Modal */}
+        {/* Delete financial year */}
         <Modal
           isOpen={isDeleteConfirmOpen}
-          onClose={() => {
-            setIsDeleteConfirmOpen(false);
-            setYearToDelete(null);
-          }}
-          title="Confirm Delete"
+          onClose={closeDelete}
+          title="Delete financial year?"
         >
           <div className="space-y-4">
-            <p>
-              Are you sure you want to delete the financial year report{" "}
-              <strong>{yearToDelete?.year}</strong>? This action cannot be
-              undone.
+            <p className="text-sm text-slate-700">
+              <span className="font-semibold">FY {yearToDelete?.year}</span>{" "}
+              and its settings (opening balances, demands) will be removed.
+              This can&apos;t be undone.
             </p>
-
-            <div className="flex flex-col sm:flex-row gap-3 pt-4">
+            {deleteError && <Alert tone="danger">{deleteError}</Alert>}
+            <div className="flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end">
+              <button
+                onClick={closeDelete}
+                disabled={deleting}
+                className="btn btn-secondary"
+              >
+                Cancel
+              </button>
               <button
                 onClick={handleConfirmDelete}
                 disabled={deleting}
-                className="flex-1 px-4 py-2 bg-red-600 text-white rounded-md hover:bg-red-700 disabled:opacity-50 font-medium"
+                className="btn btn-danger"
               >
-                {deleting ? "Deleting..." : "Delete"}
-              </button>
-              <button
-                onClick={() => {
-                  setIsDeleteConfirmOpen(false);
-                  setYearToDelete(null);
-                }}
-                className="flex-1 px-4 py-2 bg-gray-300 text-gray-700 rounded-md hover:bg-gray-400 font-medium"
-              >
-                Cancel
+                {deleting ? "Deleting…" : "Delete year"}
               </button>
             </div>
           </div>
         </Modal>
-      </div>
+      </AppShell>
     </ProtectedRoute>
   );
 }

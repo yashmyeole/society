@@ -2,8 +2,11 @@ import ExcelJS, { type Alignment, type Worksheet } from "exceljs";
 import { formatDate } from "@/lib/dateFormat";
 import {
   type DuesTransaction,
+  type FlatStatement,
   type MemberStatement,
   balanceStatusLabel,
+  flatOwnersLabel,
+  formatDueBalance,
   formatMemberLocation,
   membershipLabel,
 } from "@/lib/memberDues";
@@ -346,6 +349,301 @@ export function addDuesSummarySheet(
     "",
     "TOTAL",
     "",
+    "",
+    "",
+    ...(showHeads ? headTotals : []),
+    demand,
+    paid,
+  ]);
+  setMoneyFormat(totalRow, moneyCols.slice(1, -1));
+  styleTotalRow(totalRow);
+  const dueRow = sheet.addRow(["", "Total dues receivable", ...blanks(closingCol - 3), totalDue, "Due"]);
+  setMoneyFormat(dueRow, [closingCol]);
+  styleTotalRow(dueRow);
+  const advRow = sheet.addRow(["", "Total advance received", ...blanks(closingCol - 3), totalAdvance, "Advance"]);
+  setMoneyFormat(advRow, [closingCol]);
+  styleTotalRow(advRow);
+  return sheet;
+}
+
+/** One flat as a whole: every owner of the year, one running balance. */
+export function addFlatStatementSheet(
+  workbook: ExcelJS.Workbook,
+  {
+    sheetName,
+    societyName,
+    yearLabel,
+    flat,
+  }: {
+    sheetName: string;
+    societyName: string;
+    yearLabel: string;
+    flat: FlatStatement;
+  },
+) {
+  const sheet = workbook.addWorksheet(sheetName);
+  sheet.columns = [
+    { width: 12 },
+    { width: 24 },
+    { width: 12 },
+    { width: 46 },
+    { width: 14 },
+    { width: 14 },
+    { width: 14 },
+    { width: 10 },
+  ];
+  addTitle(
+    sheet,
+    [
+      societyName,
+      `FLAT LEDGER - ${flat.location}`,
+      `FINANCIAL YEAR: ${yearLabel}  |  ${flatOwnersLabel(flat)}`,
+    ],
+    8,
+  );
+  addHeader(sheet, [
+    "Date",
+    "Member",
+    "Receipt No",
+    "Particulars",
+    "Demand (₹)",
+    "Paid (₹)",
+    "Balance (₹)",
+    "Due/Adv",
+  ]);
+
+  const openingRow = sheet.addRow([
+    "",
+    "",
+    "",
+    "Opening balance brought forward",
+    "",
+    "",
+    Math.abs(flat.openingDue),
+    balanceStatusLabel(flat.openingDue),
+  ]);
+  setMoneyFormat(openingRow, [7]);
+  openingRow.eachCell((c) => (c.border = thinBorder));
+
+  flat.rows.forEach((r) => {
+    const row = sheet.addRow([
+      r.date === null ? "" : formatDate(r.date),
+      r.memberName,
+      r.receiptNumber || "",
+      `${r.particulars}${r.upcoming ? " (upcoming)" : ""}`,
+      r.debit ? r.debit : "",
+      r.credit ? r.credit : "",
+      Math.abs(r.balance),
+      balanceStatusLabel(r.balance),
+    ]);
+    setMoneyFormat(row, [5, 6, 7]);
+    row.eachCell((c) => (c.border = thinBorder));
+    if (r.kind === "ownership") {
+      row.eachCell((c) => {
+        c.font = { bold: true };
+        c.fill = {
+          type: "pattern" as const,
+          pattern: "solid",
+          fgColor: { argb: "FFEDE9FE" },
+        };
+      });
+    }
+  });
+
+  const totalRow = sheet.addRow([
+    "",
+    "",
+    "",
+    "TOTAL FOR THE YEAR / CLOSING BALANCE",
+    flat.debitTotal,
+    flat.creditTotal,
+    Math.abs(flat.closingDue),
+    balanceStatusLabel(flat.closingDue),
+  ]);
+  setMoneyFormat(totalRow, [5, 6, 7]);
+  styleTotalRow(totalRow);
+
+  // Demand by purpose
+  const charged = flat.charges.filter((c) => c.demand > 0);
+  if (charged.length > 1) {
+    sheet.addRow([]);
+    charged.forEach((c) => {
+      const row = sheet.addRow(["", "", "", `Demand – ${c.name}`, c.demand]);
+      row.getCell(4).font = { bold: true };
+      setMoneyFormat(row, [5]);
+    });
+  }
+
+  // Each owner's own account
+  if (flat.owners.length > 1) {
+    sheet.addRow([]);
+    const title = sheet.addRow(["", "OWNERS (each member's own account)"]);
+    title.getCell(2).font = { bold: true };
+    addHeader(sheet, [
+      "",
+      "Member",
+      "Period",
+      "Opening",
+      "Demand (₹)",
+      "Paid (₹)",
+      "Closing (₹)",
+      "Due/Adv",
+    ]);
+    flat.owners.forEach((o) => {
+      const settle =
+        o.transferredOut && !o.transferredOut.carry && o.closingDue !== 0;
+      const row = sheet.addRow([
+        "",
+        o.member.name,
+        membershipLabel(o.member),
+        formatDueBalance(o.openingDue),
+        o.demandTotal,
+        o.netPaid,
+        Math.abs(o.closingDue),
+        `${balanceStatusLabel(o.closingDue)}${settle ? " (settle with member)" : ""}`,
+      ]);
+      setMoneyFormat(row, [5, 6, 7]);
+      row.eachCell((c) => (c.border = thinBorder));
+    });
+  }
+
+  if (flat.otherEntries.length > 0) {
+    sheet.addRow([]);
+    const note = sheet.addRow([
+      "",
+      "",
+      "",
+      "Other entries for this flat (not adjusted against dues)",
+    ]);
+    note.getCell(4).font = { bold: true };
+    flat.otherEntries.forEach(({ memberName, transaction: t }) => {
+      const row = sheet.addRow([
+        formatDate(t.date),
+        memberName,
+        t.receiptNumber || "",
+        t.transactionType === "income"
+          ? `Received – ${t.incomeType || "Income"}`
+          : `Paid – ${t.expenseType || "Expense"}`,
+        "",
+        t.transactionType === "income" ? t.amount : -t.amount,
+      ]);
+      setMoneyFormat(row, [6]);
+    });
+  }
+
+  return sheet;
+}
+
+/** One line per flat (owners of the year added together). */
+export function addFlatSummarySheet(
+  workbook: ExcelJS.Workbook,
+  {
+    societyName,
+    yearLabel,
+    flats,
+  }: {
+    societyName: string;
+    yearLabel: string;
+    flats: FlatStatement[];
+  },
+) {
+  const sheet = workbook.addWorksheet("Flat Summary");
+  const heads = (flats[0]?.charges || []).map((c) => ({
+    id: c.headId,
+    name: c.name,
+  }));
+  const showHeads = heads.length > 1;
+  const headCols = showHeads ? heads.length : 0;
+  const demandCol = 5 + headCols;
+  const paidCol = demandCol + 1;
+  const closingCol = demandCol + 2;
+  const lastCol = demandCol + 4;
+
+  sheet.columns = [
+    { width: 12 },
+    { width: 40 },
+    { width: 14 },
+    { width: 9 },
+    ...Array.from({ length: headCols }, () => ({ width: 14 })),
+    { width: 14 },
+    { width: 14 },
+    { width: 14 },
+    { width: 9 },
+    { width: 44 },
+  ];
+  addTitle(
+    sheet,
+    [societyName, "FLAT-WISE DEMAND vs COLLECTION", `FINANCIAL YEAR: ${yearLabel}`],
+    lastCol,
+  );
+  addHeader(sheet, [
+    "Flat",
+    "Owner(s)",
+    "Opening (₹)",
+    "Due/Adv",
+    ...(showHeads ? heads.map((h) => `${h.name} (₹)`) : []),
+    showHeads ? "Total Demand (₹)" : "Demand (₹)",
+    "Paid (₹)",
+    "Closing (₹)",
+    "Due/Adv",
+    "Owner balances",
+  ]);
+
+  const moneyCols = [
+    3,
+    ...Array.from({ length: headCols }, (_, i) => 5 + i),
+    demandCol,
+    paidCol,
+    closingCol,
+  ];
+  const headTotals = heads.map(() => 0);
+  let demand = 0;
+  let paid = 0;
+  let totalDue = 0;
+  let totalAdvance = 0;
+  flats.forEach((f) => {
+    demand += f.demandTotal;
+    paid += f.netPaid;
+    if (f.closingDue > 0) totalDue += f.closingDue;
+    else totalAdvance += -f.closingDue;
+    const perHead = heads.map((h, i) => {
+      const value = f.charges.find((c) => c.headId === h.id)?.demand || 0;
+      headTotals[i] += value;
+      return value;
+    });
+    const owners = f.owners
+      .map((o) => {
+        const period = membershipLabel(o.member);
+        return `${o.member.name}${period ? ` (${period})` : ""}`;
+      })
+      .join(" → ");
+    const ownerBalances =
+      f.owners.length > 1
+        ? f.owners
+            .map((o) => `${o.member.name}: ${formatDueBalance(o.closingDue)}`)
+            .join("; ")
+        : "";
+    const row = sheet.addRow([
+      f.location,
+      owners,
+      Math.abs(f.openingDue),
+      balanceStatusLabel(f.openingDue),
+      ...(showHeads ? perHead : []),
+      f.demandTotal,
+      f.netPaid,
+      Math.abs(f.closingDue),
+      balanceStatusLabel(f.closingDue),
+      ownerBalances,
+    ]);
+    setMoneyFormat(row, moneyCols);
+    row.eachCell((c) => (c.border = thinBorder));
+    row.getCell(2).alignment = { wrapText: true, vertical: "top" };
+  });
+
+  const blanks = (n: number) => Array.from({ length: n }, () => "");
+  const totalRow = sheet.addRow([
+    "",
+    `TOTAL (${flats.length} flats)`,
     "",
     "",
     ...(showHeads ? headTotals : []),
