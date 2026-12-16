@@ -3,24 +3,28 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { useParams, usePathname, useRouter } from "next/navigation";
-import { ref, get } from "firebase/database";
-import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
 import { ProtectedRoute } from "@/components/ProtectedRoute";
 import { AppShell } from "@/components/AppShell";
 import { Icon, type IconName } from "@/components/Icon";
+import { Alert, Field } from "@/components/ui";
+import { Modal } from "@/components/Modal";
+import { loadSocietyRecords, ROLE_LABELS } from "@/lib/access";
+import { saveChanges, saveErrorMessage } from "@/lib/audit";
+import { formatDate } from "@/lib/dateFormat";
+import { type YearLock, YearAccessProvider, useSocietyAccess } from "@/context/SocietyAccess";
 
 interface YearEntry {
   id: string;
   year: string;
   createdAt: number;
+  lock: YearLock | null;
 }
 
 interface YearRecord {
   year?: string;
-  societyId?: string;
-  userId?: string;
   createdAt?: number;
+  lock?: YearLock | null;
 }
 
 const SECTIONS: Array<{
@@ -32,7 +36,15 @@ const SECTIONS: Array<{
 }> = [
   { path: "", label: "Overview", icon: "overview" },
   { path: "/transactions", label: "Transactions", icon: "transactions" },
-  { path: "/cashbook", label: "Cashbook", icon: "book" },
+  {
+    path: "/cashbook",
+    label: "Cashbook",
+    icon: "book",
+    pages: [
+      { path: "/cashbook", label: "Cash book" },
+      { path: "/bank", label: "Bank reconciliation" },
+    ],
+  },
   {
     path: "/ledger",
     label: "Ledger",
@@ -51,7 +63,28 @@ const SECTIONS: Array<{
       { path: "/demands", label: "Demands & interest" },
     ],
   },
-  { path: "/members", label: "Members", icon: "users" },
+  {
+    path: "/members",
+    label: "Members",
+    icon: "users",
+    pages: [
+      { path: "/members", label: "Members" },
+      { path: "/registers", label: "Registers" },
+    ],
+  },
+  {
+    path: "/accounts",
+    label: "Accounts",
+    icon: "wallet",
+    pages: [
+      { path: "/accounts", label: "Final accounts" },
+      { path: "/funds", label: "Funds & FDs" },
+      { path: "/adjustments", label: "Adjustments" },
+      { path: "/vendors", label: "Vendors & TDS" },
+      { path: "/budget", label: "Budget" },
+      { path: "/setup", label: "Heads setup" },
+    ],
+  },
   { path: "/reports", label: "Reports", icon: "chart" },
 ];
 
@@ -73,8 +106,15 @@ export default function YearLayout({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
   const { user } = useAuth();
-  const [societyName, setSocietyName] = useState("");
-  const [years, setYears] = useState<YearEntry[]>([]);
+  const access = useSocietyAccess(societyId);
+  const ownerId = access.ownerId;
+  const societyName = (access.society?.name as string | undefined) || "";
+  const [years, setYears] = useState<YearEntry[] | null>(null);
+  const [yearsVersion, setYearsVersion] = useState(0);
+  const [lockBusy, setLockBusy] = useState(false);
+  const [lockError, setLockError] = useState("");
+  const [lockDialog, setLockDialog] = useState<"lock" | "unlock" | null>(null);
+  const [lockNote, setLockNote] = useState("");
   const tabsRef = useRef<HTMLElement>(null);
   const [moreTabs, setMoreTabs] = useState(false);
 
@@ -106,49 +146,102 @@ export default function YearLayout({ children }: { children: ReactNode }) {
   }, [pathname, user, updateTabsFade]);
 
   useEffect(() => {
-    if (!user || !societyId) return;
+    if (!ownerId || !societyId) return;
     let cancelled = false;
-    (async () => {
-      try {
-        const societySnap = await get(ref(db, `societies/${societyId}`));
-        if (!cancelled && societySnap.exists()) {
-          setSocietyName((societySnap.val() as { name?: string }).name || "");
-        }
-        const yearsSnap = await get(ref(db, "financialYears"));
-        const list: YearEntry[] = [];
-        if (yearsSnap.exists()) {
-          Object.entries(yearsSnap.val() as Record<string, YearRecord>).forEach(
-            ([key, value]) => {
-              if (value.societyId === societyId && value.userId === user.uid) {
-                list.push({
-                  id: key,
-                  year: value.year || "",
-                  createdAt: value.createdAt || 0,
-                });
-              }
-            },
-          );
-        }
+    loadSocietyRecords<YearRecord>("financialYears", societyId, ownerId)
+      .then((records) => {
+        if (cancelled) return;
+        const list: YearEntry[] = records.map((value) => ({
+          id: value.id,
+          year: value.year || "",
+          createdAt: value.createdAt || 0,
+          lock: value.lock || null,
+        }));
         list.sort((a, b) => b.year.localeCompare(a.year));
-        if (!cancelled) setYears(list);
-      } catch (error) {
-        console.error("Error loading financial year:", error);
-      }
-    })();
+        setYears(list);
+      })
+      .catch((error) => {
+        console.error("Error loading financial years:", error);
+        if (!cancelled) setYears([]);
+      });
     return () => {
       cancelled = true;
     };
-  }, [user, societyId, yearId]);
+  }, [ownerId, societyId, yearsVersion]);
+
+  const accessReload = access.reload;
+  const reloadAccess = useCallback(() => {
+    accessReload();
+    setYearsVersion((v) => v + 1);
+  }, [accessReload]);
 
   const base = `/society/${societyId}/year/${yearId}`;
   const section = pathname.startsWith(base) ? pathname.slice(base.length) : "";
   const activeSection = sectionOf(section);
-  const current = years.find((y) => y.id === yearId);
+  const yearList = years || [];
+  const current = yearList.find((y) => y.id === yearId);
   const yearLabel = current ? `FY ${current.year}` : "Financial year";
+  const lock = current?.lock || null;
+  const ready = !access.loading && years !== null;
+  const yearAccess = {
+    ready,
+    ownerId,
+    role: access.role,
+    canEdit: ready && access.canEdit && !lock,
+    canEditSociety: ready && access.canEdit,
+    canManage: ready && access.canManage,
+    lock,
+    societyName,
+    yearLabel: current?.year || "",
+    reload: reloadAccess,
+  };
 
   const switchYear = (id: string) => {
     if (id && id !== yearId) {
       router.push(`/society/${societyId}/year/${id}${section}`);
+    }
+  };
+
+  const openLock = (mode: "lock" | "unlock") => {
+    setLockNote("");
+    setLockError("");
+    setLockDialog(mode);
+  };
+
+  const saveLock = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !lockDialog) return;
+    const locking = lockDialog === "lock";
+    const note = lockNote.trim();
+    if (!locking && !note) {
+      setLockError("Please give a reason for unlocking.");
+      return;
+    }
+    setLockBusy(true);
+    setLockError("");
+    try {
+      const value: YearLock | null = locking
+        ? { lockedAt: Date.now(), lockedBy: user.uid, lockedByEmail: user.email || "", note }
+        : null;
+      await saveChanges(
+        { [`financialYears/${yearId}/lock`]: value },
+        {
+          societyId,
+          yearId,
+          action: locking ? "lock" : "unlock",
+          entity: "year",
+          entityId: yearId,
+          summary: `${locking ? "Locked" : "Unlocked"} ${yearLabel}${note ? ` – ${note}` : ""}`,
+          before: lock,
+          after: value,
+        },
+      );
+      setLockDialog(null);
+      reloadAccess();
+    } catch (error) {
+      setLockError(saveErrorMessage(error));
+    } finally {
+      setLockBusy(false);
     }
   };
 
@@ -198,7 +291,7 @@ export default function YearLayout({ children }: { children: ReactNode }) {
                   );
                 })}
               </nav>
-              {years.length > 1 && (
+              {yearList.length > 1 && (
                 <label className="hidden shrink-0 items-center gap-2 py-2 text-sm text-slate-500 sm:flex">
                   <span className="sr-only sm:not-sr-only">Year</span>
                   <select
@@ -207,7 +300,7 @@ export default function YearLayout({ children }: { children: ReactNode }) {
                     className="input h-9 min-h-0 w-auto py-1 pr-8 text-sm font-semibold"
                     aria-label="Switch financial year"
                   >
-                    {years.map((y) => (
+                    {yearList.map((y) => (
                       <option key={y.id} value={y.id}>
                         FY {y.year}
                       </option>
@@ -242,7 +335,7 @@ export default function YearLayout({ children }: { children: ReactNode }) {
                 </nav>
               </div>
             )}
-            {years.length > 1 && (
+            {yearList.length > 1 && (
               <div className="border-t border-slate-100 px-4 py-2 sm:hidden">
                 <select
                   value={yearId}
@@ -250,7 +343,7 @@ export default function YearLayout({ children }: { children: ReactNode }) {
                   className="input h-9 min-h-0 py-1 text-sm font-semibold"
                   aria-label="Switch financial year"
                 >
-                  {years.map((y) => (
+                  {yearList.map((y) => (
                     <option key={y.id} value={y.id}>
                       FY {y.year}
                     </option>
@@ -261,8 +354,101 @@ export default function YearLayout({ children }: { children: ReactNode }) {
           </div>
         }
       >
-        {children}
+        <YearAccessProvider value={yearAccess}>
+          {ready && (lock || access.role === "viewer") && (
+            <div className="no-print mx-auto max-w-6xl px-4 pt-4 sm:px-6">
+              {lock ? (
+                <Alert
+                  tone="info"
+                  title={`${yearLabel} is locked`}
+                  action={
+                    access.canManage ? (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={lockBusy}
+                        onClick={() => openLock("unlock")}
+                      >
+                        <Icon name="key" /> Unlock
+                      </button>
+                    ) : undefined
+                  }
+                >
+                  Locked on {formatDate(lock.lockedAt)}
+                  {lock.lockedByEmail ? ` by ${lock.lockedByEmail}` : ""}
+                  {lock.note ? ` – ${lock.note}` : ""}. Its entries can be viewed, printed and downloaded,
+                  but not changed.
+                </Alert>
+              ) : access.role === "viewer" ? (
+                <Alert tone="info" title={`${ROLE_LABELS.viewer} access`}>
+                  You can see, print and download everything in this society, but not change it.
+                </Alert>
+              ) : null}
+            </div>
+          )}
+          {ready && !access.role ? (
+            <div className="mx-auto max-w-6xl px-4 py-10 sm:px-6">
+              <Alert tone="warning" title="No access">
+                {access.error ||
+                  "This society hasn't been shared with you. Ask its owner to share it with your email address."}
+              </Alert>
+            </div>
+          ) : (
+            children
+          )}
+          {ready && access.canManage && !lock && current && (
+            <YearLockButton busy={lockBusy} onLock={() => openLock("lock")} />
+          )}
+          <Modal
+            isOpen={lockDialog !== null}
+            onClose={() => setLockDialog(null)}
+            title={lockDialog === "lock" ? `Lock ${yearLabel}?` : `Unlock ${yearLabel}?`}
+            description={
+              lockDialog === "lock"
+                ? "Nobody can add, change or delete this year's entries, demands or opening balances until it is unlocked. Do this after the accounts are audited. Bank clearing dates can still be marked."
+                : "Entries can be changed again. The unlock and its reason are kept in the activity log."
+            }
+          >
+            <form onSubmit={saveLock} className="space-y-4">
+              <Field
+                label={lockDialog === "lock" ? "Note (optional)" : "Reason"}
+                htmlFor="lock-note"
+                required={lockDialog === "unlock"}
+                hint={lockDialog === "lock" ? "e.g. Audited by M/s ABC & Co. on 15/07/2026" : undefined}
+                error={lockError || undefined}
+              >
+                <input
+                  id="lock-note"
+                  className="input"
+                  value={lockNote}
+                  onChange={(e) => setLockNote(e.target.value)}
+                  maxLength={200}
+                />
+              </Field>
+              <div className="flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end">
+                <button type="button" className="btn btn-secondary" onClick={() => setLockDialog(null)}>
+                  Cancel
+                </button>
+                <button type="submit" className="btn btn-primary" disabled={lockBusy}>
+                  <Icon name="key" /> {lockBusy ? "Saving…" : lockDialog === "lock" ? "Lock year" : "Unlock year"}
+                </button>
+              </div>
+            </form>
+          </Modal>
+        </YearAccessProvider>
       </AppShell>
     </ProtectedRoute>
+  );
+}
+
+/** Small "Lock year" link at the foot of every page of an unlocked year (owner only). */
+function YearLockButton({ busy, onLock }: { busy: boolean; onLock: () => void }) {
+  return (
+    <div className="no-print mx-auto max-w-6xl px-4 pb-8 sm:px-6">
+      <button type="button" className="link text-sm" disabled={busy} onClick={onLock}>
+        <Icon name="key" className="mr-1 inline h-4 w-4" />
+        Lock this year after the audit
+      </button>
+    </div>
   );
 }

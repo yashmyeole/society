@@ -3,9 +3,12 @@
 import { useState, useEffect } from "react";
 import Link from "next/link";
 import { useRouter, useParams } from "next/navigation";
-import { ref, get, push, set, remove, update } from "firebase/database";
+import { ref, get } from "firebase/database";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
+import { useSocietyAccess } from "@/context/SocietyAccess";
+import { ROLE_LABELS, loadSocietyRecords } from "@/lib/access";
+import { newKey, saveChanges, saveErrorMessage, under } from "@/lib/audit";
 import { Modal } from "@/components/Modal";
 import { ProtectedRoute } from "@/components/ProtectedRoute";
 import { AppShell } from "@/components/AppShell";
@@ -25,6 +28,7 @@ interface FinancialYear {
   id: string;
   year: string;
   createdAt: number;
+  locked: boolean;
 }
 
 type Society = SocietyProfile & { id: string };
@@ -62,13 +66,6 @@ const DETAIL_GROUPS: Array<{
     ],
   },
 ];
-
-interface FinancialYearRecord {
-  year: string;
-  societyId: string;
-  userId: string;
-  createdAt?: number;
-}
 
 export default function SocietyPage() {
   const params = useParams();
@@ -111,24 +108,39 @@ export default function SocietyPage() {
     setDetailsError("");
     try {
       const values: Record<string, string> = {};
-      SOCIETY_PROFILE_FIELDS.forEach((key) => (values[key] = clean[key]));
-      await update(ref(db, `societies/${societyId}`), values);
+      const before: Record<string, string> = {};
+      SOCIETY_PROFILE_FIELDS.forEach((key) => {
+        values[key] = clean[key];
+        before[key] = society ? society[key] : "";
+      });
+      await saveChanges(under(`societies/${societyId}`, values), {
+        societyId,
+        action: "update",
+        entity: "society",
+        entityId: societyId,
+        summary: `Changed society details of ${clean.name}`,
+        before,
+        after: values,
+      });
       setSociety((prev) => (prev ? { ...prev, ...clean } : prev));
       setDetailsOpen(false);
     } catch (error) {
       console.error("Error saving society details:", error);
-      setDetailsError("Couldn't save the details. Please try again.");
+      setDetailsError(saveErrorMessage(error));
     } finally {
       setSavingDetails(false);
     }
   };
 
+  const access = useSocietyAccess(societyId);
+  const ownerId = access.ownerId;
+
   useEffect(() => {
     fetchSocietyAndYears();
-  }, [user, societyId]);
+  }, [ownerId, societyId]);
 
   const fetchSocietyAndYears = async () => {
-    if (!user || !societyId) return;
+    if (!ownerId || !societyId) return;
 
     try {
       setLoading(true);
@@ -144,31 +156,19 @@ export default function SocietyPage() {
       }
 
       // Fetch financial years
-      const yearsRef = ref(db, "financialYears");
-      const yearsSnapshot = await get(yearsRef);
-      if (yearsSnapshot.exists()) {
-        const allYears = yearsSnapshot.val();
-        const userYears: FinancialYear[] = [];
-
-        Object.entries(allYears).forEach(([key, value]) => {
-          const yearValue = value as FinancialYearRecord;
-          if (
-            yearValue.societyId === societyId &&
-            yearValue.userId === user.uid
-          ) {
-            userYears.push({
-              id: key,
-              year: yearValue.year,
-              createdAt: yearValue.createdAt || Date.now(),
-            });
-          }
-        });
-
-        userYears.sort((a, b) => b.year.localeCompare(a.year));
-        setYears(userYears);
-      } else {
-        setYears([]);
-      }
+      const records = await loadSocietyRecords<{ year?: string; createdAt?: number; lock?: unknown }>(
+        "financialYears",
+        societyId,
+        ownerId,
+      );
+      const userYears: FinancialYear[] = records.map((y) => ({
+        id: y.id,
+        year: y.year || "",
+        createdAt: y.createdAt || Date.now(),
+        locked: !!y.lock,
+      }));
+      userYears.sort((a, b) => b.year.localeCompare(a.year));
+      setYears(userYears);
     } catch (error) {
       console.error("Error fetching data:", error);
     } finally {
@@ -183,26 +183,32 @@ export default function SocietyPage() {
     setSubmitting(true);
     setAddError("");
     try {
-      const yearsRef = ref(db, "financialYears");
-      const newYearRef = push(yearsRef);
-
-      await set(newYearRef, {
+      const id = newKey("financialYears");
+      const record = {
         year,
         societyId,
-        userId: user.uid,
+        userId: ownerId || user.uid,
         createdAt: Date.now(),
-      });
+      };
+      await saveChanges(
+        { [`financialYears/${id}`]: record },
+        {
+          societyId,
+          yearId: id,
+          action: "create",
+          entity: "year",
+          entityId: id,
+          summary: `Added financial year ${year}`,
+          after: record,
+        },
+      );
 
       setYear("");
       setIsModalOpen(false);
-      if (newYearRef.key) {
-        router.push(`/society/${societyId}/year/${newYearRef.key}`);
-      } else {
-        fetchSocietyAndYears();
-      }
+      router.push(`/society/${societyId}/year/${id}`);
     } catch (error) {
       console.error("Error adding year:", error);
-      setAddError("Couldn't add the financial year. Please try again.");
+      setAddError(saveErrorMessage(error));
     } finally {
       setSubmitting(false);
     }
@@ -218,14 +224,24 @@ export default function SocietyPage() {
     if (!user || !yearToDelete) return;
     setDeleting(true);
     try {
-      const yearRef = ref(db, `financialYears/${yearToDelete.id}`);
-      await remove(yearRef);
+      await saveChanges(
+        { [`financialYears/${yearToDelete.id}`]: null },
+        {
+          societyId,
+          yearId: yearToDelete.id,
+          action: "delete",
+          entity: "year",
+          entityId: yearToDelete.id,
+          summary: `Deleted financial year ${yearToDelete.year}`,
+          before: { year: yearToDelete.year },
+        },
+      );
       setIsDeleteConfirmOpen(false);
       setYearToDelete(null);
       fetchSocietyAndYears();
     } catch (error) {
       console.error("Error deleting year:", error);
-      setDeleteError("Couldn't delete the financial year. Please try again.");
+      setDeleteError(saveErrorMessage(error));
     } finally {
       setDeleting(false);
     }
@@ -276,11 +292,16 @@ export default function SocietyPage() {
               "Each financial year (April to March) keeps its own accounts."
             }
             actions={
-              years.length > 0 && (
-                <button onClick={openAddYear} className="btn btn-primary">
-                  <Icon name="plus" /> Add financial year
-                </button>
-              )
+              <>
+                <Link href={`/society/${societyId}/activity`} className="btn btn-secondary">
+                  <Icon name="clock" /> Activity
+                </Link>
+                {years.length > 0 && access.canManage && (
+                  <button onClick={openAddYear} className="btn btn-primary">
+                    <Icon name="plus" /> Add financial year
+                  </button>
+                )}
+              </>
             }
           />
 
@@ -293,9 +314,13 @@ export default function SocietyPage() {
                     Printed on bills and receipts.
                   </p>
                 </div>
-                <button type="button" onClick={openDetails} className="btn btn-secondary btn-sm self-start">
-                  <Icon name="edit" /> Edit details
-                </button>
+                {access.canManage ? (
+                  <button type="button" onClick={openDetails} className="btn btn-secondary btn-sm self-start">
+                    <Icon name="edit" /> Edit details
+                  </button>
+                ) : (
+                  access.role && <span className="badge badge-blue self-start">{ROLE_LABELS[access.role]}</span>
+                )}
               </div>
               <dl className="mt-4 grid grid-cols-1 gap-x-6 gap-y-2 text-sm sm:grid-cols-2 lg:grid-cols-4">
                 {[
@@ -335,9 +360,11 @@ export default function SocietyPage() {
                 title="Add your first financial year"
                 description="A financial year runs from 1 April to 31 March. All entries, members' dues and reports are kept per year."
                 action={
-                  <button onClick={openAddYear} className="btn btn-primary">
-                    <Icon name="plus" /> Add financial year
-                  </button>
+                  access.canManage ? (
+                    <button onClick={openAddYear} className="btn btn-primary">
+                      <Icon name="plus" /> Add financial year
+                    </button>
+                  ) : undefined
                 }
               />
             </div>
@@ -367,14 +394,21 @@ export default function SocietyPage() {
                           </span>
                         </span>
                       </Link>
-                      <button
-                        onClick={() => confirmDelete(fy.id, fy.year)}
-                        className="btn btn-danger-ghost btn-icon btn-sm"
-                        aria-label={`Delete FY ${fy.year}`}
-                        title="Delete financial year"
-                      >
-                        <Icon name="trash" />
-                      </button>
+                      {fy.locked && (
+                        <span className="badge badge-slate shrink-0" title="Locked after audit">
+                          <Icon name="key" className="h-3 w-3" /> Locked
+                        </span>
+                      )}
+                      {access.canManage && !fy.locked && (
+                        <button
+                          onClick={() => confirmDelete(fy.id, fy.year)}
+                          className="btn btn-danger-ghost btn-icon btn-sm"
+                          aria-label={`Delete FY ${fy.year}`}
+                          title="Delete financial year"
+                        >
+                          <Icon name="trash" />
+                        </button>
+                      )}
                     </div>
                     <div className="grid grid-cols-2 gap-1 border-t border-slate-100 p-2">
                       {quickLinks.map((q) => (

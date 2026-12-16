@@ -5,7 +5,9 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { ref, get } from "firebase/database";
 import { db } from "@/lib/firebase";
-import { useAuth } from "@/context/AuthContext";
+import { useYearAccess } from "@/context/SocietyAccess";
+import { loadSocietyRecords, loadYearTransactions } from "@/lib/access";
+import { activeEntries } from "@/lib/entries";
 import { formatDate } from "@/lib/dateFormat";
 import { formatMoney } from "@/lib/format";
 import {
@@ -119,7 +121,7 @@ export default function YearOverviewPage() {
   const societyId = params.id as string;
   const yearId = params.yearId as string;
   const base = `/society/${societyId}/year/${yearId}`;
-  const { user } = useAuth();
+  const { ownerId } = useYearAccess();
 
   const [loading, setLoading] = useState(true);
   const [year, setYear] = useState<YearRecord | null>(null);
@@ -130,57 +132,39 @@ export default function YearOverviewPage() {
   );
 
   useEffect(() => {
-    if (!user || !societyId || !yearId) return;
+    if (!ownerId || !societyId || !yearId) return;
     let cancelled = false;
     (async () => {
       try {
         setLoading(true);
-        const [yearSnap, membersSnap, transSnap] = await Promise.all([
+        const [yearSnap, memberRecords, records] = await Promise.all([
           get(ref(db, `financialYears/${yearId}`)),
-          get(ref(db, "members")),
-          get(ref(db, "transactions")),
+          loadSocietyRecords<MemberRecord>("members", societyId, ownerId),
+          loadYearTransactions<Omit<OverviewTransaction, "id">>([yearId], ownerId),
         ]);
         if (cancelled) return;
 
         setYear(yearSnap.exists() ? (yearSnap.val() as YearRecord) : null);
 
-        const memberList: DuesMember[] = [];
-        if (membersSnap.exists()) {
-          Object.entries(
-            membersSnap.val() as Record<string, MemberRecord>,
-          ).forEach(([id, m]) => {
-            if (m.societyId === societyId && m.userId === user.uid) {
-              memberList.push({
-                id,
-                name: m.name || "",
-                wing: m.wing || "",
-                flatNumber: m.flatNumber || "",
-                joinDate: m.joinDate ?? null,
-                exitDate: m.exitDate ?? null,
-                previousMemberId: m.previousMemberId ?? null,
-                nextMemberId: m.nextMemberId ?? null,
-                transferBalance: m.transferBalance ?? null,
-              });
-            }
-          });
-        }
-        setMembers(memberList);
+        setMembers(
+          memberRecords.map((m) => ({
+            id: m.id,
+            name: m.name || "",
+            wing: m.wing || "",
+            flatNumber: m.flatNumber || "",
+            joinDate: m.joinDate ?? null,
+            exitDate: m.exitDate ?? null,
+            previousMemberId: m.previousMemberId ?? null,
+            nextMemberId: m.nextMemberId ?? null,
+            transferBalance: m.transferBalance ?? null,
+          })),
+        );
 
-        const list: OverviewTransaction[] = [];
-        if (transSnap.exists()) {
-          Object.entries(
-            transSnap.val() as Record<string, Omit<OverviewTransaction, "id">>,
-          ).forEach(([id, t]) => {
-            if (t.yearId === yearId && t.userId === user.uid) {
-              list.push({
-                ...t,
-                id,
-                amount: Number(t.amount) || 0,
-                date: t.date || 0,
-              });
-            }
-          });
-        }
+        const list: OverviewTransaction[] = activeEntries(records).map((t) => ({
+          ...t,
+          amount: Number(t.amount) || 0,
+          date: t.date || 0,
+        }));
         list.sort((a, b) => a.date - b.date);
         setTransactions(list);
 
@@ -210,7 +194,7 @@ export default function YearOverviewPage() {
     return () => {
       cancelled = true;
     };
-  }, [user, societyId, yearId]);
+  }, [ownerId, societyId, yearId]);
 
   const yearLabel = year?.year || "";
   const demands = useMemo(() => normaliseDemands(year), [year]);

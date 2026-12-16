@@ -2,8 +2,8 @@
 
 import { useMemo, useState } from "react";
 import Link from "next/link";
-import { ref, update } from "firebase/database";
-import { db } from "@/lib/firebase";
+import { useYearAccess } from "@/context/SocietyAccess";
+import { saveChanges, saveErrorMessage } from "@/lib/audit";
 import { DatePicker } from "@/components/DatePicker";
 import { Icon } from "@/components/Icon";
 import { Alert, Badge, Field, Section, Spinner } from "@/components/ui";
@@ -53,6 +53,7 @@ export function InterestSettingsCard({
   yearId: string;
 }) {
   const data = useYearData(societyId, yearId);
+  const { canEdit } = useYearAccess();
   const saved = data.interest;
   const [form, setForm] = useState<FormState>(() => toForm(saved));
   const [editing, setEditing] = useState(false);
@@ -117,17 +118,29 @@ export function InterestSettingsCard({
     setSaving(true);
     setMessage(null);
     try {
-      await update(ref(db, `financialYears/${yearId}`), {
-        interest: settings
-          ? {
-              rate: settings.rate,
-              graceDays: settings.graceDays,
-              fromDate: settings.fromDate,
-              applyTo: settings.applyTo,
-              resolution: settings.resolution,
-            }
-          : null,
-      });
+      const value = settings
+        ? {
+            rate: settings.rate,
+            graceDays: settings.graceDays,
+            fromDate: settings.fromDate,
+            applyTo: settings.applyTo,
+            resolution: settings.resolution,
+          }
+        : null;
+      await saveChanges(
+        { [`financialYears/${yearId}/interest`]: value },
+        {
+          societyId,
+          yearId,
+          action: "update",
+          entity: "interest",
+          summary: value && value.rate > 0
+            ? `Interest on late payment set to ${value.rate}% a year, ${value.graceDays} days to pay`
+            : "Interest on late payment turned off",
+          before: data.year?.interest || null,
+          after: value,
+        },
+      );
       setEditing(false);
       data.reload();
       setMessage({
@@ -138,7 +151,7 @@ export function InterestSettingsCard({
       });
     } catch (e) {
       console.error("Error saving interest settings:", e);
-      setMessage({ tone: "danger", text: "Couldn't save. Please try again." });
+      setMessage({ tone: "danger", text: saveErrorMessage(e) });
     } finally {
       setSaving(false);
     }
@@ -163,7 +176,7 @@ export function InterestSettingsCard({
         }
         description="Simple interest on dues not paid in time, at the rate fixed by your general body. Interest is never charged on interest."
         actions={
-          !editing && !data.loading ? (
+          !editing && !data.loading && canEdit ? (
             <button
               type="button"
               className="btn btn-secondary btn-sm"

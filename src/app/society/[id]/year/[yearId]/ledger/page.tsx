@@ -3,10 +3,13 @@
 import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { ref, get, set, update } from "firebase/database";
+import { ref, get } from "firebase/database";
 import ExcelJS from "exceljs";
 import { db } from "@/lib/firebase";
-import { useAuth } from "@/context/AuthContext";
+import { useYearAccess } from "@/context/SocietyAccess";
+import { loadSocietyRecords, loadYearTransactions } from "@/lib/access";
+import { saveChanges, saveErrorMessage } from "@/lib/audit";
+import { activeEntries } from "@/lib/entries";
 import { SearchableSelect } from "@/components/SearchableSelect";
 import {
   Alert,
@@ -203,14 +206,14 @@ export default function LedgerPage() {
   const [tempOpeningBalance, setTempOpeningBalance] = useState<string>("");
 
   const resultsRef = useRef<HTMLDivElement>(null);
-  const { user } = useAuth();
+  const { ownerId, canEdit } = useYearAccess();
 
   useEffect(() => {
     fetchData();
-  }, [user, societyId, yearId]);
+  }, [ownerId, societyId, yearId]);
 
   const fetchData = async () => {
-    if (!user || !societyId || !yearId) return;
+    if (!ownerId || !societyId || !yearId) return;
 
     try {
       setLoading(true);
@@ -226,78 +229,44 @@ export default function LedgerPage() {
       }
 
       // Members (including former members of transferred flats)
-      const membersSnapshot = await get(ref(db, "members"));
-      const membersData: DuesMember[] = [];
-      if (membersSnapshot.exists()) {
-        const allMembers = membersSnapshot.val() as Record<
-          string,
-          MemberRecord
-        >;
-        Object.entries(allMembers).forEach(([key, value]) => {
-          if (value.societyId === societyId && value.userId === user.uid) {
-            membersData.push({
-              id: key,
-              name: value.name || "",
-              wing: value.wing || "",
-              flatNumber: value.flatNumber || "",
-              joinDate: value.joinDate ?? null,
-              exitDate: value.exitDate ?? null,
-              previousMemberId: value.previousMemberId ?? null,
-              nextMemberId: value.nextMemberId ?? null,
-              transferBalance: value.transferBalance ?? null,
-            });
-          }
-        });
-      }
+      const memberRecords = await loadSocietyRecords<MemberRecord>("members", societyId, ownerId);
+      const membersData: DuesMember[] = memberRecords.map((value) => ({
+        id: value.id,
+        name: value.name || "",
+        wing: value.wing || "",
+        flatNumber: value.flatNumber || "",
+        joinDate: value.joinDate ?? null,
+        exitDate: value.exitDate ?? null,
+        previousMemberId: value.previousMemberId ?? null,
+        nextMemberId: value.nextMemberId ?? null,
+        transferBalance: value.transferBalance ?? null,
+      }));
       setMembers(orderMembersByFlat(membersData));
 
-      // Transactions of this society (all years; previous year is needed to
-      // carry closing balances forward)
-      const transSnapshot = await get(ref(db, "transactions"));
-      const transData: LedgerTransaction[] = [];
-      if (transSnapshot.exists()) {
-        const allTransactions = transSnapshot.val() as Record<
-          string,
-          Omit<LedgerTransaction, "id">
-        >;
-        Object.entries(allTransactions).forEach(([key, value]) => {
-          if (
-            value.userId === user.uid &&
-            (value.societyId === societyId || value.yearId === yearId)
-          ) {
-            transData.push({
-              ...value,
-              id: key,
-              memberName: value.memberName || "",
-              amount: Number(value.amount) || 0,
-              date: value.date || Date.now(),
-            });
-          }
-        });
-      }
-      transData.sort((a, b) => a.date - b.date);
-      setSocietyTransactions(transData);
-
       // Other financial years of this society (for carry forward)
+      let years: FinancialYearEntry[] = [];
       try {
-        const yearsSnapshot = await get(ref(db, "financialYears"));
-        const years: FinancialYearEntry[] = [];
-        if (yearsSnapshot.exists()) {
-          const allYears = yearsSnapshot.val() as Record<
-            string,
-            FinancialYearRecord
-          >;
-          Object.entries(allYears).forEach(([key, value]) => {
-            if (value.societyId === societyId && value.userId === user.uid) {
-              years.push({ ...value, id: key });
-            }
-          });
-        }
-        setSocietyYears(years);
+        years = await loadSocietyRecords<FinancialYearRecord>("financialYears", societyId, ownerId);
       } catch (error) {
         console.error("Error fetching financial years:", error);
-        setSocietyYears([]);
       }
+      setSocietyYears(years);
+
+      // Entries of this year and the one before it (to carry closing
+      // balances forward); cancelled receipts don't count.
+      const current = years.find((y) => y.id === yearId);
+      const previous = current ? findPreviousYear(years, current) : undefined;
+      const records = activeEntries(
+        await loadYearTransactions<Omit<LedgerTransaction, "id">>([yearId, previous?.id], ownerId),
+      );
+      const transData: LedgerTransaction[] = records.map((value) => ({
+        ...value,
+        memberName: value.memberName || "",
+        amount: Number(value.amount) || 0,
+        date: value.date || Date.now(),
+      }));
+      transData.sort((a, b) => a.date - b.date);
+      setSocietyTransactions(transData);
 
       // Legacy per-name opening balances (old storage location)
       try {
@@ -626,11 +595,23 @@ export default function LedgerPage() {
       current?.openingDue === openingDue ? (current?.openingInterest ?? null) : null;
     setSaving(true);
     try {
-      // update() keeps other fields of the record (e.g. an old per-member
-      // maintenance rate that the legacy setting still uses).
-      await update(
-        ref(db, `financialYears/${yearId}/memberDues/${selectedMember.id}`),
-        { openingDue, openingInterest },
+      // Only these two fields change: other fields of the record (e.g. an
+      // old per-member maintenance rate the legacy setting uses) stay.
+      const base = `financialYears/${yearId}/memberDues/${selectedMember.id}`;
+      await saveChanges(
+        { [`${base}/openingDue`]: openingDue, [`${base}/openingInterest`]: openingInterest },
+        {
+          societyId,
+          yearId,
+          action: "update",
+          entity: "opening",
+          entityId: selectedMember.id,
+          summary: `Opening balance of ${selectedMember.name}: ${
+            openingDue < 0 ? `advance ${formatMoney(-openingDue)}` : `arrears ${formatMoney(openingDue)}`
+          }`,
+          before: { openingDue: current?.openingDue ?? null, openingInterest: current?.openingInterest ?? null },
+          after: { openingDue, openingInterest },
+        },
       );
       setYear((prev) =>
         prev
@@ -650,7 +631,7 @@ export default function LedgerPage() {
       setEditingDues(false);
     } catch (error) {
       console.error("Error saving member dues:", error);
-      alert("Error saving opening balance");
+      alert(saveErrorMessage(error));
     } finally {
       setSaving(false);
     }
@@ -666,9 +647,16 @@ export default function LedgerPage() {
     const key = encodeDbKey(selectedOtherName);
     setSaving(true);
     try {
-      await set(
-        ref(db, `financialYears/${yearId}/personOpeningBalances/${key}`),
-        value,
+      await saveChanges(
+        { [`financialYears/${yearId}/personOpeningBalances/${key}`]: value },
+        {
+          societyId,
+          yearId,
+          action: "update",
+          entity: "opening",
+          summary: `Opening balance of ${selectedOtherName}: ${formatMoney(value)}`,
+          after: { [selectedOtherName]: value },
+        },
       );
       setYear((prev) =>
         prev
@@ -684,7 +672,7 @@ export default function LedgerPage() {
       setEditingOpeningBalance(false);
     } catch (error) {
       console.error("Error saving opening balance:", error);
-      alert("Error saving opening balance");
+      alert(saveErrorMessage(error));
     } finally {
       setSaving(false);
     }
@@ -747,7 +735,17 @@ export default function LedgerPage() {
 
     setSaving(true);
     try {
-      await update(ref(db, `financialYears/${yearId}/memberDues`), updates);
+      const paths: Record<string, number | null> = {};
+      Object.entries(updates).forEach(([path, value]) => {
+        paths[`financialYears/${yearId}/memberDues/${path}`] = value;
+      });
+      await saveChanges(paths, {
+        societyId,
+        yearId,
+        action: "update",
+        entity: "opening",
+        summary: `Opening balances of ${count} members brought forward from FY ${previousYear.year}: arrears ${formatMoney(arrears)}, advance ${formatMoney(advance)}`,
+      });
       setYear((prev) => {
         if (!prev) return prev;
         const nextDues = { ...(prev.memberDues || {}) };
@@ -760,7 +758,7 @@ export default function LedgerPage() {
       alert("Opening balances brought forward.");
     } catch (error) {
       console.error("Error carrying balances forward:", error);
-      alert("Error carrying balances forward");
+      alert(saveErrorMessage(error));
     } finally {
       setSaving(false);
     }
@@ -1950,14 +1948,16 @@ export default function LedgerPage() {
                       </Link>
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={startEditDues}
-                    className="btn btn-secondary btn-sm self-start"
-                  >
-                    <Icon name="edit" />
-                    Edit
-                  </button>
+                  {canEdit && (
+                    <button
+                      type="button"
+                      onClick={startEditDues}
+                      className="btn btn-secondary btn-sm self-start"
+                    >
+                      <Icon name="edit" />
+                      Edit
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -2012,19 +2012,21 @@ export default function LedgerPage() {
                       {formatMoney(otherOpeningBalance(selectedOtherName))}
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setTempOpeningBalance(
-                        String(otherOpeningBalance(selectedOtherName)),
-                      );
-                      setEditingOpeningBalance(true);
-                    }}
-                    className="btn btn-secondary btn-sm self-start"
-                  >
-                    <Icon name="edit" />
-                    Edit
-                  </button>
+                  {canEdit && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTempOpeningBalance(
+                          String(otherOpeningBalance(selectedOtherName)),
+                        );
+                        setEditingOpeningBalance(true);
+                      }}
+                      className="btn btn-secondary btn-sm self-start"
+                    >
+                      <Icon name="edit" />
+                      Edit
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -2396,7 +2398,7 @@ export default function LedgerPage() {
               advance.
             </p>
 
-            {previousYear && (
+            {previousYear && canEdit && (
               <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                 <p className="text-sm text-slate-600">
                   Bring each member&apos;s closing balance of FY{" "}

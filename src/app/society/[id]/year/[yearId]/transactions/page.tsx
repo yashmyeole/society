@@ -3,9 +3,13 @@
 import { useState, useEffect, useMemo, useRef } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { ref, get, push, set } from "firebase/database";
+import { ref, get } from "firebase/database";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
+import { useYearAccess } from "@/context/SocietyAccess";
+import { loadSocietyRecords, loadYearTransactions } from "@/lib/access";
+import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
+import { describeEntry } from "@/lib/entries";
 import { Modal } from "@/components/Modal";
 import { DatePicker } from "@/components/DatePicker";
 import { SearchableSelect } from "@/components/SearchableSelect";
@@ -112,6 +116,13 @@ const entryHead = (t: Transaction) =>
 
 const footerClass = "flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end";
 
+/** The stored record (no id, nothing undefined). */
+function recordOf(t: Transaction): Omit<Transaction, "id"> {
+  const { id: _id, ...rest } = t;
+  void _id;
+  return rest;
+}
+
 function EntryIcon({ income, size = "md" }: { income: boolean; size?: "sm" | "md" }) {
   return (
     <span
@@ -172,6 +183,7 @@ export default function TransactionsPage() {
     chequeNumber: "",
   });
   const { user } = useAuth();
+  const { ownerId, canEdit } = useYearAccess();
 
   // Monthly view state
   const [selectedMonth, setSelectedMonth] = useState<string | "all">("all");
@@ -206,7 +218,7 @@ export default function TransactionsPage() {
 
   useEffect(() => {
     fetchData();
-  }, [user, societyId, yearId]);
+  }, [ownerId, societyId, yearId]);
 
   // Recompute available months when transactions change
   useEffect(() => {
@@ -230,14 +242,14 @@ export default function TransactionsPage() {
   // Other pages link here with ?add=income or ?add=expense to open the
   // matching form straight away. Handle it once, after the data has loaded.
   useEffect(() => {
-    if (loading || deepLinkHandled.current) return;
+    if (loading || deepLinkHandled.current || !canEdit) return;
     deepLinkHandled.current = true;
     const add = new URLSearchParams(window.location.search).get("add");
     if (add !== "income" && add !== "expense") return;
     window.history.replaceState(null, "", window.location.pathname);
     if (add === "income") setIsIncomeModalOpen(true);
     else setIsExpenseModalOpen(true);
-  }, [loading]);
+  }, [loading, canEdit]);
 
   const monthLabel = (m: string) => {
     if (m === "all") return "All months";
@@ -256,7 +268,7 @@ export default function TransactionsPage() {
   };
 
   const fetchData = async () => {
-    if (!user || !societyId || !yearId) return;
+    if (!ownerId || !societyId || !yearId) return;
 
     try {
       setLoading(true);
@@ -276,47 +288,26 @@ export default function TransactionsPage() {
       }
 
       // Fetch members
-      const membersRef = ref(db, "members");
-      const membersSnapshot = await get(membersRef);
-      const membersData: Member[] = [];
-      if (membersSnapshot.exists()) {
-        const allMembers = membersSnapshot.val();
-        Object.entries(allMembers).forEach(([key, value]: [string, any]) => {
-          if (value.societyId === societyId && value.userId === user.uid) {
-            membersData.push({
-              id: key,
-              name: value.name,
-              wing: value.wing || "",
-              flatNumber: value.flatNumber || "",
-              joinDate: value.joinDate ?? null,
-              exitDate: value.exitDate ?? null,
-              previousMemberId: value.previousMemberId ?? null,
-              nextMemberId: value.nextMemberId ?? null,
-            });
-          }
-        });
-      }
+      const memberRecords = await loadSocietyRecords<Partial<Member>>("members", societyId, ownerId);
+      const membersData: Member[] = memberRecords.map((value) => ({
+        id: value.id,
+        name: value.name || "",
+        wing: value.wing || "",
+        flatNumber: value.flatNumber || "",
+        joinDate: value.joinDate ?? null,
+        exitDate: value.exitDate ?? null,
+        previousMemberId: value.previousMemberId ?? null,
+        nextMemberId: value.nextMemberId ?? null,
+      }));
       setMembers(orderMembersByFlat(membersData));
 
       // Fetch transactions
-      const transRef = ref(db, "transactions");
-      const transSnapshot = await get(transRef);
-      const transData: Transaction[] = [];
-      if (transSnapshot.exists()) {
-        const allTransactions = transSnapshot.val();
-        Object.entries(allTransactions).forEach(
-          ([key, value]: [string, any]) => {
-            if (value.yearId === yearId && value.userId === user.uid) {
-              transData.push({
-                id: key,
-                ...value,
-                date: value.date || Date.now(),
-                createdAt: value.createdAt || Date.now(),
-              });
-            }
-          },
-        );
-      }
+      const records = await loadYearTransactions<Omit<Transaction, "id">>([yearId], ownerId);
+      const transData: Transaction[] = records.map((value) => ({
+        ...value,
+        date: value.date || Date.now(),
+        createdAt: value.createdAt || Date.now(),
+      }));
       // Sort by date descending
       transData.sort((a, b) => b.date - a.date);
       setTransactions(transData);
@@ -370,8 +361,7 @@ export default function TransactionsPage() {
 
     setSubmitting(true);
     try {
-      const transRef = ref(db, "transactions");
-      const newTransRef = push(transRef);
+      const id = newKey("transactions");
 
       // Parse date from dd/mm/yyyy format to timestamp
       const dateParts = incomeForm.date.split("/");
@@ -397,7 +387,7 @@ export default function TransactionsPage() {
         memberId = "";
       }
 
-      await set(newTransRef, {
+      const record = {
         date: parsedDate.getTime(),
         receiptNumber: incomeForm.receiptNumber,
         memberName: memberName,
@@ -411,9 +401,21 @@ export default function TransactionsPage() {
         transactionType: "income",
         societyId,
         yearId,
-        userId: user.uid,
+        userId: ownerId || user.uid,
         createdAt: Date.now(),
-      });
+      };
+      await saveChanges(
+        { [`transactions/${id}`]: record },
+        {
+          societyId,
+          yearId,
+          action: "create",
+          entity: "transaction",
+          entityId: id,
+          summary: describeEntry(record as Partial<Transaction>),
+          after: record,
+        },
+      );
 
       setIncomeForm({
         date: "",
@@ -429,6 +431,7 @@ export default function TransactionsPage() {
       fetchData();
     } catch (error) {
       console.error("Error adding income:", error);
+      alert(saveErrorMessage(error));
     } finally {
       setSubmitting(false);
     }
@@ -464,8 +467,7 @@ export default function TransactionsPage() {
 
     setSubmitting(true);
     try {
-      const transRef = ref(db, "transactions");
-      const newTransRef = push(transRef);
+      const id = newKey("transactions");
 
       // Parse date from dd/mm/yyyy format to timestamp
       const dateParts = expenseForm.date.split("/");
@@ -475,7 +477,7 @@ export default function TransactionsPage() {
         parseInt(dateParts[0]),
       );
 
-      await set(newTransRef, {
+      const record = {
         date: parsedDate.getTime(),
         expenseType: expenseForm.expenseType,
         reason: expenseForm.reason,
@@ -491,9 +493,21 @@ export default function TransactionsPage() {
         memberId: "",
         societyId,
         yearId,
-        userId: user.uid,
+        userId: ownerId || user.uid,
         createdAt: Date.now(),
-      });
+      };
+      await saveChanges(
+        { [`transactions/${id}`]: record },
+        {
+          societyId,
+          yearId,
+          action: "create",
+          entity: "transaction",
+          entityId: id,
+          summary: describeEntry(record as Partial<Transaction>),
+          after: record,
+        },
+      );
 
       setExpenseForm({
         date: "",
@@ -507,6 +521,7 @@ export default function TransactionsPage() {
       fetchData();
     } catch (error) {
       console.error("Error adding expense:", error);
+      alert(saveErrorMessage(error));
     } finally {
       setSubmitting(false);
     }
@@ -597,9 +612,9 @@ export default function TransactionsPage() {
         parseInt(dateParts[0]),
       );
 
-      const transRef = ref(db, `transactions/${editingTransaction.id}`);
-      await set(transRef, {
-        ...editingTransaction,
+      const before = recordOf(editingTransaction);
+      const after = {
+        ...before,
         date: parsedDate.getTime(),
         receiptNumber: editForm.receiptNumber,
         memberId: editForm.memberId,
@@ -613,13 +628,26 @@ export default function TransactionsPage() {
           editForm.paymentMethod === "cheque" ? editForm.chequeNumber : "",
         type: editForm.type,
         transactionType: editForm.transactionType,
-      });
+      } as Omit<Transaction, "id">;
+      await saveChanges(
+        { [`transactions/${editingTransaction.id}`]: after },
+        {
+          societyId,
+          yearId,
+          action: "update",
+          entity: "transaction",
+          entityId: editingTransaction.id,
+          summary: describeEntry(after),
+          before,
+          after,
+        },
+      );
       setIsEditModalOpen(false);
       setEditingTransaction(null);
       fetchData();
     } catch (error) {
       console.error("Error updating transaction:", error);
-      alert("Failed to update transaction.");
+      alert(saveErrorMessage(error));
     } finally {
       setSubmitting(false);
     }
@@ -634,14 +662,25 @@ export default function TransactionsPage() {
     if (!deletingTransactionId || !user) return;
     setSubmitting(true);
     try {
-      const transRef = ref(db, `transactions/${deletingTransactionId}`);
-      await set(transRef, null);
+      const deleting = transactions.find((t) => t.id === deletingTransactionId);
+      await saveChanges(
+        { [`transactions/${deletingTransactionId}`]: null },
+        {
+          societyId,
+          yearId,
+          action: "delete",
+          entity: "transaction",
+          entityId: deletingTransactionId,
+          summary: deleting ? describeEntry(deleting) : "Deleted an entry",
+          before: deleting ? recordOf(deleting) : null,
+        },
+      );
       setIsDeleteConfirmOpen(false);
       setDeletingTransactionId(null);
       fetchData();
     } catch (error) {
       console.error("Error deleting transaction:", error);
-      alert("Failed to delete transaction.");
+      alert(saveErrorMessage(error));
     } finally {
       setSubmitting(false);
     }
@@ -730,22 +769,24 @@ export default function TransactionsPage() {
           year?.year ? `FY ${year.year}` : "this financial year"
         }.`}
         actions={
-          <>
-            <button
-              type="button"
-              onClick={() => setIsIncomeModalOpen(true)}
-              className="btn btn-primary"
-            >
-              <Icon name="plus" /> Add income
-            </button>
-            <button
-              type="button"
-              onClick={() => setIsExpenseModalOpen(true)}
-              className="btn btn-secondary"
-            >
-              <Icon name="minus" /> Add expense
-            </button>
-          </>
+          canEdit ? (
+            <>
+              <button
+                type="button"
+                onClick={() => setIsIncomeModalOpen(true)}
+                className="btn btn-primary"
+              >
+                <Icon name="plus" /> Add income
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsExpenseModalOpen(true)}
+                className="btn btn-secondary"
+              >
+                <Icon name="minus" /> Add expense
+              </button>
+            </>
+          ) : undefined
         }
       />
 
@@ -880,7 +921,7 @@ export default function TransactionsPage() {
                   ? "Record money received from members and money the society pays out. Entries show up here."
                   : "Choose another month, or add a new entry."
               }
-              action={addButton}
+              action={canEdit ? addButton : undefined}
             />
           ) : (
             <>
@@ -921,20 +962,24 @@ export default function TransactionsPage() {
                               <Icon name="printer" /> Receipt
                             </Link>
                           )}
-                          <button
-                            type="button"
-                            onClick={() => handleEditTransaction(t)}
-                            className="btn btn-ghost btn-sm"
-                          >
-                            <Icon name="edit" /> Edit
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteTransaction(t.id)}
-                            className="btn btn-danger-ghost btn-sm"
-                          >
-                            <Icon name="trash" /> Delete
-                          </button>
+                          {canEdit && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleEditTransaction(t)}
+                                className="btn btn-ghost btn-sm"
+                              >
+                                <Icon name="edit" /> Edit
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteTransaction(t.id)}
+                                className="btn btn-danger-ghost btn-sm"
+                              >
+                                <Icon name="trash" /> Delete
+                              </button>
+                            </>
+                          )}
                         </div>
                       </div>
                     </li>
@@ -1019,24 +1064,28 @@ export default function TransactionsPage() {
                                   <Icon name="printer" />
                                 </Link>
                               )}
-                              <button
-                                type="button"
-                                onClick={() => handleEditTransaction(t)}
-                                className="btn btn-ghost btn-icon btn-sm"
-                                aria-label={`Edit entry: ${label}`}
-                                title="Edit"
-                              >
-                                <Icon name="edit" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteTransaction(t.id)}
-                                className="btn btn-danger-ghost btn-icon btn-sm"
-                                aria-label={`Delete entry: ${label}`}
-                                title="Delete"
-                              >
-                                <Icon name="trash" />
-                              </button>
+                              {canEdit && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleEditTransaction(t)}
+                                    className="btn btn-ghost btn-icon btn-sm"
+                                    aria-label={`Edit entry: ${label}`}
+                                    title="Edit"
+                                  >
+                                    <Icon name="edit" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteTransaction(t.id)}
+                                    className="btn btn-danger-ghost btn-icon btn-sm"
+                                    aria-label={`Delete entry: ${label}`}
+                                    title="Delete"
+                                  >
+                                    <Icon name="trash" />
+                                  </button>
+                                </>
+                              )}
                             </div>
                           </td>
                         </tr>

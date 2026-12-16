@@ -3,9 +3,12 @@
 import { useState, useEffect, useMemo, type ReactNode } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { ref, get, push, set, update } from "firebase/database";
+import { ref, get } from "firebase/database";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
+import { useYearAccess } from "@/context/SocietyAccess";
+import { loadSocietyRecords, loadYearTransactions } from "@/lib/access";
+import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
 import { Modal } from "@/components/Modal";
 import { DatePicker } from "@/components/DatePicker";
 import { Icon } from "@/components/Icon";
@@ -130,13 +133,14 @@ export default function MembersPage() {
   const [search, setSearch] = useState("");
   const [showFormer, setShowFormer] = useState(false);
   const { user } = useAuth();
+  const { ownerId, canEditSociety: canEdit } = useYearAccess();
 
   useEffect(() => {
     fetchData();
-  }, [user, societyId, yearId]);
+  }, [ownerId, societyId, yearId]);
 
   const fetchData = async () => {
-    if (!user || !societyId || !yearId) return;
+    if (!ownerId || !societyId || !yearId) return;
 
     try {
       setLoading(true);
@@ -162,49 +166,28 @@ export default function MembersPage() {
       }
 
       // Fetch members
-      const membersRef = ref(db, "members");
-      const membersSnapshot = await get(membersRef);
-      const membersData: Member[] = [];
-      if (membersSnapshot.exists()) {
-        const allMembers = membersSnapshot.val() as Record<
-          string,
-          MemberRecord
-        >;
-        Object.entries(allMembers).forEach(([key, value]) => {
-          if (value.societyId === societyId && value.userId === user.uid) {
-            membersData.push({
-              ...value,
-              id: key,
-              name: value.name || "",
-              wing: value.wing || "",
-              flatNumber: value.flatNumber || "",
-              contactNumber: value.contactNumber || "",
-              createdAt: value.createdAt || Date.now(),
-            });
-          }
-        });
-      }
+      const memberRecords = await loadSocietyRecords<MemberRecord>("members", societyId, ownerId);
+      const membersData: Member[] = memberRecords.map((value) => ({
+        ...value,
+        name: value.name || "",
+        wing: value.wing || "",
+        flatNumber: value.flatNumber || "",
+        contactNumber: value.contactNumber || "",
+        createdAt: value.createdAt || Date.now(),
+      }));
       setMembers(orderMembersByFlat(membersData));
 
-      // Count receipts per member (used to protect members with history)
+      // Count receipts per member in every year (protects members with history)
       try {
-        const transSnapshot = await get(ref(db, "transactions"));
+        const years = await loadSocietyRecords<{ year?: string }>("financialYears", societyId, ownerId);
+        const entries = await loadYearTransactions<TransactionRecord>(
+          years.map((y) => y.id),
+          ownerId,
+        );
         const counts: Record<string, number> = {};
-        if (transSnapshot.exists()) {
-          const allTransactions = transSnapshot.val() as Record<
-            string,
-            TransactionRecord
-          >;
-          Object.values(allTransactions).forEach((t) => {
-            if (
-              t.societyId === societyId &&
-              t.userId === user.uid &&
-              t.memberId
-            ) {
-              counts[t.memberId] = (counts[t.memberId] || 0) + 1;
-            }
-          });
-        }
+        entries.forEach((t) => {
+          if (t.memberId) counts[t.memberId] = (counts[t.memberId] || 0) + 1;
+        });
         setReceiptCounts(counts);
       } catch (error) {
         console.error("Error counting member receipts:", error);
@@ -273,13 +256,23 @@ export default function MembersPage() {
         updates[`members/${buyer.id}/previousMemberId`] = null;
         updates[`members/${buyer.id}/transferBalance`] = null;
       }
-      await update(ref(db), updates);
+      const { id: _deletedId, ...deletedRecord } = memberToDelete;
+      void _deletedId;
+      await saveChanges(updates, {
+        societyId,
+        yearId,
+        action: "delete",
+        entity: "member",
+        entityId: memberToDelete.id,
+        summary: `Deleted member ${memberToDelete.name} (${[memberToDelete.wing, memberToDelete.flatNumber].filter(Boolean).join("-")})`,
+        before: deletedRecord,
+      });
       setIsDeleteModalOpen(false);
       setMemberToDelete(null);
       fetchData();
     } catch (error) {
       console.error("Error deleting member:", error);
-      alert("Failed to delete member.");
+      alert(saveErrorMessage(error));
     } finally {
       setDeleting(false);
     }
@@ -297,25 +290,36 @@ export default function MembersPage() {
 
     setSubmitting(true);
     try {
-      const membersRef = ref(db, "members");
-      const newMemberRef = push(membersRef);
-
-      await set(newMemberRef, {
+      const id = newKey("members");
+      const record = {
         wing: formData.wing,
         flatNumber: formData.flatNumber,
         name: formData.name,
         contactNumber: formData.contactNumber,
         joinDate,
         societyId,
-        userId: user.uid,
+        userId: ownerId || user.uid,
         createdAt: Date.now(),
-      });
+      };
+      await saveChanges(
+        { [`members/${id}`]: record },
+        {
+          societyId,
+          yearId,
+          action: "create",
+          entity: "member",
+          entityId: id,
+          summary: `Added member ${record.name} (${[record.wing, record.flatNumber].filter(Boolean).join("-")})`,
+          after: record,
+        },
+      );
 
       setFormData(emptyForm);
       setIsModalOpen(false);
       fetchData();
     } catch (error) {
       console.error("Error adding member:", error);
+      alert(saveErrorMessage(error));
     } finally {
       setSubmitting(false);
     }
@@ -386,14 +390,23 @@ export default function MembersPage() {
           nextMemberId: memberToEdit.nextMemberId || null,
           transferBalance: memberToEdit.transferBalance || null,
           societyId,
-          userId: user.uid,
+          userId: ownerId || user.uid,
           createdAt: memberToEdit.createdAt,
         },
       };
       // Keep both sides of a flat transfer on the same date.
       if (seller) updates[`members/${seller.id}/exitDate`] = joinDate;
       if (buyer) updates[`members/${buyer.id}/joinDate`] = exitDate;
-      await update(ref(db), updates);
+      await saveChanges(updates, {
+        societyId,
+        yearId,
+        action: "update",
+        entity: "member",
+        entityId: memberId,
+        summary: `Changed member ${formData.name} (${[formData.wing, formData.flatNumber].filter(Boolean).join("-")})`,
+        before: existing,
+        after: updates[`members/${memberId}`],
+      });
 
       setIsEditModalOpen(false);
       setMemberToEdit(null);
@@ -401,7 +414,7 @@ export default function MembersPage() {
       fetchData();
     } catch (error) {
       console.error("Error updating member:", error);
-      alert("Failed to update member.");
+      alert(saveErrorMessage(error));
     } finally {
       setSubmitting(false);
     }
@@ -438,29 +451,41 @@ export default function MembersPage() {
 
     setSubmitting(true);
     try {
-      const newMemberRef = push(ref(db, "members"));
-      await update(ref(db), {
-        [`members/${memberToTransfer.id}/exitDate`]: transferDateValue,
-        [`members/${memberToTransfer.id}/nextMemberId`]: newMemberRef.key,
-        [`members/${newMemberRef.key}`]: {
-          wing: memberToTransfer.wing,
-          flatNumber: memberToTransfer.flatNumber,
-          name: transferForm.name.trim(),
-          contactNumber: transferForm.contactNumber,
-          joinDate: transferDateValue,
-          previousMemberId: memberToTransfer.id,
-          transferBalance: transferForm.balanceMode,
-          societyId,
-          userId: user.uid,
-          createdAt: Date.now(),
+      const buyerId = newKey("members");
+      const buyerRecord = {
+        wing: memberToTransfer.wing,
+        flatNumber: memberToTransfer.flatNumber,
+        name: transferForm.name.trim(),
+        contactNumber: transferForm.contactNumber,
+        joinDate: transferDateValue,
+        previousMemberId: memberToTransfer.id,
+        transferBalance: transferForm.balanceMode,
+        societyId,
+        userId: ownerId || user.uid,
+        createdAt: Date.now(),
+      };
+      await saveChanges(
+        {
+          [`members/${memberToTransfer.id}/exitDate`]: transferDateValue,
+          [`members/${memberToTransfer.id}/nextMemberId`]: buyerId,
+          [`members/${buyerId}`]: buyerRecord,
         },
-      });
+        {
+          societyId,
+          yearId,
+          action: "create",
+          entity: "member",
+          entityId: buyerId,
+          summary: `Flat ${[memberToTransfer.wing, memberToTransfer.flatNumber].filter(Boolean).join("-")} transferred from ${memberToTransfer.name} to ${buyerRecord.name} on ${formatDate(transferDateValue)}`,
+          after: buyerRecord,
+        },
+      );
       setMemberToTransfer(null);
       setTransferForm(emptyTransferForm);
       fetchData();
     } catch (error) {
       console.error("Error transferring flat:", error);
-      alert("Failed to record the transfer.");
+      alert(saveErrorMessage(error));
     } finally {
       setSubmitting(false);
     }
@@ -478,12 +503,20 @@ export default function MembersPage() {
         updates[`members/${seller.id}/exitDate`] = null;
         updates[`members/${seller.id}/nextMemberId`] = null;
       }
-      await update(ref(db), updates);
+      await saveChanges(updates, {
+        societyId,
+        yearId,
+        action: "delete",
+        entity: "member",
+        entityId: memberToUndo.id,
+        summary: `Undid the transfer of flat ${[memberToUndo.wing, memberToUndo.flatNumber].filter(Boolean).join("-")} to ${memberToUndo.name}`,
+        before: { buyer: memberToUndo.name, seller: seller?.name || null },
+      });
       setMemberToUndo(null);
       fetchData();
     } catch (error) {
       console.error("Error undoing transfer:", error);
-      alert("Failed to undo the transfer.");
+      alert(saveErrorMessage(error));
     } finally {
       setSubmitting(false);
     }
@@ -555,6 +588,7 @@ export default function MembersPage() {
     const seller = memberById(member.previousMemberId);
     const receipts = receiptCountFor(member);
     const canUndo = !!seller && receipts === 0 && !member.nextMemberId;
+    if (!canEdit) return null;
     return (
       <>
         <button
@@ -842,14 +876,16 @@ export default function MembersPage() {
         title="Members"
         description="Flats and their owners. When a flat is sold, use Transfer flat so each owner is charged only for their months."
         actions={
-          <button
-            type="button"
-            onClick={openAddMember}
-            className="btn btn-primary"
-          >
-            <Icon name="plus" />
-            Add member
-          </button>
+          canEdit ? (
+            <button
+              type="button"
+              onClick={openAddMember}
+              className="btn btn-primary"
+            >
+              <Icon name="plus" />
+              Add member
+            </button>
+          ) : undefined
         }
       />
 
@@ -862,14 +898,16 @@ export default function MembersPage() {
             title="No members yet"
             description="Add each flat with its owner's name and phone number. You can then set demands and record payments."
             action={
-              <button
-                type="button"
-                onClick={() => setIsModalOpen(true)}
-                className="btn btn-primary"
-              >
-                <Icon name="plus" />
-                Add first member
-              </button>
+              canEdit ? (
+                <button
+                  type="button"
+                  onClick={() => setIsModalOpen(true)}
+                  className="btn btn-primary"
+                >
+                  <Icon name="plus" />
+                  Add first member
+                </button>
+              ) : undefined
             }
           />
         </div>

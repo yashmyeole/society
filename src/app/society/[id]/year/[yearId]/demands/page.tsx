@@ -2,9 +2,11 @@
 
 import { useState, useEffect, useMemo, useRef } from "react";
 import { useParams } from "next/navigation";
-import { ref, get, push, update } from "firebase/database";
+import { ref, get } from "firebase/database";
 import { db } from "@/lib/firebase";
-import { useAuth } from "@/context/AuthContext";
+import { useYearAccess } from "@/context/SocietyAccess";
+import { loadSocietyRecords } from "@/lib/access";
+import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
 import { DatePicker } from "@/components/DatePicker";
 import { Icon } from "@/components/Icon";
 import { InterestSettingsCard } from "@/components/InterestSettingsCard";
@@ -107,14 +109,14 @@ export default function DemandsPage() {
   const [memberSearch, setMemberSearch] = useState("");
   const [fillAmount, setFillAmount] = useState("");
   const editorRef = useRef<HTMLDivElement>(null);
-  const { user } = useAuth();
+  const { ownerId, canEdit } = useYearAccess();
 
   useEffect(() => {
     fetchData();
-  }, [user, societyId, yearId]);
+  }, [ownerId, societyId, yearId]);
 
   const fetchData = async () => {
-    if (!user || !societyId || !yearId) return;
+    if (!ownerId || !societyId || !yearId) return;
     try {
       setLoading(true);
 
@@ -128,46 +130,27 @@ export default function DemandsPage() {
         setYear(yearSnapshot.val() as FinancialYearRecord);
       }
 
-      const membersSnapshot = await get(ref(db, "members"));
-      const membersData: DuesMember[] = [];
-      if (membersSnapshot.exists()) {
-        const allMembers = membersSnapshot.val() as Record<
-          string,
-          MemberRecord
-        >;
-        Object.entries(allMembers).forEach(([key, value]) => {
-          if (value.societyId === societyId && value.userId === user.uid) {
-            membersData.push({
-              id: key,
-              name: value.name || "",
-              wing: value.wing || "",
-              flatNumber: value.flatNumber || "",
-              joinDate: value.joinDate ?? null,
-              exitDate: value.exitDate ?? null,
-              previousMemberId: value.previousMemberId ?? null,
-              nextMemberId: value.nextMemberId ?? null,
-              transferBalance: value.transferBalance ?? null,
-            });
-          }
-        });
-      }
-      setMembers(orderMembersByFlat(membersData));
+      const memberRecords = await loadSocietyRecords<MemberRecord>("members", societyId, ownerId);
+      setMembers(
+        orderMembersByFlat(
+          memberRecords.map((value) => ({
+            id: value.id,
+            name: value.name || "",
+            wing: value.wing || "",
+            flatNumber: value.flatNumber || "",
+            joinDate: value.joinDate ?? null,
+            exitDate: value.exitDate ?? null,
+            previousMemberId: value.previousMemberId ?? null,
+            nextMemberId: value.nextMemberId ?? null,
+            transferBalance: value.transferBalance ?? null,
+          })),
+        ),
+      );
 
       try {
-        const yearsSnapshot = await get(ref(db, "financialYears"));
-        const years: FinancialYearEntry[] = [];
-        if (yearsSnapshot.exists()) {
-          const allYears = yearsSnapshot.val() as Record<
-            string,
-            FinancialYearRecord
-          >;
-          Object.entries(allYears).forEach(([key, value]) => {
-            if (value.societyId === societyId && value.userId === user.uid) {
-              years.push({ ...value, id: key });
-            }
-          });
-        }
-        setSocietyYears(years);
+        setSocietyYears(
+          await loadSocietyRecords<FinancialYearRecord>("financialYears", societyId, ownerId),
+        );
       } catch (error) {
         console.error("Error fetching financial years:", error);
         setSocietyYears([]);
@@ -374,14 +357,25 @@ export default function DemandsPage() {
     return { total, flats };
   })();
 
-  const writeHeads = async (next: DemandHead[]) => {
+  const writeHeads = async (next: DemandHead[], summary: string) => {
     const record: Record<string, ReturnType<typeof demandHeadRecord>> = {};
     next.forEach((h) => (record[h.id] = demandHeadRecord(h)));
     // Writing `demands` replaces the old single maintenance setting.
-    await update(ref(db, `financialYears/${yearId}`), {
-      demands: next.length > 0 ? record : null,
-      maintenance: null,
-    });
+    await saveChanges(
+      {
+        [`financialYears/${yearId}/demands`]: next.length > 0 ? record : null,
+        [`financialYears/${yearId}/maintenance`]: null,
+      },
+      {
+        societyId,
+        yearId,
+        action: "update",
+        entity: "demands",
+        summary,
+        before: year?.demands || null,
+        after: next.length > 0 ? record : null,
+      },
+    );
     setYear((prev) =>
       prev
         ? {
@@ -400,21 +394,21 @@ export default function DemandsPage() {
       alert(head);
       return;
     }
-    if (!head.id) {
-      head.id =
-        push(ref(db, `financialYears/${yearId}/demands`)).key ||
-        `d${Date.now()}`;
-    }
+    const isNew = !head.id || !heads.some((h) => h.id === head.id);
+    if (!head.id) head.id = newKey(`financialYears/${yearId}/demands`);
     setSaving(true);
     try {
       const next = heads.some((h) => h.id === head.id)
         ? heads.map((h) => (h.id === head.id ? head : h))
         : [...heads, head];
-      await writeHeads(next);
+      await writeHeads(
+        next,
+        `${isNew ? "Added" : "Changed"} demand "${head.name}" – ${formatMoney(head.amount)} ${frequencyLabel(head.frequency).toLowerCase()}`,
+      );
       setForm(null);
     } catch (error) {
       console.error("Error saving demand:", error);
-      alert("Error saving demand");
+      alert(saveErrorMessage(error));
     } finally {
       setSaving(false);
     }
@@ -430,11 +424,14 @@ export default function DemandsPage() {
     }
     setSaving(true);
     try {
-      await writeHeads(heads.filter((h) => h.id !== head.id));
+      await writeHeads(
+        heads.filter((h) => h.id !== head.id),
+        `Deleted demand "${head.name}"`,
+      );
       if (form?.id === head.id) setForm(null);
     } catch (error) {
       console.error("Error deleting demand:", error);
-      alert("Error deleting demand");
+      alert(saveErrorMessage(error));
     } finally {
       setSaving(false);
     }
@@ -453,10 +450,13 @@ export default function DemandsPage() {
     }
     setSaving(true);
     try {
-      await writeHeads([...heads, ...previousHeads.filter((p) => !heads.some((h) => h.id === p.id))]);
+      await writeHeads(
+        [...heads, ...previousHeads.filter((p) => !heads.some((h) => h.id === p.id))],
+        `Copied ${previousHeads.length} demands from FY ${previousYear.year}`,
+      );
     } catch (error) {
       console.error("Error copying demands:", error);
-      alert("Error copying demands");
+      alert(saveErrorMessage(error));
     } finally {
       setSaving(false);
     }
@@ -545,7 +545,7 @@ export default function DemandsPage() {
         : ""
     }`;
 
-  const editButton = (head: DemandHead) => (
+  const editButton = (head: DemandHead) => canEdit && (
     <button
       type="button"
       onClick={() => openEditor(head)}
@@ -556,7 +556,7 @@ export default function DemandsPage() {
     </button>
   );
 
-  const deleteButton = (head: DemandHead, className = "") => (
+  const deleteButton = (head: DemandHead, className = "") => canEdit && (
     <button
       type="button"
       onClick={() => handleDelete(head)}
@@ -582,14 +582,16 @@ export default function DemandsPage() {
         title="Demands & interest"
         description={`What each flat is charged in ${fyText} – maintenance, sinking fund, parking, one-time contributions – and the interest on late payment. All of it adds up in each member's account.`}
         actions={
-          <button
-            type="button"
-            onClick={() => openEditor()}
-            className="btn btn-primary"
-          >
-            <Icon name="plus" />
-            Add demand
-          </button>
+          canEdit ? (
+            <button
+              type="button"
+              onClick={() => openEditor()}
+              className="btn btn-primary"
+            >
+              <Icon name="plus" />
+              Add demand
+            </button>
+          ) : undefined
         }
       />
 
@@ -618,7 +620,7 @@ export default function DemandsPage() {
                   : "Add what flats pay this year, for example monthly maintenance."
               }
               action={
-                <div className="flex flex-wrap justify-center gap-2">
+                canEdit && <div className="flex flex-wrap justify-center gap-2">
                   {canCopy && (
                     <button
                       type="button"

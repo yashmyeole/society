@@ -3,7 +3,9 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ref, get } from "firebase/database";
 import { db } from "@/lib/firebase";
-import { useAuth } from "@/context/AuthContext";
+import { useYearAccess } from "@/context/SocietyAccess";
+import { loadSocietyRecords, loadYearTransactions } from "@/lib/access";
+import { activeEntries } from "@/lib/entries";
 import {
   type DemandHead,
   type DuesMember,
@@ -22,6 +24,8 @@ import { type SocietyProfile, normaliseSociety } from "@/lib/society";
 export interface YearData {
   id: string;
   year: string;
+  societyId?: string;
+  userId?: string;
   createdAt?: number;
   bankOpeningBalance?: number;
   cashOpeningBalance?: number;
@@ -37,6 +41,8 @@ export interface YearMember extends DuesMember {
 
 export interface YearTransaction extends DuesTransaction {
   userId?: string;
+  createdAt?: number;
+  cancelled?: { at: number; reason?: string; by?: string } | null;
 }
 
 interface MemberRecord {
@@ -59,7 +65,7 @@ interface MemberRecord {
  * (with interest on late payment, when the society has set a rate).
  */
 export function useYearData(societyId: string, yearId: string) {
-  const { user } = useAuth();
+  const { ownerId } = useYearAccess();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [society, setSociety] = useState<SocietyProfile>(normaliseSociety(null));
@@ -73,69 +79,52 @@ export function useYearData(societyId: string, yearId: string) {
   const reload = useCallback(() => setVersion((v) => v + 1), []);
 
   useEffect(() => {
-    if (!user || !societyId || !yearId) return;
+    if (!ownerId || !societyId || !yearId) return;
     let cancelled = false;
     (async () => {
       try {
         setLoading(true);
         setError("");
-        const [societySnap, yearsSnap, membersSnap, transSnap] = await Promise.all([
+        const [societySnap, years, memberRecords] = await Promise.all([
           get(ref(db, `societies/${societyId}`)),
-          get(ref(db, "financialYears")),
-          get(ref(db, "members")),
-          get(ref(db, "transactions")),
+          loadSocietyRecords<Omit<YearData, "id">>("financialYears", societyId, ownerId),
+          loadSocietyRecords<MemberRecord>("members", societyId, ownerId),
         ]);
         if (cancelled) return;
 
         setSociety(normaliseSociety(societySnap.exists() ? societySnap.val() : null));
 
-        const years: YearData[] = [];
-        if (yearsSnap.exists()) {
-          Object.entries(
-            yearsSnap.val() as Record<string, Omit<YearData, "id"> & { societyId?: string; userId?: string }>,
-          ).forEach(([id, y]) => {
-            if (y.societyId === societyId && y.userId === user.uid) {
-              years.push({ ...y, id, year: y.year || "" });
-            }
-          });
-        }
-        const current = years.find((y) => y.id === yearId) || null;
+        const yearList: YearData[] = years.map((y) => ({ ...y, year: y.year || "" }));
+        const current = yearList.find((y) => y.id === yearId) || null;
+        const previous = current ? findPreviousYear(yearList, current) || null : null;
         setYear(current);
-        setPreviousYear(current ? findPreviousYear(years, current) || null : null);
+        setPreviousYear(previous);
 
-        const memberList: YearMember[] = [];
-        if (membersSnap.exists()) {
-          Object.entries(membersSnap.val() as Record<string, MemberRecord>).forEach(
-            ([id, m]) => {
-              if (m.societyId === societyId && m.userId === user.uid) {
-                memberList.push({
-                  id,
-                  name: m.name || "",
-                  wing: m.wing || "",
-                  flatNumber: m.flatNumber || "",
-                  contactNumber: m.contactNumber || "",
-                  joinDate: m.joinDate ?? null,
-                  exitDate: m.exitDate ?? null,
-                  previousMemberId: m.previousMemberId ?? null,
-                  nextMemberId: m.nextMemberId ?? null,
-                  transferBalance: m.transferBalance ?? null,
-                });
-              }
-            },
-          );
-        }
-        setMembers(memberList);
+        setMembers(
+          memberRecords.map((m) => ({
+            id: m.id,
+            name: m.name || "",
+            wing: m.wing || "",
+            flatNumber: m.flatNumber || "",
+            contactNumber: m.contactNumber || "",
+            joinDate: m.joinDate ?? null,
+            exitDate: m.exitDate ?? null,
+            previousMemberId: m.previousMemberId ?? null,
+            nextMemberId: m.nextMemberId ?? null,
+            transferBalance: m.transferBalance ?? null,
+          })),
+        );
 
-        const list: YearTransaction[] = [];
-        if (transSnap.exists()) {
-          Object.entries(
-            transSnap.val() as Record<string, Omit<YearTransaction, "id">>,
-          ).forEach(([id, t]) => {
-            if (t.societyId === societyId && t.userId === user.uid) {
-              list.push({ ...t, id, amount: Number(t.amount) || 0, date: t.date || 0 });
-            }
-          });
-        }
+        const records = await loadYearTransactions<Omit<YearTransaction, "id">>(
+          [yearId, previous?.id],
+          ownerId,
+        );
+        if (cancelled) return;
+        const list: YearTransaction[] = records.map((t) => ({
+          ...t,
+          amount: Number(t.amount) || 0,
+          date: t.date || 0,
+        }));
         list.sort((a, b) => a.date - b.date);
         setAllTransactions(list);
 
@@ -161,14 +150,20 @@ export function useYearData(societyId: string, yearId: string) {
     return () => {
       cancelled = true;
     };
-  }, [user, societyId, yearId, version]);
+  }, [ownerId, societyId, yearId, version]);
 
-  const transactions = useMemo(
+  /** This year's entries, cancelled receipts included (for receipt numbers). */
+  const yearEntries = useMemo(
     () => allTransactions.filter((t) => t.yearId === yearId),
     [allTransactions, yearId],
   );
+  /** Entries that count (cancelled receipts left out). */
+  const transactions = useMemo(() => activeEntries(yearEntries), [yearEntries]);
   const previousTransactions = useMemo(
-    () => (previousYear ? allTransactions.filter((t) => t.yearId === previousYear.id) : []),
+    () =>
+      previousYear
+        ? activeEntries(allTransactions.filter((t) => t.yearId === previousYear.id))
+        : [],
     [allTransactions, previousYear],
   );
   const demands: DemandHead[] = useMemo(() => normaliseDemands(year), [year]);
@@ -197,6 +192,7 @@ export function useYearData(societyId: string, yearId: string) {
     previousYear,
     members,
     transactions,
+    yearEntries,
     previousTransactions,
     legacyOpening,
     demands,

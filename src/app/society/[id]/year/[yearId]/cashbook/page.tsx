@@ -2,9 +2,13 @@
 
 import { useState, useEffect, useMemo, type ReactNode } from "react";
 import { useParams } from "next/navigation";
-import { ref, get, set, update } from "firebase/database";
+import { ref, get } from "firebase/database";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
+import { useYearAccess } from "@/context/SocietyAccess";
+import { loadSocietyRecords, loadYearTransactions } from "@/lib/access";
+import { saveChanges, saveErrorMessage } from "@/lib/audit";
+import { activeEntries } from "@/lib/entries";
 import { SearchableSelect } from "@/components/SearchableSelect";
 import { Icon, type IconName } from "@/components/Icon";
 import { Alert, Field, PageHeader, PageLoader, StatCard } from "@/components/ui";
@@ -210,7 +214,7 @@ function OpeningBalanceCard({
   value: number;
   inputId: string;
   saving: boolean;
-  onEdit: () => void;
+  onEdit?: () => void;
   onChange: (value: string) => void;
   onSave: () => void;
   onCancel: () => void;
@@ -224,7 +228,7 @@ function OpeningBalanceCard({
           </span>
           <p className="text-sm font-medium text-slate-500">{label}</p>
         </div>
-        {!editing && (
+        {!editing && onEdit && (
           <button
             type="button"
             onClick={onEdit}
@@ -340,6 +344,7 @@ export default function CashbookPage() {
     cash: number;
   } | null>(null);
   const { user } = useAuth();
+  const { ownerId, canEdit } = useYearAccess();
 
   const monthKeyFromDate = (date: number) => {
     const d = new Date(date);
@@ -405,7 +410,7 @@ export default function CashbookPage() {
 
   useEffect(() => {
     fetchData();
-  }, [user, societyId, yearId]);
+  }, [ownerId, societyId, yearId]);
 
   // Recalculate closing balances when opening balances or transactions change
   useEffect(() => {
@@ -435,7 +440,7 @@ export default function CashbookPage() {
   }, [getOpeningBalancesForMonth, selectedTransactions]);
 
   const fetchData = async () => {
-    if (!user || !societyId || !yearId) return;
+    if (!ownerId || !societyId || !yearId) return;
 
     try {
       setLoading(true);
@@ -460,57 +465,39 @@ export default function CashbookPage() {
         setCashClosingBalance(yearData.cashClosingBalance || 0);
       }
 
-      // Fetch transactions
-      const transRef = ref(db, "transactions");
-      const transSnapshot = await get(transRef);
-      const transData: Transaction[] = [];
-      if (transSnapshot.exists()) {
-        const allTransactions = transSnapshot.val();
-        Object.entries(allTransactions).forEach(
-          ([key, value]: [string, any]) => {
-            if (value.yearId === yearId && value.userId === user.uid) {
-              transData.push({
-                id: key,
-                ...value,
-                date: value.date || Date.now(),
-              });
-            }
-          },
-        );
+      // The previous financial year (its closing should be this year's opening)
+      let prev: (FinancialYear & { id: string }) | undefined;
+      try {
+        const years = await loadSocietyRecords<FinancialYear>("financialYears", societyId, ownerId);
+        prev = yearData
+          ? findPreviousYear(years, { id: yearId, year: yearData.year, createdAt: yearData.createdAt })
+          : undefined;
+      } catch {
+        prev = undefined;
       }
+
+      // Fetch transactions (this year and the previous one; cancelled receipts don't count)
+      const records = activeEntries(
+        await loadYearTransactions<Omit<Transaction, "id"> & { yearId?: string }>([yearId, prev?.id], ownerId),
+      );
+      const transData: Transaction[] = records
+        .filter((t) => t.yearId === yearId)
+        .map((value) => ({ ...value, date: value.date || Date.now() }));
       // Sort by date ascending
       transData.sort((a, b) => a.date - b.date);
       setTransactions(transData);
 
-      // Closing balances of the previous financial year
-      try {
-        const yearsSnap = await get(ref(db, "financialYears"));
-        const years: Array<FinancialYear & { id: string }> = [];
-        if (yearsSnap.exists()) {
-          Object.entries(yearsSnap.val() as Record<string, FinancialYear>).forEach(
-            ([id, y]) => {
-              if (y.societyId === societyId && y.userId === user.uid) years.push({ ...y, id });
-            },
-          );
-        }
-        const prev = yearData
-          ? findPreviousYear(years, { id: yearId, year: yearData.year, createdAt: yearData.createdAt })
-          : undefined;
-        if (prev && transSnapshot.exists()) {
-          const prevEntries = Object.values(
-            transSnapshot.val() as Record<string, Transaction & { yearId?: string; userId?: string }>,
-          )
-            .filter((t) => t.yearId === prev.id && t.userId === user.uid)
-            .map((t) => ({ ...t, amount: Number(t.amount) || 0 }));
-          const closing = cashBalances(prevEntries, {
-            bank: prev.bankOpeningBalance,
-            cash: prev.cashOpeningBalance,
-          });
-          setPreviousClosing({ label: prev.year, ...closing });
-        } else {
-          setPreviousClosing(null);
-        }
-      } catch {
+      if (prev) {
+        const prevId = prev.id;
+        const prevEntries = records
+          .filter((t) => t.yearId === prevId)
+          .map((t) => ({ ...t, amount: Number(t.amount) || 0 }));
+        const closing = cashBalances(prevEntries, {
+          bank: prev.bankOpeningBalance,
+          cash: prev.cashOpeningBalance,
+        });
+        setPreviousClosing({ label: prev.year, ...closing });
+      } else {
         setPreviousClosing(null);
       }
 
@@ -558,22 +545,25 @@ export default function CashbookPage() {
 
     setSavingBalance(true);
     try {
-      const yearRef = ref(db, `financialYears/${yearId}`);
-      const yearSnapshot = await get(yearRef);
-      const yearData = yearSnapshot.val();
-
       const fieldName =
         type === "bankOpening" ? "bankOpeningBalance" : "cashOpeningBalance";
       const fieldValue =
         type === "bankOpening" ? bankOpeningBalance : cashOpeningBalance;
+      const was = Number(year?.[fieldName]) || 0;
 
-      const updatedData = {
-        ...yearData,
-        [fieldName]: fieldValue,
-      };
-
-      await set(yearRef, updatedData);
-      setYear(updatedData);
+      await saveChanges(
+        { [`financialYears/${yearId}/${fieldName}`]: fieldValue },
+        {
+          societyId,
+          yearId,
+          action: "update",
+          entity: "opening",
+          summary: `${type === "bankOpening" ? "Bank" : "Cash"} opening balance ${formatMoney(fieldValue)} (was ${formatMoney(was)})`,
+          before: { [fieldName]: was },
+          after: { [fieldName]: fieldValue },
+        },
+      );
+      setYear((prev) => (prev ? { ...prev, [fieldName]: fieldValue } : prev));
       alert(
         `${type === "bankOpening" ? "Bank" : "Cash"} Opening Balance saved!`,
       );
@@ -585,7 +575,7 @@ export default function CashbookPage() {
       }
     } catch (error) {
       console.error("Error saving balance:", error);
-      alert("Failed to save balance.");
+      alert(saveErrorMessage(error));
     } finally {
       setSavingBalance(false);
     }
@@ -605,10 +595,24 @@ export default function CashbookPage() {
     if (!ok) return;
     setSavingBalance(true);
     try {
-      await update(ref(db, `financialYears/${yearId}`), {
-        bankOpeningBalance: previousClosing.bank,
-        cashOpeningBalance: previousClosing.cash,
-      });
+      await saveChanges(
+        {
+          [`financialYears/${yearId}/bankOpeningBalance`]: previousClosing.bank,
+          [`financialYears/${yearId}/cashOpeningBalance`]: previousClosing.cash,
+        },
+        {
+          societyId,
+          yearId,
+          action: "update",
+          entity: "opening",
+          summary: `Opening balances set to FY ${previousClosing.label}'s closing: bank ${formatMoney(previousClosing.bank)}, cash ${formatMoney(previousClosing.cash)}`,
+          before: {
+            bankOpeningBalance: Number(year?.bankOpeningBalance) || 0,
+            cashOpeningBalance: Number(year?.cashOpeningBalance) || 0,
+          },
+          after: { bankOpeningBalance: previousClosing.bank, cashOpeningBalance: previousClosing.cash },
+        },
+      );
       setBankOpeningBalance(previousClosing.bank);
       setCashOpeningBalance(previousClosing.cash);
       setYear((prev) =>
@@ -618,7 +622,7 @@ export default function CashbookPage() {
       );
     } catch (error) {
       console.error("Error saving opening balances:", error);
-      alert("Failed to save opening balances.");
+      alert(saveErrorMessage(error));
     } finally {
       setSavingBalance(false);
     }
@@ -1136,14 +1140,16 @@ export default function CashbookPage() {
             tone="warning"
             title={`Opening balances don't match FY ${previousClosing.label}'s closing`}
             action={
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                disabled={savingBalance}
-                onClick={handleUsePreviousClosing}
-              >
-                Use last year&apos;s closing
-              </button>
+              canEdit ? (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={savingBalance}
+                  onClick={handleUsePreviousClosing}
+                >
+                  Use last year&apos;s closing
+                </button>
+              ) : undefined
             }
           >
             Last year closed with bank {formatMoney(previousClosing.bank)} and cash{" "}
@@ -1164,7 +1170,7 @@ export default function CashbookPage() {
             value={bankOpeningBalance}
             inputId="bank-opening-balance"
             saving={savingBalance}
-            onEdit={() => setEditingBankOpening(true)}
+            onEdit={canEdit ? () => setEditingBankOpening(true) : undefined}
             onChange={(value) => setBankOpeningBalance(parseFloat(value) || 0)}
             onSave={() => handleSaveBalance("bankOpening")}
             onCancel={() => setEditingBankOpening(false)}
@@ -1178,7 +1184,7 @@ export default function CashbookPage() {
             value={cashOpeningBalance}
             inputId="cash-opening-balance"
             saving={savingBalance}
-            onEdit={() => setEditingCashOpening(true)}
+            onEdit={canEdit ? () => setEditingCashOpening(true) : undefined}
             onChange={(value) => setCashOpeningBalance(parseFloat(value) || 0)}
             onSave={() => handleSaveBalance("cashOpening")}
             onCancel={() => setEditingCashOpening(false)}

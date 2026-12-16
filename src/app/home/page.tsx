@@ -2,19 +2,10 @@
 
 import { useState, useEffect } from "react";
 import Link from "next/link";
-import {
-  ref,
-  get,
-  push,
-  set,
-  remove,
-  update,
-  query,
-  orderByChild,
-  equalTo,
-} from "firebase/database";
+import { ref, get, query, orderByChild, equalTo } from "firebase/database";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
+import { newKey, saveChanges, under } from "@/lib/audit";
 import { Modal } from "@/components/Modal";
 import { ProtectedRoute } from "@/components/ProtectedRoute";
 import { AppShell } from "@/components/AppShell";
@@ -111,14 +102,19 @@ export default function HomePage() {
     setSubmitting(true);
     setSubmitError("");
     try {
-      const societiesRef = ref(db, "societies");
-      const newSocietyRef = push(societiesRef);
-
-      await set(newSocietyRef, {
-        ...formData,
-        userId: user.uid,
-        createdAt: Date.now(),
-      });
+      const id = newKey("societies");
+      const record = { ...formData, userId: user.uid, createdAt: Date.now() };
+      await saveChanges(
+        { [`societies/${id}`]: record },
+        {
+          societyId: id,
+          action: "create",
+          entity: "society",
+          entityId: id,
+          summary: `Created society ${formData.name}`,
+          after: record,
+        },
+      );
 
       setFormData({
         name: "",
@@ -158,12 +154,28 @@ export default function HomePage() {
     setSubmitError("");
 
     try {
-      const societyRef = ref(db, `societies/${editingSocietyId}`);
-      await update(societyRef, {
+      const values = {
         name: formData.name,
         address: formData.address,
         contactNumber: formData.contactNumber,
         ownerName: formData.ownerName,
+      };
+      const previous = societies.find((x) => x.id === editingSocietyId);
+      await saveChanges(under(`societies/${editingSocietyId}`, values), {
+        societyId: editingSocietyId,
+        action: "update",
+        entity: "society",
+        entityId: editingSocietyId,
+        summary: `Changed society ${values.name}`,
+        before: previous
+          ? {
+              name: previous.name,
+              address: previous.address,
+              contactNumber: previous.contactNumber,
+              ownerName: previous.ownerName,
+            }
+          : null,
+        after: values,
       });
 
       setIsEditModalOpen(false);
@@ -195,8 +207,18 @@ export default function HomePage() {
     setSubmitting(true);
 
     try {
-      const societyRef = ref(db, `societies/${deletingSocietyId}`);
-      await remove(societyRef);
+      const deleting = societies.find((x) => x.id === deletingSocietyId);
+      await saveChanges(
+        { [`societies/${deletingSocietyId}`]: null },
+        {
+          societyId: deletingSocietyId,
+          action: "delete",
+          entity: "society",
+          entityId: deletingSocietyId,
+          summary: `Deleted society ${deleting?.name || ""}`.trim(),
+          before: deleting || null,
+        },
+      );
 
       setIsDeleteConfirmOpen(false);
       setDeletingSocietyId(null);
