@@ -83,15 +83,23 @@ export function checkRegister(r: MemberRegister): string {
 /** Shares held by more than one member at the same time. */
 export function overlappingShares(members: RegisterMember[]): Array<[RegisterMember, RegisterMember]> {
   const holders = members.filter((m) => m.register?.shareFrom != null && m.register?.shareTo != null);
+  const byId = new Map(members.map((m) => [m.id, m]));
+  // A buyer takes over the seller's certificate, also down a chain of sales.
+  const passesTo = (from: RegisterMember, to: RegisterMember) => {
+    let m: RegisterMember | undefined = from;
+    for (let i = 0; m?.nextMemberId && i < members.length; i++) {
+      if (m.nextMemberId === to.id) return true;
+      m = byId.get(m.nextMemberId);
+    }
+    return false;
+  };
   const out: Array<[RegisterMember, RegisterMember]> = [];
   holders.forEach((a, i) =>
     holders.slice(i + 1).forEach((b) => {
       const ra = a.register as MemberRegister;
       const rb = b.register as MemberRegister;
       const overlap = (ra.shareFrom as number) <= (rb.shareTo as number) && (rb.shareFrom as number) <= (ra.shareTo as number);
-      // A buyer takes over the seller's certificate.
-      const transfer = a.nextMemberId === b.id || b.nextMemberId === a.id;
-      if (overlap && !transfer) out.push([a, b]);
+      if (overlap && !passesTo(a, b) && !passesTo(b, a)) out.push([a, b]);
     }),
   );
   return out;

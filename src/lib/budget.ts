@@ -87,7 +87,9 @@ export function fromLastYear(rows: BudgetRow[], increasePercent: number): Record
   const out: Record<string, number> = {};
   rows.forEach((r) => {
     if (!r.lastYear) return;
-    out[r.account] = Math.ceil((r.lastYear * (1 + (increasePercent || 0) / 100)) / 100) * 100;
+    // Round to paise first: 3000 × 1.1 is 3300.0000000000005 in floating point.
+    const raised = r2(r.lastYear * (1 + (increasePercent || 0) / 100));
+    out[r.account] = Math.ceil(raised / 100) * 100;
   });
   return out;
 }
