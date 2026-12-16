@@ -104,6 +104,8 @@ interface MemberRecord {
   name?: string;
   wing?: string;
   flatNumber?: string;
+  contactNumber?: string;
+  email?: string;
   societyId?: string;
   userId?: string;
   joinDate?: number | null;
@@ -114,6 +116,9 @@ interface MemberRecord {
 }
 
 type LegacyBalances = Record<string, Record<string, number>>;
+
+/** A member with the details used to send them their statement. */
+type LedgerMember = DuesMember & { contactNumber?: string; email?: string };
 
 const MEMBER_PREFIX = "m:";
 const PERSON_PREFIX = "p:";
@@ -178,7 +183,7 @@ export default function LedgerPage() {
   const [society, setSociety] = useState<Society | null>(null);
   const [year, setYear] = useState<FinancialYearRecord | null>(null);
   const [societyYears, setSocietyYears] = useState<FinancialYearEntry[]>([]);
-  const [members, setMembers] = useState<DuesMember[]>([]);
+  const [members, setMembers] = useState<LedgerMember[]>([]);
   const [societyTransactions, setSocietyTransactions] = useState<
     LedgerTransaction[]
   >([]);
@@ -234,11 +239,13 @@ export default function LedgerPage() {
 
       // Members (including former members of transferred flats)
       const memberRecords = await loadSocietyRecords<MemberRecord>("members", societyId, ownerId);
-      const membersData: DuesMember[] = memberRecords.map((value) => ({
+      const membersData: LedgerMember[] = memberRecords.map((value) => ({
         id: value.id,
         name: value.name || "",
         wing: value.wing || "",
         flatNumber: value.flatNumber || "",
+        contactNumber: value.contactNumber || "",
+        email: value.email || "",
         joinDate: value.joinDate ?? null,
         exitDate: value.exitDate ?? null,
         previousMemberId: value.previousMemberId ?? null,
@@ -1134,7 +1141,8 @@ export default function LedgerPage() {
                   statement={statement}
                   location={formatMemberLocation(member)}
                   link={year?.statementLinks?.[member.id] || null}
-                  contactNumber={(member as { contactNumber?: string }).contactNumber}
+                  contactNumber={(member as LedgerMember).contactNumber}
+                  email={(member as LedgerMember).email}
                   canShare={canEditSociety}
                   onChanged={fetchData}
                 />

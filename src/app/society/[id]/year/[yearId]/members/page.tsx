@@ -23,6 +23,7 @@ import {
 } from "@/components/ui";
 import { formatMoney } from "@/lib/format";
 import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
+import { isEmail } from "@/lib/send";
 import {
   type MemberDuesRecord,
   type TransferBalanceMode,
@@ -42,6 +43,7 @@ interface Member {
   wing: string;
   flatNumber: string;
   contactNumber: string;
+  email?: string;
   createdAt: number;
   joinDate?: number | null;
   exitDate?: number | null;
@@ -66,6 +68,7 @@ interface MemberRecord {
   wing?: string;
   flatNumber?: string;
   contactNumber?: string;
+  email?: string;
   societyId?: string;
   userId?: string;
   createdAt?: number;
@@ -87,6 +90,7 @@ const emptyForm = {
   flatNumber: "",
   name: "",
   contactNumber: "",
+  email: "",
   joinDate: "",
   exitDate: "",
 };
@@ -95,6 +99,7 @@ const emptyTransferForm = {
   transferDate: "",
   name: "",
   contactNumber: "",
+  email: "",
   balanceMode: "settle" as TransferBalanceMode,
 };
 
@@ -173,6 +178,7 @@ export default function MembersPage() {
         wing: value.wing || "",
         flatNumber: value.flatNumber || "",
         contactNumber: value.contactNumber || "",
+        email: value.email || "",
         createdAt: value.createdAt || Date.now(),
       }));
       setMembers(orderMembersByFlat(membersData));
@@ -232,6 +238,7 @@ export default function MembersPage() {
       flatNumber: member.flatNumber || "",
       name: member.name || "",
       contactNumber: member.contactNumber || "",
+      email: member.email || "",
       joinDate: dateOrEmpty(member.joinDate),
       exitDate: dateOrEmpty(member.exitDate),
     });
@@ -287,6 +294,10 @@ export default function MembersPage() {
       alert("Please enter a valid 'Member since' date (dd/mm/yyyy).");
       return;
     }
+    if (formData.email.trim() && !isEmail(formData.email)) {
+      alert("Please check the e-mail address, or leave it empty.");
+      return;
+    }
 
     setSubmitting(true);
     try {
@@ -296,6 +307,7 @@ export default function MembersPage() {
         flatNumber: formData.flatNumber,
         name: formData.name,
         contactNumber: formData.contactNumber,
+        email: formData.email.trim(),
         joinDate,
         societyId,
         userId: ownerId || user.uid,
@@ -346,6 +358,10 @@ export default function MembersPage() {
       alert("Please enter a valid 'Left / transferred on' date (dd/mm/yyyy).");
       return;
     }
+    if (formData.email.trim() && !isEmail(formData.email)) {
+      alert("Please check the e-mail address, or leave it empty.");
+      return;
+    }
     if (joinDate !== null && exitDate !== null && exitDate <= joinDate) {
       alert("'Left / transferred on' must be after 'Member since'.");
       return;
@@ -384,6 +400,7 @@ export default function MembersPage() {
           flatNumber: formData.flatNumber,
           name: formData.name,
           contactNumber: formData.contactNumber,
+          email: formData.email.trim(),
           joinDate,
           exitDate,
           previousMemberId: memberToEdit.previousMemberId || null,
@@ -439,6 +456,10 @@ export default function MembersPage() {
       alert("Please enter the new owner's name.");
       return;
     }
+    if (transferForm.email.trim() && !isEmail(transferForm.email)) {
+      alert("Please check the new owner's e-mail address, or leave it empty.");
+      return;
+    }
     if (
       memberToTransfer.joinDate &&
       transferDateValue <= memberToTransfer.joinDate
@@ -457,6 +478,7 @@ export default function MembersPage() {
         flatNumber: memberToTransfer.flatNumber,
         name: transferForm.name.trim(),
         contactNumber: transferForm.contactNumber,
+        email: transferForm.email.trim(),
         joinDate: transferDateValue,
         previousMemberId: memberToTransfer.id,
         transferBalance: transferForm.balanceMode,
@@ -652,6 +674,7 @@ export default function MembersPage() {
                     {member.contactNumber}
                   </p>
                 )}
+                {member.email && <p className="break-all text-sm text-slate-500">{member.email}</p>}
               </div>
               {statusBadge(member)}
             </div>
@@ -731,6 +754,7 @@ export default function MembersPage() {
                       {member.contactNumber}
                     </p>
                   )}
+                  {member.email && <p className="break-all text-xs text-slate-500">{member.email}</p>}
                   {renderTransferNotes(member)}
                 </td>
                 <td>
@@ -848,6 +872,20 @@ export default function MembersPage() {
           }
           className="input"
           placeholder="e.g. 98765 43210"
+        />
+      </Field>
+      <Field
+        label="E-mail (optional)"
+        htmlFor={`${prefix}-email`}
+        hint="For sending bills, receipts and reminders by e-mail."
+      >
+        <input
+          id={`${prefix}-email`}
+          type="email"
+          value={formData.email}
+          onChange={(e) => setFormData({ ...formData, email: e.target.value })}
+          className="input"
+          placeholder="e.g. name@example.com"
         />
       </Field>
     </>
@@ -1200,6 +1238,15 @@ export default function MembersPage() {
                     contactNumber: e.target.value,
                   })
                 }
+                className="input"
+              />
+            </Field>
+            <Field label="New owner's e-mail (optional)" htmlFor="transfer-email">
+              <input
+                id="transfer-email"
+                type="email"
+                value={transferForm.email}
+                onChange={(e) => setTransferForm({ ...transferForm, email: e.target.value })}
                 className="input"
               />
             </Field>

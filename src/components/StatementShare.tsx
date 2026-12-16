@@ -11,8 +11,9 @@ import {
   newStatementToken,
   statementUrl,
 } from "@/lib/publicStatement";
-import { normaliseSociety, paymentDetailLines, whatsappLink } from "@/lib/society";
+import { normaliseSociety, paymentDetailLines } from "@/lib/society";
 import { Modal } from "@/components/Modal";
+import { SendButtons } from "@/components/SendButtons";
 import { Icon } from "@/components/Icon";
 import { Alert } from "@/components/ui";
 
@@ -30,6 +31,7 @@ export function StatementShare({
   location,
   link,
   contactNumber,
+  email,
   canShare,
   onChanged,
 }: {
@@ -41,6 +43,7 @@ export function StatementShare({
   location: string;
   link: StatementLink | null;
   contactNumber?: string;
+  email?: string;
   canShare: boolean;
   onChanged: () => void;
 }) {
@@ -50,6 +53,7 @@ export function StatementShare({
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
   const member = statement.member;
+  const societyName = normaliseSociety(society).name;
   const url = link ? statementUrl(typeof window === "undefined" ? "" : window.location.origin, link.token) : "";
 
   if (!canShare && !link) return null;
@@ -166,17 +170,13 @@ export function StatementShare({
                 adding receipts or bills.
               </p>
               <div className="flex flex-wrap gap-2">
-                <a
+                <SendButtons
                   className="btn btn-secondary btn-sm"
-                  href={whatsappLink(
-                    `Dear ${member.name}, your maintenance statement for FY ${yearLabel}${location ? ` (${location})` : ""}: ${url}`,
-                    contactNumber,
-                  )}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  <Icon name="message" /> Send on WhatsApp
-                </a>
+                  text={`Dear ${member.name}, your maintenance statement for FY ${yearLabel}${location ? ` (${location})` : ""}: ${url}`}
+                  subject={`${societyName || "Society"} – Your maintenance statement, FY ${yearLabel}`}
+                  phone={contactNumber}
+                  email={email}
+                />
                 <a className="btn btn-ghost btn-sm" href={url} target="_blank" rel="noopener noreferrer">
                   Open
                 </a>

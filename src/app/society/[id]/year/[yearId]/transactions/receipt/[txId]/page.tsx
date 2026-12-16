@@ -9,7 +9,7 @@ import { Alert, EmptyState, PageHeader, PageLoader } from "@/components/ui";
 import { amountInWords, formatAmount, formatMoney } from "@/lib/format";
 import { formatDate } from "@/lib/dateFormat";
 import { formatMemberLocation, isIncomeFromMember } from "@/lib/memberDues";
-import { whatsappLink } from "@/lib/society";
+import { SendButtons } from "@/components/SendButtons";
 import { useYearData } from "@/lib/useYearData";
 
 const METHOD: Record<string, string> = {
@@ -91,26 +91,26 @@ export default function ReceiptPage() {
     .filter(Boolean)
     .join("\n");
 
-  const phone = member ? data.members.find((m) => m.id === member.id)?.contactNumber : undefined;
+  const contact = member ? data.members.find((m) => m.id === member.id) : undefined;
+  const phone = contact?.contactNumber;
 
   return (
     <div className="page">
       <div className="no-print">
         <PageHeader
           title={`Receipt ${t.receiptNumber || ""}`.trim()}
-          description="Print it, save it as PDF from the print window, or send it on WhatsApp."
+          description="Print it, save it as PDF from the print window, or send it by WhatsApp, SMS or e-mail."
           back={{ href: back, label: "Transactions" }}
           actions={
             <>
               {!t.cancelled && !t.bounced && (
-                <a
+                <SendButtons
                   className="btn btn-secondary"
-                  href={whatsappLink(message, phone)}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  <Icon name="message" /> WhatsApp
-                </a>
+                  text={message}
+                  subject={`${society.name || "Society"} – Receipt no. ${t.receiptNumber || "—"}`}
+                  phone={phone}
+                  email={contact?.email}
+                />
               )}
               <button type="button" className="btn btn-primary" onClick={() => window.print()}>
                 <Icon name="printer" /> Print

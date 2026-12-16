@@ -22,7 +22,9 @@ import {
 import { useAuth } from "@/context/AuthContext";
 import { useYearAccess } from "@/context/SocietyAccess";
 import { saveChanges, saveErrorMessage } from "@/lib/audit";
-import { type SocietyProfile, hasPaymentDetails, paymentDetailLines, whatsappLink } from "@/lib/society";
+import { type SocietyProfile, hasPaymentDetails, paymentDetailLines } from "@/lib/society";
+import { SEND_LABELS, type SendVia, type SentMark, sentLabel } from "@/lib/send";
+import { SendButtons } from "@/components/SendButtons";
 import { UpiQr } from "@/components/UpiQr";
 import { useYearData } from "@/lib/useYearData";
 
@@ -48,6 +50,10 @@ export default function BillsPage() {
   const { canEdit } = useYearAccess();
   const [issuing, setIssuing] = useState(false);
   const [issueError, setIssueError] = useState("");
+  const [view, setView] = useState<"bills" | "send">("bills");
+  const [notSentOnly, setNotSentOnly] = useState(false);
+  // Sent marks saved in this visit ("month/member" → mark, null = cleared).
+  const [sentLocal, setSentLocal] = useState<Record<string, SentMark | null>>({});
 
   const selectedMonth = month ?? defaultMonth(months, now);
 
@@ -55,6 +61,7 @@ export default function BillsPage() {
     () => new Map(data.members.map((m) => [m.id, m.contactNumber])),
     [data.members],
   );
+  const emails = useMemo(() => new Map(data.members.map((m) => [m.id, m.email || ""])), [data.members]);
 
   const bills = useMemo(() => {
     if (selectedMonth === null) return [];
@@ -101,6 +108,48 @@ export default function BillsPage() {
   const key = selectedMonth !== null ? monthKey(selectedMonth) : "";
   const issued = key ? data.year?.issuedBills?.[key] || null : null;
   const changes = issued ? billChanges(bills, issued) : [];
+
+  const sentFor = (memberId: string): SentMark | null => {
+    const local = sentLocal[`${key}/${memberId}`];
+    return local !== undefined ? local : data.year?.billsSent?.[key]?.[memberId] || null;
+  };
+  const sentCount = bills.filter((b) => sentFor(b.memberId)).length;
+  const changedSinceSent = bills.filter((b) => {
+    const mark = sentFor(b.memberId);
+    return mark?.total !== undefined && Math.abs(mark.total - b.totalPayable) > 0.005;
+  }).length;
+
+  const saveSent = async (bill: Bill, mark: SentMark | null) => {
+    const id = `${key}/${bill.memberId}`;
+    const before = sentFor(bill.memberId);
+    const who = `${bill.location ? `${bill.location} ` : ""}${bill.memberName}`;
+    setSentLocal((m) => ({ ...m, [id]: mark }));
+    setIssueError("");
+    try {
+      await saveChanges(
+        { [`financialYears/${yearId}/billsSent/${id}`]: mark },
+        {
+          societyId,
+          yearId,
+          action: mark ? "send" : "update",
+          entity: "bills",
+          entityId: id,
+          summary: mark
+            ? `Sent the ${monthName(bill.billDate)} bill of ${who} (${formatMoney(bill.totalPayable)}) by ${SEND_LABELS[mark.via]}`
+            : `Marked the ${monthName(bill.billDate)} bill of ${who} as not sent`,
+          before,
+          after: mark,
+        },
+      );
+    } catch (error) {
+      setSentLocal((m) => ({ ...m, [id]: before }));
+      setIssueError(saveErrorMessage(error));
+    }
+  };
+  const markSent = (bill: Bill, via: SendVia) => {
+    if (!canEdit) return;
+    saveSent(bill, { at: Date.now(), via, byEmail: user?.email || null, total: bill.totalPayable });
+  };
 
   const issueBills = async () => {
     if (!user || selectedMonth === null || bills.length === 0) return;
@@ -164,10 +213,12 @@ export default function BillsPage() {
                     <Icon name="check" /> {issuing ? "Saving…" : "Mark as issued"}
                   </button>
                 )}
-                <button type="button" className="btn btn-primary" onClick={() => window.print()}>
-                  <Icon name="printer" /> Print {shown.length === bills.length ? "all" : shown.length} bill
-                  {shown.length === 1 ? "" : "s"}
-                </button>
+                {view === "bills" && (
+                  <button type="button" className="btn btn-primary" onClick={() => window.print()}>
+                    <Icon name="printer" /> Print {shown.length === bills.length ? "all" : shown.length} bill
+                    {shown.length === 1 ? "" : "s"}
+                  </button>
+                )}
               </>
             )
           }
@@ -257,6 +308,34 @@ export default function BillsPage() {
                 </div>
               </dl>
             </div>
+            {bills.length > 0 && (
+              <div className="flex flex-wrap items-center gap-3">
+                <div className="flex gap-1 rounded-xl bg-slate-100 p-1" role="tablist" aria-label="Show">
+                  {(
+                    [
+                      ["bills", "Bills"],
+                      ["send", `Send list · ${sentCount} of ${bills.length} sent`],
+                    ] as const
+                  ).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      role="tab"
+                      aria-selected={view === id}
+                      className={`btn btn-sm ${view === id ? "bg-white text-slate-900 shadow-sm" : "btn-ghost"}`}
+                      onClick={() => setView(id)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                {changedSinceSent > 0 && (
+                  <Badge tone="amber">
+                    {changedSinceSent} bill{changedSinceSent === 1 ? "" : "s"} changed after sending
+                  </Badge>
+                )}
+              </div>
+            )}
             {issueError && <Alert tone="danger">{issueError}</Alert>}
             {issued && (
               <Alert
@@ -320,6 +399,18 @@ export default function BillsPage() {
                 }
               />
             </div>
+          ) : view === "send" ? (
+            <SendList
+              bills={notSentOnly ? shown.filter((b) => !sentFor(b.memberId)) : shown}
+              society={data.society}
+              emails={emails}
+              sentFor={sentFor}
+              canEdit={canEdit}
+              onSend={markSent}
+              onClear={(bill) => saveSent(bill, null)}
+              notSentOnly={notSentOnly}
+              setNotSentOnly={setNotSentOnly}
+            />
           ) : (
             (printOnly ? shown.filter((b) => b.memberId === printOnly) : shown).map((bill) => (
               <BillSheet
@@ -329,9 +420,120 @@ export default function BillsPage() {
                 terms={terms}
                 interestOn={isInterestOn(data.interest)}
                 onPrint={() => setPrintOnly(bill.memberId)}
+                email={emails.get(bill.memberId)}
+                sent={sentFor(bill.memberId)}
+                onSend={(via) => markSent(bill, via)}
               />
             ))
           )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+const billSubject = (bill: Bill, society: SocietyProfile) =>
+  `${society.name || "Society"} – Maintenance bill ${monthName(bill.billDate)}${bill.location ? ` – ${bill.location}` : ""}`;
+
+function SentNote({ bill, mark }: { bill: Bill; mark: SentMark | null }) {
+  if (!mark) return <span className="text-xs text-slate-400">Not sent</span>;
+  const changed = mark.total !== undefined && Math.abs(mark.total - bill.totalPayable) > 0.005;
+  return (
+    <span className="flex flex-wrap items-center gap-1.5 text-xs text-slate-600">
+      <Icon name="check" className="h-3.5 w-3.5 text-emerald-600" />
+      Sent {sentLabel(mark, formatDate)}
+      {changed && <Badge tone="amber">Was {formatMoney(mark.total as number)}: send again</Badge>}
+    </span>
+  );
+}
+
+function SendList({
+  bills,
+  society,
+  emails,
+  sentFor,
+  canEdit,
+  onSend,
+  onClear,
+  notSentOnly,
+  setNotSentOnly,
+}: {
+  bills: Bill[];
+  society: SocietyProfile;
+  emails: Map<string, string>;
+  sentFor: (memberId: string) => SentMark | null;
+  canEdit: boolean;
+  onSend: (bill: Bill, via: SendVia) => void;
+  onClear: (bill: Bill) => void;
+  notSentOnly: boolean;
+  setNotSentOnly: (v: boolean) => void;
+}) {
+  return (
+    <div className="card no-print overflow-hidden">
+      <div className="flex flex-col gap-2 border-b border-slate-200 p-4 sm:flex-row sm:items-center sm:justify-between">
+        <p className="text-sm text-slate-600">
+          Each button opens WhatsApp, your SMS app or your e-mail app with the bill filled in; press send there.
+          {canEdit ? " The bill is then ticked as sent." : ""}
+        </p>
+        <label className="flex shrink-0 items-center gap-2 text-sm text-slate-700">
+          <input type="checkbox" checked={notSentOnly} onChange={(e) => setNotSentOnly(e.target.checked)} />
+          Not sent yet only
+        </label>
+      </div>
+      {bills.length === 0 ? (
+        <p className="p-6 text-center text-sm text-slate-500">Every bill here has been sent.</p>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="table text-sm">
+            <thead>
+              <tr>
+                <th>Flat</th>
+                <th>Member</th>
+                <th className="num">Payable</th>
+                <th>Send</th>
+                <th>Sent</th>
+              </tr>
+            </thead>
+            <tbody>
+              {bills.map((bill) => {
+                const mark = sentFor(bill.memberId);
+                return (
+                  <tr key={bill.memberId}>
+                    <td className="whitespace-nowrap font-semibold text-slate-900">{bill.location || "—"}</td>
+                    <td>{bill.memberName}</td>
+                    <td className="num">{bill.totalPayable > 0 ? formatMoney(bill.totalPayable) : "—"}</td>
+                    <td>
+                      <div className="flex flex-wrap gap-1">
+                        <SendButtons
+                          text={billMessage(bill, society, formatMoney, formatDate)}
+                          subject={billSubject(bill, society)}
+                          phone={bill.contactNumber}
+                          email={emails.get(bill.memberId)}
+                          onSend={(via) => onSend(bill, via)}
+                        />
+                      </div>
+                    </td>
+                    <td>
+                      <div className="flex items-center gap-1">
+                        <SentNote bill={bill} mark={mark} />
+                        {mark && canEdit && (
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-icon btn-sm"
+                            aria-label={`Mark the bill of ${bill.memberName} as not sent`}
+                            title="Mark as not sent"
+                            onClick={() => onClear(bill)}
+                          >
+                            <Icon name="x" />
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
         </div>
       )}
     </div>
@@ -344,12 +546,18 @@ function BillSheet({
   terms,
   interestOn,
   onPrint,
+  email,
+  sent,
+  onSend,
 }: {
   bill: Bill;
   society: SocietyProfile;
   terms: string;
   interestOn: boolean;
   onPrint: () => void;
+  email?: string;
+  sent: SentMark | null;
+  onSend: (via: SendVia) => void;
 }) {
   const payment = paymentDetailLines(society);
   const message = billMessage(bill, society, formatMoney, formatDate);
@@ -364,16 +572,16 @@ function BillSheet({
             <Badge tone="green">Nothing to pay</Badge>
           )}
           {bill.upcoming && <Badge tone="amber">Upcoming</Badge>}
+          <SentNote bill={bill} mark={sent} />
         </div>
-        <div className="flex gap-2">
-          <a
-            className="btn btn-ghost btn-sm"
-            href={whatsappLink(message, bill.contactNumber)}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <Icon name="message" /> WhatsApp
-          </a>
+        <div className="flex flex-wrap gap-1">
+          <SendButtons
+            text={message}
+            subject={billSubject(bill, society)}
+            phone={bill.contactNumber}
+            email={email}
+            onSend={onSend}
+          />
           <button type="button" className="btn btn-secondary btn-sm" onClick={onPrint}>
             <Icon name="printer" /> Print
           </button>

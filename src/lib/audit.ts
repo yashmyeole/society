@@ -20,7 +20,8 @@ export type AuditAction =
   | "issue"
   | "share"
   | "unshare"
-  | "clear";
+  | "clear"
+  | "send";
 
 export type AuditEntity =
   | "society"
@@ -39,7 +40,8 @@ export type AuditEntity =
   | "vendor"
   | "budget"
   | "register"
-  | "statement-link";
+  | "statement-link"
+  | "reminder";
 
 export const AUDIT_ACTION_LABELS: Record<AuditAction, string> = {
   create: "Added",
@@ -54,6 +56,7 @@ export const AUDIT_ACTION_LABELS: Record<AuditAction, string> = {
   share: "Shared",
   unshare: "Stopped sharing",
   clear: "Bank clearing",
+  send: "Sent",
 };
 
 export const AUDIT_ENTITY_LABELS: Record<AuditEntity, string> = {
@@ -74,6 +77,7 @@ export const AUDIT_ENTITY_LABELS: Record<AuditEntity, string> = {
   budget: "Budget",
   register: "Registers",
   "statement-link": "Statement link",
+  reminder: "Reminder",
 };
 
 export interface AuditInput {

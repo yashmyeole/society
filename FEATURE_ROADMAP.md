@@ -128,17 +128,26 @@ reconciliation) · Ledger · Billing · **Members** (Members | Registers) ·
 * Enter last year's balance sheet figures in **Accounts → Setup** and the FDs
   held on 1 April, or the balance sheet shows negative investments.
 
-### Phase 3 – still open
+### Phase 3 – in progress
 
-1. **E-mail / SMS sending** of bills, receipts and reminders (needs a mail or
-   SMS provider and the members' consent).
-2. **Member portal with sign-in** – members see all their years, raise
-   complaints; today they get one shared statement link at a time.
+1. **Sending bills, receipts and reminders – built (December 2026), without a
+   provider.** WhatsApp, SMS and e-mail buttons on bills, receipts, reminders
+   and statement links open the treasurer's own app with the message filled
+   in; the treasurer presses send (one-to-one, nothing goes out on its own).
+   **Billing → Bills → Send list** ticks who was sent which month's bill and
+   flags a bill that changed after it was sent; **Defaulters** records each
+   reminder (when, how, amount). Members have an optional e-mail. Sending
+   automatically in bulk would need an account with an e-mail/SMS provider
+   (and DLT registration for SMS in India) and the members' consent.
+2. **Member portal with sign-in** – members see all their years; today they
+   get one shared statement link at a time. Needs new database rules, so it
+   waits for the rules tests.
 3. **GST returns** for societies above the limit (GSTR-1/3B working).
-4. **Auto-import from the bank** (account aggregator) instead of statement
-   files.
-5. **Tests in the repository** – the checks run while building Phase 2 live
-   outside it; move them into a test runner with the rules emulator.
+4. **Auto-import from the bank** – needs registration as an account
+   aggregator user (FIU); not practical for this app. Statement import
+   (CSV/xlsx) covers it.
+5. **Tests in the repository** – rules tests in the Firebase emulator are
+   being written; the unit tests run while building Phases 2 and 3 follow.
 
 ---
 

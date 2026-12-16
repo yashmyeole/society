@@ -15,7 +15,11 @@ import {
   orderMembersByFlat,
 } from "@/lib/memberDues";
 import { AGE_BUCKETS, type DuesAgeing, ageDues, reminderMessage, yearAsOf } from "@/lib/reports";
-import { whatsappLink, whatsappNumber } from "@/lib/society";
+import { SendButtons } from "@/components/SendButtons";
+import { useAuth } from "@/context/AuthContext";
+import { useYearAccess } from "@/context/SocietyAccess";
+import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
+import { SEND_LABELS, type SendVia, type SentMark, sentLabel } from "@/lib/send";
 import { downloadTables, fileName } from "@/lib/tableExcel";
 import { useYearData } from "@/lib/useYearData";
 
@@ -30,6 +34,11 @@ export default function DefaultersPage() {
   const [filter, setFilter] = useState<Filter>("all");
   const [search, setSearch] = useState("");
   const [exporting, setExporting] = useState(false);
+  const { user } = useAuth();
+  const { canEdit } = useYearAccess();
+  // Reminders recorded in this visit, per member.
+  const [remindedNow, setRemindedNow] = useState<Record<string, SentMark[]>>({});
+  const [remindError, setRemindError] = useState("");
 
   const yearLabel = data.year?.year;
   const asOf = yearAsOf(yearLabel);
@@ -49,6 +58,44 @@ export default function DefaultersPage() {
     () => new Map(data.members.map((m) => [m.id, m.contactNumber])),
     [data.members],
   );
+  const emails = useMemo(() => new Map(data.members.map((m) => [m.id, m.email || ""])), [data.members]);
+
+  /** Newest first. */
+  const remindersOf = (memberId: string): SentMark[] =>
+    [...Object.values(data.year?.reminders?.[memberId] || {}), ...(remindedNow[memberId] || [])].sort(
+      (a, b) => b.at - a.at,
+    );
+  const reminderNote = (memberId: string) => {
+    const list = remindersOf(memberId);
+    if (list.length === 0) return "";
+    return `Reminded ${list.length === 1 ? "once" : `${list.length} times`}, last ${sentLabel(list[0], formatDate)}`;
+  };
+
+  const recordReminder = async (a: DuesAgeing, via: SendVia) => {
+    if (!canEdit) return;
+    const m = a.statement.member;
+    const mark: SentMark = { at: Date.now(), via, byEmail: user?.email || null, total: a.total };
+    setRemindedNow((r) => ({ ...r, [m.id]: [...(r[m.id] || []), mark] }));
+    setRemindError("");
+    try {
+      const path = `financialYears/${yearId}/reminders/${m.id}`;
+      await saveChanges(
+        { [`${path}/${newKey(path)}`]: mark },
+        {
+          societyId,
+          yearId,
+          action: "send",
+          entity: "reminder",
+          entityId: m.id,
+          summary: `Reminded ${[formatMemberLocation(m), m.name].filter(Boolean).join(" ")} of ${formatMoney(a.total)} due, by ${SEND_LABELS[via]}`,
+          after: mark,
+        },
+      );
+    } catch (error) {
+      setRemindedNow((r) => ({ ...r, [m.id]: (r[m.id] || []).filter((x) => x !== mark) }));
+      setRemindError(saveErrorMessage(error));
+    }
+  };
 
   const shown = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -85,6 +132,7 @@ export default function DefaultersPage() {
               { header: "Total", money: true },
               { header: "Of which interest", money: true },
               { header: "Unpaid since", width: 13 },
+              { header: "Reminders", width: 34 },
             ],
             rows: shown.map((a) => [
               formatMemberLocation(a.statement.member),
@@ -94,6 +142,7 @@ export default function DefaultersPage() {
               a.total,
               a.interest || null,
               a.oldestDate ? formatDate(a.oldestDate) : "",
+              reminderNote(a.statement.member.id),
             ]),
             footer: [
               [
@@ -103,6 +152,7 @@ export default function DefaultersPage() {
                 ...buckets.map((b) => sum(shown, (a) => a.buckets[b.key])),
                 sum(shown, (a) => a.total),
                 sum(shown, (a) => a.interest),
+                "",
                 "",
               ],
             ],
@@ -193,6 +243,11 @@ export default function DefaultersPage() {
             />
           </div>
 
+          {remindError && (
+            <div className="no-print">
+              <Alert tone="danger">{remindError}</Alert>
+            </div>
+          )}
           <div className="no-print flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="segmented" role="group" aria-label="Show">
               <button type="button" aria-pressed={filter === "all"} onClick={() => setFilter("all")}>
@@ -269,6 +324,9 @@ export default function DefaultersPage() {
                               {a.overThreeMonths && <Badge tone="amber">3+ months</Badge>}
                               {a.interest > 0 && <span>· incl. interest {formatMoney(a.interest)}</span>}
                             </span>
+                            {reminderNote(m.id) && (
+                              <span className="block text-xs text-slate-500">{reminderNote(m.id)}</span>
+                            )}
                           </td>
                           {buckets.map((b) => (
                             <td key={b.key} className="num">
@@ -282,18 +340,17 @@ export default function DefaultersPage() {
                           <td className="num font-bold text-red-600">{formatMoney(a.total)}</td>
                           <td className="no-print">
                             <div className="flex justify-end gap-1">
-                              <a
-                                className="btn btn-ghost btn-sm"
-                                href={whatsappLink(
-                                  reminderMessage(a, data.society, asOf, formatMoney, formatDate),
-                                  phone,
-                                )}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                title={whatsappNumber(phone) ? `Send to ${phone}` : "No mobile number saved – pick the chat in WhatsApp"}
-                              >
-                                <Icon name="message" /> Remind
-                              </a>
+                              <SendButtons
+                                compact
+                                action="Remind"
+                                text={reminderMessage(a, data.society, asOf, formatMoney, formatDate)}
+                                subject={`${data.society.name || "Society"} – Payment reminder${
+                                  formatMemberLocation(m) ? ` – ${formatMemberLocation(m)}` : ""
+                                }`}
+                                phone={phone}
+                                email={emails.get(m.id)}
+                                onSend={(via) => recordReminder(a, via)}
+                              />
                               <Link
                                 className="btn btn-ghost btn-sm"
                                 href={`${base}/ledger?member=${encodeURIComponent(m.id)}`}

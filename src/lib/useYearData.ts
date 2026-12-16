@@ -26,6 +26,7 @@ import type { ChartConfig, FixedDeposit, Journal, OpeningBalanceItem } from "@/l
 import type { Vendor } from "@/lib/tds";
 import type { YearBudget } from "@/lib/budget";
 import type { MemberRegister } from "@/lib/registers";
+import type { SentMark } from "@/lib/send";
 
 export interface YearData {
   id: string;
@@ -41,6 +42,10 @@ export interface YearData {
   interest?: unknown;
   /** Bills issued per month ("2026-03"). */
   issuedBills?: Record<string, IssuedBills>;
+  /** Bills opened in WhatsApp, SMS or e-mail: month key → member → mark. */
+  billsSent?: Record<string, Record<string, SentMark>>;
+  /** Payment reminders: member → reminder key → mark. */
+  reminders?: Record<string, Record<string, SentMark>>;
   /** Bank statement balance per month end ("2026-03"). */
   brs?: Record<string, { balance: number; savedAt?: number; byEmail?: string; source?: string }>;
   /** Uncleared cheques from before the first year kept in the app. */
@@ -58,6 +63,7 @@ export interface YearData {
 
 export interface YearMember extends DuesMember {
   contactNumber: string;
+  email?: string;
   /** Statutory register details (see registers.ts). */
   register?: MemberRegister | null;
 }
@@ -76,6 +82,7 @@ interface MemberRecord {
   wing?: string;
   flatNumber?: string;
   contactNumber?: string;
+  email?: string;
   societyId?: string;
   userId?: string;
   joinDate?: number | null;
@@ -137,6 +144,7 @@ export function useYearData(societyId: string, yearId: string) {
             wing: m.wing || "",
             flatNumber: m.flatNumber || "",
             contactNumber: m.contactNumber || "",
+            email: m.email || "",
             joinDate: m.joinDate ?? null,
             exitDate: m.exitDate ?? null,
             previousMemberId: m.previousMemberId ?? null,
