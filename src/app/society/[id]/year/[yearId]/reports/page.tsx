@@ -74,7 +74,7 @@ export default function ReportsPage() {
       asOf,
     });
     const register = buildDemandRegister(relevant, yearLabel);
-    const receiptCheck = checkReceiptNumbers(data.transactions);
+    const receiptCheck = checkReceiptNumbers(data.yearEntries);
     const ageing = relevant.map((s) => ageDues(s, yearLabel, asOf)).filter((a): a is NonNullable<typeof a> => !!a);
     const lowestCash = lowestCashBalance(data.transactions, opening.cash);
     let openingMismatch: { bank: number; cash: number } | null = null;
@@ -699,6 +699,39 @@ function ReceiptsView({ check, base }: { check: ReturnType<typeof checkReceiptNu
               </tbody>
             </table>
           </div>
+        </div>
+      )}
+
+      {check.cancelled.length > 0 && (
+        <div>
+          <h3 className="mb-2 font-semibold text-slate-900">Cancelled receipts</h3>
+          <div className="overflow-x-auto">
+            <table className="table border border-slate-200">
+              <thead>
+                <tr>
+                  <th>Receipt no.</th>
+                  <th>Date</th>
+                  <th>Received from</th>
+                  <th className="num">Amount</th>
+                  <th>Reason</th>
+                </tr>
+              </thead>
+              <tbody>
+                {check.cancelled.map((t) => (
+                  <tr key={t.id}>
+                    <td className="font-semibold">{t.receiptNumber || "—"}</td>
+                    <td className="whitespace-nowrap">{formatDate(t.date)}</td>
+                    <td>{t.memberName || t.incomeType || "—"}</td>
+                    <td className="num text-slate-400 line-through">{formatMoney(Number(t.amount) || 0)}</td>
+                    <td>{t.cancelled?.reason || "—"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <p className="mt-1 text-xs text-slate-500">
+            Keep the cancelled receipt (all copies) in the receipt book for the auditor.
+          </p>
         </div>
       )}
 

@@ -20,6 +20,7 @@ import {
   normaliseInterest,
 } from "@/lib/memberDues";
 import { type SocietyProfile, normaliseSociety } from "@/lib/society";
+import type { IssuedBills } from "@/lib/reports";
 
 export interface YearData {
   id: string;
@@ -33,6 +34,9 @@ export interface YearData {
   maintenance?: unknown;
   memberDues?: Record<string, MemberDuesRecord>;
   interest?: unknown;
+  /** Bills issued per month ("2026-03"). */
+  issuedBills?: Record<string, IssuedBills>;
+  lock?: unknown;
 }
 
 export interface YearMember extends DuesMember {

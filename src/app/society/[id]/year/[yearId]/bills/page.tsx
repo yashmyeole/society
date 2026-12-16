@@ -9,7 +9,19 @@ import { Alert, Badge, EmptyState, PageHeader, PageLoader } from "@/components/u
 import { amountInWords, formatAmount, formatMoney, monthName } from "@/lib/format";
 import { formatDate } from "@/lib/dateFormat";
 import { hasAnyDemand, isInterestOn, orderMembersByFlat } from "@/lib/memberDues";
-import { type Bill, billMessage, buildMonthBills, interestTerms, yearMonths } from "@/lib/reports";
+import {
+  type Bill,
+  billChanges,
+  billMessage,
+  buildMonthBills,
+  interestTerms,
+  issuedSnapshot,
+  monthKey,
+  yearMonths,
+} from "@/lib/reports";
+import { useAuth } from "@/context/AuthContext";
+import { useYearAccess } from "@/context/SocietyAccess";
+import { saveChanges, saveErrorMessage } from "@/lib/audit";
 import { type SocietyProfile, hasPaymentDetails, paymentDetailLines, whatsappLink } from "@/lib/society";
 import { useYearData } from "@/lib/useYearData";
 
@@ -31,6 +43,10 @@ export default function BillsPage() {
   const [search, setSearch] = useState("");
   const [printOnly, setPrintOnly] = useState<string | null>(null);
   const [now] = useState(() => Date.now());
+  const { user } = useAuth();
+  const { canEdit } = useYearAccess();
+  const [issuing, setIssuing] = useState(false);
+  const [issueError, setIssueError] = useState("");
 
   const selectedMonth = month ?? defaultMonth(months, now);
 
@@ -81,6 +97,46 @@ export default function BillsPage() {
     };
   }, [printOnly]);
 
+  const key = selectedMonth !== null ? monthKey(selectedMonth) : "";
+  const issued = key ? data.year?.issuedBills?.[key] || null : null;
+  const changes = issued ? billChanges(bills, issued) : [];
+
+  const issueBills = async () => {
+    if (!user || selectedMonth === null || bills.length === 0) return;
+    const reissue = !!issued;
+    if (
+      reissue &&
+      !window.confirm(
+        `Re-issue the ${monthName(selectedMonth)} bills? The saved copy is replaced with the bills as they are now (${changes.length} changed).`,
+      )
+    ) {
+      return;
+    }
+    setIssuing(true);
+    setIssueError("");
+    try {
+      const snapshot = issuedSnapshot(bills, issued, user);
+      await saveChanges(
+        { [`financialYears/${yearId}/issuedBills/${key}`]: snapshot },
+        {
+          societyId,
+          yearId,
+          action: "issue",
+          entity: "bills",
+          entityId: key,
+          summary: `${reissue ? `Re-issued (revision ${snapshot.revision})` : "Issued"} ${snapshot.count} bills for ${monthName(selectedMonth)} – total payable ${formatMoney(snapshot.payable)}`,
+          before: issued ? { revision: issued.revision, payable: issued.payable } : null,
+          after: { revision: snapshot.revision, payable: snapshot.payable, count: snapshot.count },
+        },
+      );
+      data.reload();
+    } catch (error) {
+      setIssueError(saveErrorMessage(error));
+    } finally {
+      setIssuing(false);
+    }
+  };
+
   if (data.loading) return <div className="page"><PageLoader /></div>;
   if (data.error) {
     return (
@@ -101,10 +157,17 @@ export default function BillsPage() {
           description={`A bill for each flat for the month: this month's charges, previous balance and interest. Print them or choose “Save as PDF” in the print window.`}
           actions={
             bills.length > 0 && (
-              <button type="button" className="btn btn-primary" onClick={() => window.print()}>
-                <Icon name="printer" /> Print {shown.length === bills.length ? "all" : shown.length} bill
-                {shown.length === 1 ? "" : "s"}
-              </button>
+              <>
+                {canEdit && !issued && selectedMonth !== null && selectedMonth <= now && (
+                  <button type="button" className="btn btn-secondary" disabled={issuing} onClick={issueBills}>
+                    <Icon name="check" /> {issuing ? "Saving…" : "Mark as issued"}
+                  </button>
+                )}
+                <button type="button" className="btn btn-primary" onClick={() => window.print()}>
+                  <Icon name="printer" /> Print {shown.length === bills.length ? "all" : shown.length} bill
+                  {shown.length === 1 ? "" : "s"}
+                </button>
+              </>
             )
           }
         />
@@ -193,6 +256,49 @@ export default function BillsPage() {
                 </div>
               </dl>
             </div>
+            {issueError && <Alert tone="danger">{issueError}</Alert>}
+            {issued && (
+              <Alert
+                tone={changes.length > 0 ? "warning" : "success"}
+                title={
+                  changes.length > 0
+                    ? `${changes.length} bill${changes.length === 1 ? "" : "s"} changed since they were issued`
+                    : `Issued on ${formatDate(issued.at)}${issued.revision > 1 ? ` (revision ${issued.revision})` : ""}`
+                }
+                action={
+                  changes.length > 0 && canEdit ? (
+                    <button type="button" className="btn btn-secondary btn-sm" disabled={issuing} onClick={issueBills}>
+                      Re-issue
+                    </button>
+                  ) : undefined
+                }
+              >
+                {changes.length > 0 ? (
+                  <>
+                    Issued on {formatDate(issued.at)}
+                    {issued.byEmail ? ` by ${issued.byEmail}` : ""}. An entry, demand or opening balance
+                    changed after that:{" "}
+                    {changes
+                      .slice(0, 6)
+                      .map((c) => {
+                        const bill = bills.find((b) => b.memberId === c.memberId);
+                        const who = bill ? `${bill.location || bill.memberName}` : c.name || "a former member";
+                        return `${who}: ${c.was === null ? "not billed" : formatMoney(c.was)} → ${
+                          c.now === null ? "no bill" : formatMoney(c.now)
+                        }`;
+                      })
+                      .join("; ")}
+                    {changes.length > 6 ? ` and ${changes.length - 6} more` : ""}. Send revised bills to these
+                    members and re-issue.
+                  </>
+                ) : (
+                  <>
+                    {issued.count} bills, total payable {formatMoney(issued.payable)}
+                    {issued.byEmail ? `, by ${issued.byEmail}` : ""}. The bills below still match.
+                  </>
+                )}
+              </Alert>
+            )}
             {selectedMonth !== null && selectedMonth > now && (
               <Alert tone="info">
                 This month hasn&apos;t started yet. Interest and payments up to the bill date will be

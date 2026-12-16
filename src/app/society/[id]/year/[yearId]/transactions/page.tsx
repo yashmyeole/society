@@ -9,7 +9,8 @@ import { useAuth } from "@/context/AuthContext";
 import { useYearAccess } from "@/context/SocietyAccess";
 import { loadSocietyRecords, loadYearTransactions } from "@/lib/access";
 import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
-import { describeEntry } from "@/lib/entries";
+import { activeEntries, describeEntry } from "@/lib/entries";
+import { getFinancialYearRange } from "@/lib/memberDues";
 import { Modal } from "@/components/Modal";
 import { DatePicker } from "@/components/DatePicker";
 import { SearchableSelect } from "@/components/SearchableSelect";
@@ -61,6 +62,12 @@ interface Transaction {
   expenseType?: string;
   chequeNumber?: string;
   createdAt: number;
+  /** Cancelled receipts keep their number but count for nothing. */
+  cancelled?: { at: number; reason?: string; by?: string; byEmail?: string } | null;
+  /** Set on a cheque receipt that came back unpaid. */
+  bounced?: { on: number; reversalId: string; chargesId?: string | null } | null;
+  /** Set on the reversal that a bounced cheque created. */
+  bounceOf?: string | null;
 }
 
 interface FinancialYear {
@@ -75,6 +82,7 @@ const paymentMethodOptions = [
   { value: "cash", label: "Cash" },
   { value: "cheque", label: "Cheque" },
   { value: "upi", label: "UPI" },
+  { value: "bank", label: "Bank transfer (NEFT/IMPS/auto-debit)" },
 ];
 
 const typeOptions = [
@@ -98,9 +106,15 @@ const CONTRA_HINT = "Contra = moving money between cash and bank.";
 const headNeedsMember = (incomeType: string) =>
   incomeType === "Member Contribution A/C" || incomeType === "Transfer Fee";
 
+const SHORT_METHOD: Record<string, string> = {
+  cash: "Cash",
+  cheque: "Cheque",
+  upi: "UPI",
+  bank: "Bank transfer",
+};
+
 const methodLabel = (method: string) =>
-  paymentMethodOptions.find((option) => option.value === method)?.label ||
-  (method ? method.charAt(0).toUpperCase() + method.slice(1) : "—");
+  SHORT_METHOD[method] || (method ? method.charAt(0).toUpperCase() + method.slice(1) : "—");
 
 const isReversal = (t: Transaction) =>
   t.transactionType === "income" && t.type === "debit";
@@ -142,6 +156,9 @@ function EntryIcon({ income, size = "md" }: { income: boolean; size?: "sm" | "md
 function EntryAmount({ t }: { t: Transaction }) {
   // Reversals reduce income, so they read as money going out.
   const positive = t.transactionType === "income" && !isReversal(t);
+  if (t.cancelled) {
+    return <span className="tabular font-semibold text-slate-400 line-through">{formatMoney(t.amount)}</span>;
+  }
   return (
     <span
       className={`tabular font-semibold ${positive ? "text-in" : "text-out"}`}
@@ -184,6 +201,11 @@ export default function TransactionsPage() {
   });
   const { user } = useAuth();
   const { ownerId, canEdit } = useYearAccess();
+  const [cancelling, setCancelling] = useState<Transaction | null>(null);
+  const [cancelReason, setCancelReason] = useState("");
+  const [bouncing, setBouncing] = useState<Transaction | null>(null);
+  const [bounceForm, setBounceForm] = useState({ date: "", charges: "" });
+  const [actionError, setActionError] = useState("");
 
   // Monthly view state
   const [selectedMonth, setSelectedMonth] = useState<string | "all">("all");
@@ -550,10 +572,12 @@ export default function TransactionsPage() {
     return "";
   };
 
-  const incomeTransactions = transactions.filter(
+  // Cancelled receipts stay in the list but count for nothing.
+  const countedEntries = activeEntries(transactions);
+  const incomeTransactions = countedEntries.filter(
     (t) => t.transactionType === "income",
   );
-  const expenseTransactions = transactions.filter(
+  const expenseTransactions = countedEntries.filter(
     (t) => t.transactionType === "expense",
   );
 
@@ -663,8 +687,14 @@ export default function TransactionsPage() {
     setSubmitting(true);
     try {
       const deleting = transactions.find((t) => t.id === deletingTransactionId);
+      const paths: Record<string, unknown> = { [`transactions/${deletingTransactionId}`]: null };
+      // Deleting the reversal of a bounced cheque makes the receipt count again.
+      const original = deleting?.bounceOf
+        ? transactions.find((t) => t.id === deleting.bounceOf)
+        : undefined;
+      if (original) paths[`transactions/${original.id}/bounced`] = null;
       await saveChanges(
-        { [`transactions/${deletingTransactionId}`]: null },
+        paths,
         {
           societyId,
           yearId,
@@ -684,6 +714,275 @@ export default function TransactionsPage() {
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const yearRange = getFinancialYearRange(year?.year);
+
+  const openCancel = (t: Transaction) => {
+    setCancelReason("");
+    setActionError("");
+    setCancelling(t);
+  };
+
+  const confirmCancel = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cancelling || !user) return;
+    if (!cancelReason.trim()) {
+      setActionError("Please give the reason, e.g. written by mistake, wrong amount.");
+      return;
+    }
+    setSubmitting(true);
+    setActionError("");
+    try {
+      const value = {
+        at: Date.now(),
+        reason: cancelReason.trim(),
+        by: user.uid,
+        byEmail: user.email || "",
+      };
+      await saveChanges(
+        { [`transactions/${cancelling.id}/cancelled`]: value },
+        {
+          societyId,
+          yearId,
+          action: "cancel",
+          entity: "transaction",
+          entityId: cancelling.id,
+          summary: `${describeEntry(cancelling)} – ${value.reason}`,
+          before: recordOf(cancelling),
+          after: { ...recordOf(cancelling), cancelled: value },
+        },
+      );
+      setCancelling(null);
+      fetchData();
+    } catch (error) {
+      setActionError(saveErrorMessage(error));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const restoreReceipt = async (t: Transaction) => {
+    if (!window.confirm(`Restore receipt ${t.receiptNumber}? It will count again in balances and the member's dues.`)) {
+      return;
+    }
+    try {
+      await saveChanges(
+        { [`transactions/${t.id}/cancelled`]: null },
+        {
+          societyId,
+          yearId,
+          action: "restore",
+          entity: "transaction",
+          entityId: t.id,
+          summary: describeEntry(t),
+          before: recordOf(t),
+          after: { ...recordOf(t), cancelled: null },
+        },
+      );
+      fetchData();
+    } catch (error) {
+      alert(saveErrorMessage(error));
+    }
+  };
+
+  const openBounce = (t: Transaction) => {
+    setBounceForm({ date: formatDate(Date.now() < (yearRange?.end || 0) ? Date.now() : t.date), charges: "" });
+    setActionError("");
+    setBouncing(t);
+  };
+
+  const confirmBounce = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!bouncing || !user) return;
+    const date = parseDDMMYYYY(bounceForm.date);
+    if (date === null) {
+      setActionError("Please enter the date the bank returned the cheque (dd/mm/yyyy).");
+      return;
+    }
+    if (date < bouncing.date) {
+      setActionError("The cheque can't come back before the day it was received.");
+      return;
+    }
+    if (yearRange && (date < yearRange.start || date >= yearRange.end)) {
+      setActionError(`The date must be in FY ${year?.year}. For a later year, record the reversal there.`);
+      return;
+    }
+    const charges = bounceForm.charges ? parseFloat(bounceForm.charges) : 0;
+    if (isNaN(charges) || charges < 0) {
+      setActionError("Bank charges must be a positive amount (or empty).");
+      return;
+    }
+    setSubmitting(true);
+    setActionError("");
+    try {
+      const reversalId = newKey("transactions");
+      const chargesId = charges > 0 ? newKey("transactions") : null;
+      const note = `Cheque${bouncing.chequeNumber ? ` ${bouncing.chequeNumber}` : ""} returned unpaid`;
+      const reversal = {
+        date,
+        receiptNumber: bouncing.receiptNumber,
+        memberName: bouncing.memberName,
+        memberId: bouncing.memberId || "",
+        incomeType: bouncing.incomeType || "",
+        type: "debit",
+        paymentMethod: bouncing.paymentMethod,
+        chequeNumber: bouncing.chequeNumber || "",
+        amount: bouncing.amount,
+        transactionType: "income",
+        reason: note,
+        bounceOf: bouncing.id,
+        societyId,
+        yearId,
+        userId: ownerId || user.uid,
+        createdAt: Date.now(),
+      };
+      const paths: Record<string, unknown> = {
+        [`transactions/${reversalId}`]: reversal,
+        [`transactions/${bouncing.id}/bounced`]: { on: date, reversalId, chargesId },
+      };
+      if (chargesId) {
+        paths[`transactions/${chargesId}`] = {
+          date,
+          expenseType: "Bank Charges",
+          reason: `${note} – ${bouncing.memberName}`,
+          amount: charges,
+          paymentMethod: "bank",
+          chequeNumber: "",
+          transactionType: "expense",
+          type: "debit",
+          memberName: "Bank Charges",
+          memberId: "",
+          societyId,
+          yearId,
+          userId: ownerId || user.uid,
+          createdAt: Date.now(),
+        };
+      }
+      await saveChanges(paths, {
+        societyId,
+        yearId,
+        action: "bounce",
+        entity: "transaction",
+        entityId: bouncing.id,
+        summary: `${describeEntry(bouncing)} – ${note} on ${formatDate(date)}${
+          charges > 0 ? `, bank charges ${formatMoney(charges)}` : ""
+        }`,
+        before: recordOf(bouncing),
+        after: reversal,
+      });
+      setBouncing(null);
+      fetchData();
+    } catch (error) {
+      setActionError(saveErrorMessage(error));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  /** A numbered receipt is cancelled (not deleted) so the series stays whole. */
+  const isNumberedReceipt = (t: Transaction) =>
+    t.transactionType === "income" && !isReversal(t) && !!t.receiptNumber?.trim();
+
+  const entryBadges = (t: Transaction) => (
+    <>
+      {isReversal(t) && <Badge tone="amber">{t.bounceOf ? "Cheque returned" : "Reversal"}</Badge>}
+      {t.cancelled && <Badge tone="slate">Cancelled</Badge>}
+      {t.bounced && <Badge tone="red">Cheque bounced {formatDate(t.bounced.on)}</Badge>}
+    </>
+  );
+
+  /** Buttons for one entry: phones get text buttons, the table icons. */
+  const entryActions = (t: Transaction, compact: boolean) => {
+    const label = `${entryTitle(t)}, ${formatDate(t.date)}`;
+    const cls = (danger = false) =>
+      `btn ${danger ? "btn-danger-ghost" : "btn-ghost"} btn-sm${compact ? " btn-icon" : ""}`;
+    const items: React.ReactNode[] = [];
+    if (t.transactionType === "income" && !isReversal(t)) {
+      items.push(
+        <Link
+          key="receipt"
+          href={`${receiptBase}/${t.id}`}
+          className={cls()}
+          aria-label={`Receipt for: ${label}`}
+          title="Print receipt"
+        >
+          <Icon name="printer" />
+          {!compact && " Receipt"}
+        </Link>,
+      );
+    }
+    if (canEdit && t.cancelled) {
+      items.push(
+        <button key="restore" type="button" className={cls()} onClick={() => restoreReceipt(t)} title="Restore receipt">
+          <Icon name="swap" />
+          {!compact && " Restore"}
+          {compact && <span className="sr-only">Restore receipt {label}</span>}
+        </button>,
+      );
+    }
+    if (canEdit && !t.cancelled) {
+      if (!t.bounced && !t.bounceOf) {
+        items.push(
+          <button
+            key="edit"
+            type="button"
+            onClick={() => handleEditTransaction(t)}
+            className={cls()}
+            aria-label={`Edit entry: ${label}`}
+            title="Edit"
+          >
+            <Icon name="edit" />
+            {!compact && " Edit"}
+          </button>,
+        );
+      }
+      if (isNumberedReceipt(t) && t.paymentMethod === "cheque" && !t.bounced) {
+        items.push(
+          <button
+            key="bounce"
+            type="button"
+            onClick={() => openBounce(t)}
+            className={cls()}
+            aria-label={`Cheque bounced: ${label}`}
+            title="Cheque bounced"
+          >
+            <Icon name="alert" />
+            {!compact && " Bounced"}
+          </button>,
+        );
+      }
+      if (isNumberedReceipt(t) && !t.bounced) {
+        items.push(
+          <button
+            key="cancel"
+            type="button"
+            onClick={() => openCancel(t)}
+            className={cls(true)}
+            aria-label={`Cancel receipt: ${label}`}
+            title="Cancel receipt"
+          >
+            <Icon name="x" />
+            {!compact && " Cancel"}
+          </button>,
+        );
+      } else if (!isNumberedReceipt(t)) {
+        items.push(
+          <button
+            key="delete"
+            type="button"
+            onClick={() => handleDeleteTransaction(t.id)}
+            className={cls(true)}
+            aria-label={`Delete entry: ${label}`}
+            title="Delete"
+          >
+            <Icon name="trash" />
+            {!compact && " Delete"}
+          </button>,
+        );
+      }
+    }
+    return items;
   };
 
   if (loading) {
@@ -951,36 +1250,13 @@ export default function TransactionsPage() {
                           {t.receiptNumber ? ` · Receipt ${t.receiptNumber}` : ""}
                           {t.chequeNumber ? ` · Cheque ${t.chequeNumber}` : ""}
                         </p>
-                        {isReversal(t) && (
-                          <div className="mt-1.5">
-                            <Badge tone="amber">Reversal</Badge>
-                          </div>
+                        {(isReversal(t) || t.cancelled || t.bounced) && (
+                          <div className="mt-1.5 flex flex-wrap gap-1.5">{entryBadges(t)}</div>
                         )}
-                        <div className="-ml-3 mt-1.5 flex gap-1">
-                          {income && !isReversal(t) && (
-                            <Link href={`${receiptBase}/${t.id}`} className="btn btn-ghost btn-sm">
-                              <Icon name="printer" /> Receipt
-                            </Link>
-                          )}
-                          {canEdit && (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() => handleEditTransaction(t)}
-                                className="btn btn-ghost btn-sm"
-                              >
-                                <Icon name="edit" /> Edit
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteTransaction(t.id)}
-                                className="btn btn-danger-ghost btn-sm"
-                              >
-                                <Icon name="trash" /> Delete
-                              </button>
-                            </>
-                          )}
-                        </div>
+                        {t.cancelled?.reason && (
+                          <p className="mt-1 text-xs text-slate-500">Cancelled: {t.cancelled.reason}</p>
+                        )}
+                        <div className="-ml-3 mt-1.5 flex flex-wrap gap-1">{entryActions(t, false)}</div>
                       </div>
                     </li>
                   );
@@ -1008,7 +1284,6 @@ export default function TransactionsPage() {
                       const income = t.transactionType === "income";
                       const details = income ? t.memberName : t.reason;
                       const head = entryHead(t);
-                      const label = `${entryTitle(t)}, ${formatDate(t.date)}`;
                       return (
                         <tr key={t.id}>
                           <td className="whitespace-nowrap text-slate-600">
@@ -1027,9 +1302,7 @@ export default function TransactionsPage() {
                           <td>
                             <div className="flex flex-wrap items-center gap-1.5 text-slate-600">
                               <span>{head || "—"}</span>
-                              {isReversal(t) && (
-                                <Badge tone="amber">Reversal</Badge>
-                              )}
+                              {entryBadges(t)}
                             </div>
                           </td>
                           <td className="text-slate-600">
@@ -1053,40 +1326,7 @@ export default function TransactionsPage() {
                             <EntryAmount t={t} />
                           </td>
                           <td className="w-px">
-                            <div className="flex justify-end gap-1">
-                              {t.transactionType === "income" && !isReversal(t) && (
-                                <Link
-                                  href={`${receiptBase}/${t.id}`}
-                                  className="btn btn-ghost btn-icon btn-sm"
-                                  aria-label={`Receipt for: ${label}`}
-                                  title="Print receipt"
-                                >
-                                  <Icon name="printer" />
-                                </Link>
-                              )}
-                              {canEdit && (
-                                <>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleEditTransaction(t)}
-                                    className="btn btn-ghost btn-icon btn-sm"
-                                    aria-label={`Edit entry: ${label}`}
-                                    title="Edit"
-                                  >
-                                    <Icon name="edit" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleDeleteTransaction(t.id)}
-                                    className="btn btn-danger-ghost btn-icon btn-sm"
-                                    aria-label={`Delete entry: ${label}`}
-                                    title="Delete"
-                                  >
-                                    <Icon name="trash" />
-                                  </button>
-                                </>
-                              )}
-                            </div>
+                            <div className="flex justify-end gap-1">{entryActions(t, true)}</div>
                           </td>
                         </tr>
                       );
@@ -1622,6 +1862,107 @@ export default function TransactionsPage() {
               className="btn btn-primary"
             >
               {submitting ? "Saving…" : "Save changes"}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Cancel receipt */}
+      <Modal
+        isOpen={cancelling !== null}
+        onClose={() => setCancelling(null)}
+        title={`Cancel receipt ${cancelling?.receiptNumber || ""}?`}
+        description="The receipt keeps its number (so the series has no gap) but no longer counts in cash, the member's dues or reports. It shows as cancelled everywhere and can be restored."
+      >
+        <form onSubmit={confirmCancel} className="space-y-4">
+          {cancelling && (
+            <p className="rounded-lg bg-slate-50 p-3 text-sm text-slate-700">
+              {describeEntry(cancelling)} · {formatDate(cancelling.date)}
+            </p>
+          )}
+          <Field label="Reason" htmlFor="cancel-reason" required error={actionError || undefined}>
+            <input
+              id="cancel-reason"
+              className="input"
+              value={cancelReason}
+              onChange={(e) => setCancelReason(e.target.value)}
+              placeholder="e.g. Wrong amount written, re-issued as receipt 125"
+              maxLength={200}
+            />
+          </Field>
+          <p className="text-xs text-slate-500">
+            Entered by mistake (e.g. the same receipt entered twice)?{" "}
+            <button
+              type="button"
+              className="link"
+              onClick={() => {
+                const id = cancelling?.id;
+                setCancelling(null);
+                if (id) handleDeleteTransaction(id);
+              }}
+            >
+              Delete the entry instead
+            </button>
+            .
+          </p>
+          <div className={footerClass}>
+            <button type="button" className="btn btn-secondary" onClick={() => setCancelling(null)}>
+              Keep receipt
+            </button>
+            <button type="submit" className="btn btn-danger" disabled={submitting}>
+              {submitting ? "Cancelling…" : "Cancel receipt"}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Cheque bounced */}
+      <Modal
+        isOpen={bouncing !== null}
+        onClose={() => setBouncing(null)}
+        title="Cheque returned unpaid"
+        description="Adds a reversal on the date the bank returned the cheque, so the amount is due again from the member (and interest, if set, runs as if it was never paid). The receipt stays, marked bounced."
+      >
+        <form onSubmit={confirmBounce} className="space-y-4">
+          {bouncing && (
+            <p className="rounded-lg bg-slate-50 p-3 text-sm text-slate-700">
+              {describeEntry(bouncing)}
+              {bouncing.chequeNumber ? ` · Cheque ${bouncing.chequeNumber}` : ""} · received{" "}
+              {formatDate(bouncing.date)}
+            </p>
+          )}
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="Returned on" required>
+              <DatePicker
+                required
+                value={bounceForm.date}
+                onChange={(v) => setBounceForm({ ...bounceForm, date: v })}
+              />
+            </Field>
+            <Field
+              label="Bank charges (₹)"
+              htmlFor="bounce-charges"
+              hint="Optional. Recorded as a Bank Charges expense paid from the bank."
+            >
+              <input
+                id="bounce-charges"
+                type="number"
+                min="0"
+                step="0.01"
+                inputMode="decimal"
+                className="input"
+                value={bounceForm.charges}
+                onChange={(e) => setBounceForm({ ...bounceForm, charges: e.target.value })}
+              />
+            </Field>
+          </div>
+          {actionError && <Alert tone="danger">{actionError}</Alert>}
+          <div className={footerClass}>
+            <button type="button" className="btn btn-secondary" onClick={() => setBouncing(null)}>
+              Back
+            </button>
+            <button type="submit" className="btn btn-primary" disabled={submitting}>
+              {submitting ? "Saving…" : "Record bounced cheque"}
             </button>
           </div>
         </form>

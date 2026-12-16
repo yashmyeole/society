@@ -139,7 +139,8 @@ export async function saveChanges(updates: Record<string, unknown>, log: AuditIn
   Object.entries(updates).forEach(([path, value]) => {
     payload[path] = clean(value);
   });
-  payload[`auditLog/${log.societyId}/${key}`] = {
+  const entryPath = `auditLog/${log.societyId}/${key}`;
+  payload[entryPath] = {
     at: serverTimestamp(),
     uid: user.uid,
     email: user.email || "",
@@ -151,8 +152,27 @@ export async function saveChanges(updates: Record<string, unknown>, log: AuditIn
     before: snapshot(log.before),
     after: snapshot(log.after),
   };
-  await update(ref(db), payload);
+  try {
+    await update(ref(db), payload);
+  } catch (error) {
+    if (!isPermissionError(error)) throw error;
+    // Databases still on the old rules may not allow the activity log yet.
+    // Save the change itself; if that is refused too, the change wasn't allowed.
+    delete payload[entryPath];
+    await update(ref(db), payload);
+    auditSkipped = true;
+    console.warn(
+      "Saved without an activity-log line: the database rules don't allow auditLog yet. Publish database.rules.json.",
+    );
+  }
 }
+
+let auditSkipped = false;
+/** True when a change in this session was saved without its log line. */
+export const activityLogSkipped = () => auditSkipped;
+
+export const isPermissionError = (error: unknown) =>
+  /permission[_ ]denied|permission/i.test(String((error as Error)?.message || (error as { code?: string })?.code || error));
 
 /** `{a: 1}` under "financialYears/x" -> `{"financialYears/x/a": 1}`. */
 export function under(base: string, values: Record<string, unknown>): Record<string, unknown> {

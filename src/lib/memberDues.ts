@@ -112,6 +112,14 @@ export interface DuesTransaction {
   chequeNumber?: string;
   yearId?: string;
   societyId?: string;
+  /** Cancelled receipt: keeps its number, counts for nothing. */
+  cancelled?: { at: number; reason?: string } | null;
+  /** Cheque receipt that came back unpaid (a reversal was added). */
+  bounced?: { on: number; reversalId?: string } | null;
+  /** On the reversal a bounced cheque created: the receipt's id. */
+  bounceOf?: string | null;
+  /** Date the bank actually credited / debited the entry (bank reconciliation). */
+  clearedOn?: number | null;
 }
 
 export type StatementRowKind =
@@ -1232,9 +1240,9 @@ export function buildMemberStatement({
         drafts.push({
           key: t.id,
           date: t.date,
-          particulars: `Reversal / debit entry${
-            t.incomeType ? ` (${t.incomeType})` : ""
-          }`,
+          particulars: t.bounceOf
+            ? t.reason || "Cheque returned unpaid"
+            : `Reversal / debit entry${t.incomeType ? ` (${t.incomeType})` : ""}`,
           receiptNumber: t.receiptNumber,
           kind: "reversal",
           debit: amount,

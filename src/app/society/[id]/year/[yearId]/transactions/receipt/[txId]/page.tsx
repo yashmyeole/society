@@ -27,7 +27,8 @@ export default function ReceiptPage() {
   const back = `/society/${societyId}/year/${yearId}/transactions`;
   const data = useYearData(societyId, yearId);
 
-  const t = data.transactions.find((x) => x.id === txId);
+  // Cancelled receipts are shown too, marked as cancelled.
+  const t = data.yearEntries.find((x) => x.id === txId);
   const member = useMemo(
     () => (t ? data.members.find((m) => isIncomeFromMember(t, m)) : undefined),
     [t, data.members],
@@ -101,14 +102,16 @@ export default function ReceiptPage() {
           back={{ href: back, label: "Transactions" }}
           actions={
             <>
-              <a
-                className="btn btn-secondary"
-                href={whatsappLink(message, phone)}
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                <Icon name="message" /> WhatsApp
-              </a>
+              {!t.cancelled && !t.bounced && (
+                <a
+                  className="btn btn-secondary"
+                  href={whatsappLink(message, phone)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  <Icon name="message" /> WhatsApp
+                </a>
+              )}
               <button type="button" className="btn btn-primary" onClick={() => window.print()}>
                 <Icon name="printer" /> Print
               </button>
@@ -121,9 +124,22 @@ export default function ReceiptPage() {
           </div>
         )}
       </div>
+      {(t.cancelled || t.bounced) && (
+        <div className="mx-auto mb-4 max-w-3xl">
+          <Alert tone="danger" title={t.cancelled ? "This receipt is cancelled" : "Cheque returned unpaid"}>
+            {t.cancelled
+              ? `Cancelled on ${formatDate(t.cancelled.at)}${t.cancelled.reason ? ` – ${t.cancelled.reason}` : ""}. It doesn't count anywhere; keep it only for the record.`
+              : `The bank returned this cheque on ${formatDate(t.bounced?.on || t.date)}. The amount is due again from the member.`}
+          </Alert>
+        </div>
+      )}
 
       <article className="card print-sheet mx-auto max-w-3xl p-5 sm:p-8">
-        <DocumentHeader society={society} title="Receipt" subtitle={isCheque ? "Subject to realisation" : undefined} />
+        <DocumentHeader
+          society={society}
+          title={t.cancelled ? "Receipt – CANCELLED" : t.bounced ? "Receipt – CHEQUE RETURNED" : "Receipt"}
+          subtitle={isCheque ? "Subject to realisation" : undefined}
+        />
 
         <div className="mt-4 flex flex-wrap justify-between gap-3 text-sm">
           <p>

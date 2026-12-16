@@ -82,6 +82,74 @@ export interface Bill {
   upcoming: boolean;
 }
 
+/** What was billed when a month's bills were issued (stored with the year). */
+export interface IssuedBills {
+  at: number;
+  by?: string;
+  byEmail?: string;
+  revision: number;
+  /** memberId -> total payable as issued. */
+  totals: Record<string, number>;
+  count: number;
+  payable: number;
+}
+
+/** "2026-03" for the month containing `ms`. */
+export function monthKey(ms: number): string {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+}
+
+export function issuedSnapshot(
+  bills: Bill[],
+  previous: IssuedBills | null | undefined,
+  by: { uid: string; email?: string | null },
+): IssuedBills {
+  const totals: Record<string, number> = {};
+  bills.forEach((b) => (totals[b.memberId] = round2(b.totalPayable)));
+  return {
+    at: Date.now(),
+    by: by.uid,
+    byEmail: by.email || "",
+    revision: (previous?.revision || 0) + 1,
+    totals,
+    count: bills.length,
+    payable: round2(bills.reduce((s, b) => s + Math.max(b.totalPayable, 0), 0)),
+  };
+}
+
+export interface BillChange {
+  memberId: string;
+  name: string;
+  location: string;
+  /** null: no bill then / now. */
+  was: number | null;
+  now: number | null;
+}
+
+/** Bills whose total payable differs from what was issued. */
+export function billChanges(bills: Bill[], issued: IssuedBills): BillChange[] {
+  const changes: BillChange[] = [];
+  const seen = new Set<string>();
+  bills.forEach((b) => {
+    seen.add(b.memberId);
+    const was = issued.totals?.[b.memberId];
+    if (was === undefined || Math.abs(was - b.totalPayable) > 0.004) {
+      changes.push({
+        memberId: b.memberId,
+        name: b.memberName,
+        location: b.location,
+        was: was === undefined ? null : was,
+        now: round2(b.totalPayable),
+      });
+    }
+  });
+  Object.entries(issued.totals || {}).forEach(([memberId, was]) => {
+    if (!seen.has(memberId)) changes.push({ memberId, name: "", location: "", was, now: null });
+  });
+  return changes;
+}
+
 /**
  * The bill of one member for the month starting `billDate`:
  * previous balance + interest posted up to the bill date + this month's
@@ -647,15 +715,20 @@ const receiptKey = (value?: string) => (value || "").trim().toLowerCase();
 export interface ReceiptCheck {
   duplicates: Array<{ number: string; entries: DuesTransaction[] }>;
   withoutNumber: DuesTransaction[];
+  /** Cancelled receipts (their numbers count as used, not as missing). */
+  cancelled: DuesTransaction[];
   gaps: string[];
   gapCount: number;
   series: { prefix: string; from: number; to: number } | null;
 }
 
 export function checkReceiptNumbers(transactions: DuesTransaction[]): ReceiptCheck {
+  // Pass every entry of the year, cancelled receipts included: their
+  // numbers are used, so they are neither missing nor free.
   const receipts = transactions.filter(
     (t) => t.transactionType === "income" && t.type !== "debit",
   );
+  const cancelled = receipts.filter((t) => !!t.cancelled);
   const byNumber = new Map<string, DuesTransaction[]>();
   const withoutNumber: DuesTransaction[] = [];
   receipts.forEach((t) => {
@@ -708,7 +781,7 @@ export function checkReceiptNumbers(transactions: DuesTransaction[]): ReceiptChe
       }
     }
   }
-  return { duplicates, withoutNumber, gaps, gapCount, series: info };
+  return { duplicates, withoutNumber, cancelled, gaps, gapCount, series: info };
 }
 
 /** Next receipt number after the highest one used in the year ("" if none are numbered). */
