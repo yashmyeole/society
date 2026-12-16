@@ -146,8 +146,13 @@ reconciliation) · Ledger · Billing · **Members** (Members | Registers) ·
 4. **Auto-import from the bank** – needs registration as an account
    aggregator user (FIU); not practical for this app. Statement import
    (CSV/xlsx) covers it.
-5. **Tests in the repository** – rules tests in the Firebase emulator are
-   being written; the unit tests run while building Phases 2 and 3 follow.
+5. **Tests in the repository** – unit tests built: `npm run test:unit` runs
+   12 files (about 450 checks: member dues and flat transfers, flat-wise
+   ledger, interest, bills and reports, bank reconciliation, accounts, TDS,
+   Tally export, budget and registers, UPI/QR/statement links, sending) with
+   Node's own test runner and the project's TypeScript – nothing extra to
+   install (Node 22 or later). Tests of the database rules in the Firebase
+   emulator are being written separately.
 
 ---
 
