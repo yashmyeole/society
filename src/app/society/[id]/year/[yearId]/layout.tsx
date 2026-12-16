@@ -82,7 +82,7 @@ const SECTIONS: Array<{
       { path: "/adjustments", label: "Adjustments" },
       { path: "/vendors", label: "Vendors & TDS" },
       { path: "/budget", label: "Budget" },
-      { path: "/setup", label: "Heads setup" },
+      { path: "/setup", label: "Setup" },
     ],
   },
   { path: "/reports", label: "Reports", icon: "chart" },
@@ -224,7 +224,13 @@ export default function YearLayout({ children }: { children: ReactNode }) {
         ? { lockedAt: Date.now(), lockedBy: user.uid, lockedByEmail: user.email || "", note }
         : null;
       await saveChanges(
-        { [`financialYears/${yearId}/lock`]: value },
+        {
+          [`financialYears/${yearId}/lock`]: value,
+          // The audited accounts keep the heads setup they were made with.
+          [`financialYears/${yearId}/chartSnapshot`]: locking
+            ? ((access.society as Record<string, unknown> | null)?.accounts ?? null)
+            : null,
+        },
         {
           societyId,
           yearId,

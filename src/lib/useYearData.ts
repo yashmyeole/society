@@ -22,6 +22,7 @@ import {
 import { type SocietyProfile, normaliseSociety } from "@/lib/society";
 import type { IssuedBills } from "@/lib/reports";
 import type { OpeningItem } from "@/lib/brs";
+import type { ChartConfig, FixedDeposit, Journal, OpeningBalanceItem } from "@/lib/accounts";
 
 export interface YearData {
   id: string;
@@ -41,6 +42,14 @@ export interface YearData {
   brs?: Record<string, { balance: number; savedAt?: number; byEmail?: string; source?: string }>;
   /** Uncleared cheques from before the first year kept in the app. */
   brsOpening?: Record<string, Omit<OpeningItem, "id">>;
+  /** Balance-sheet items on the first day of the year (besides cash, bank, members). */
+  openingBalances?: Record<string, OpeningBalanceItem>;
+  /** Year-end adjustments. */
+  journals?: Record<string, Omit<Journal, "id">>;
+  /** Budget per income/expense account ("inc:…", "exp:…"). */
+  budget?: Record<string, number>;
+  /** Heads setup frozen when the year was locked. */
+  chartSnapshot?: ChartConfig | null;
   lock?: unknown;
 }
 
@@ -78,6 +87,8 @@ export function useYearData(societyId: string, yearId: string) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [society, setSociety] = useState<SocietyProfile>(normaliseSociety(null));
+  /** The society record as stored (accounts setup, FDs, vendors …). */
+  const [societyRecord, setSocietyRecord] = useState<Record<string, unknown>>({});
   const [year, setYear] = useState<YearData | null>(null);
   const [previousYear, setPreviousYear] = useState<YearData | null>(null);
   const [members, setMembers] = useState<YearMember[]>([]);
@@ -102,6 +113,7 @@ export function useYearData(societyId: string, yearId: string) {
         if (cancelled) return;
 
         setSociety(normaliseSociety(societySnap.exists() ? societySnap.val() : null));
+        setSocietyRecord(societySnap.exists() ? (societySnap.val() as Record<string, unknown>) : {});
 
         const yearList: YearData[] = years.map((y) => ({ ...y, year: y.year || "" }));
         const current = yearList.find((y) => y.id === yearId) || null;
@@ -192,11 +204,30 @@ export function useYearData(societyId: string, yearId: string) {
     [members, year, demands, legacyOpening, transactions, interest],
   );
 
+  const chart = useMemo(() => (societyRecord.accounts || {}) as ChartConfig, [societyRecord]);
+  const fds: FixedDeposit[] = useMemo(
+    () =>
+      Object.entries((societyRecord.fds || {}) as Record<string, Omit<FixedDeposit, "id">>)
+        .map(([id, f]) => ({
+          ...f,
+          id,
+          principal: Number(f.principal) || 0,
+          rate: Number(f.rate) || 0,
+          payout: f.payout === "payout" ? ("payout" as const) : ("cumulative" as const),
+          status: f.status === "closed" ? ("closed" as const) : ("active" as const),
+        }))
+        .sort((a, b) => a.maturityDate - b.maturityDate),
+    [societyRecord],
+  );
+
   return {
     loading,
     error,
     reload,
     society,
+    societyRecord,
+    chart,
+    fds,
     year,
     previousYear,
     members,

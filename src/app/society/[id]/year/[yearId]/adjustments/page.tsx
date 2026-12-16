@@ -1,0 +1,674 @@
+"use client";
+
+import { useMemo, useState } from "react";
+import Link from "next/link";
+import { useParams } from "next/navigation";
+import { Icon } from "@/components/Icon";
+import { Modal } from "@/components/Modal";
+import { DatePicker } from "@/components/DatePicker";
+import { Alert, Badge, EmptyState, Field, PageHeader, PageLoader, Section } from "@/components/ui";
+import { useAuth } from "@/context/AuthContext";
+import { useYearAccess } from "@/context/SocietyAccess";
+import { type ChartConfig, type JournalLine, accountChoices, accountInfo } from "@/lib/accounts";
+import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
+import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
+import { formatMoney } from "@/lib/format";
+import { INTEREST_HEAD_NAME, getFinancialYearRange } from "@/lib/memberDues";
+import { expenseTypeOptions, incomeTypeOptions } from "@/lib/transactionHeads";
+import { chartFor } from "@/lib/useAccounts";
+import { useYearData } from "@/lib/useYearData";
+
+const footerClass = "flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end";
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
+type PresetId =
+  | "outstanding"
+  | "prepaid"
+  | "accrued"
+  | "advance-income"
+  | "depreciation"
+  | "fd-interest"
+  | "tds-bank"
+  | "to-fund"
+  | "from-fund"
+  | "free";
+
+interface Preset {
+  id: PresetId;
+  title: string;
+  hint: string;
+  /** Which pickers the form shows. */
+  needs: Array<"expense" | "income" | "asset" | "fund" | "credit">;
+  reverseNextYear?: boolean;
+  lines?: (f: PresetFields, chart: ChartConfig) => JournalLine[];
+  narration?: (f: PresetFields, chart: ChartConfig) => string;
+}
+
+interface PresetFields {
+  amount: number;
+  expense: string;
+  income: string;
+  asset: string;
+  fund: string;
+  credit: string;
+}
+
+const dr = (account: string, amount: number): JournalLine => ({ account, debit: amount, credit: 0 });
+const cr = (account: string, amount: number): JournalLine => ({ account, debit: 0, credit: amount });
+const nameOf = (account: string, chart: ChartConfig) => accountInfo(account, chart).name;
+
+const PRESETS: Preset[] = [
+  {
+    id: "outstanding",
+    title: "Bill for this year, not yet paid",
+    hint: "E.g. March's electricity bill paid in April. Counts as this year's expense; reversed on 1 April so the payment next year doesn't count again.",
+    needs: ["expense"],
+    reverseNextYear: true,
+    lines: (f) => [dr(f.expense, f.amount), cr("payables", f.amount)],
+    narration: (f, c) => `${nameOf(f.expense, c)} for the year, payable at year end`,
+  },
+  {
+    id: "prepaid",
+    title: "Paid now for next year (prepaid)",
+    hint: "E.g. insurance or AMC paid in advance. Moves the part for next year out of this year's expense.",
+    needs: ["expense"],
+    reverseNextYear: true,
+    lines: (f) => [dr("prepaid", f.amount), cr(f.expense, f.amount)],
+    narration: (f, c) => `${nameOf(f.expense, c)} paid in advance for next year`,
+  },
+  {
+    id: "accrued",
+    title: "Income earned, not yet received",
+    hint: "E.g. interest on an FD for the months up to 31 March, received later.",
+    needs: ["income"],
+    reverseNextYear: true,
+    lines: (f) => [dr("accruedIncome", f.amount), cr(f.income, f.amount)],
+    narration: (f, c) => `${nameOf(f.income, c)} accrued, not yet received`,
+  },
+  {
+    id: "advance-income",
+    title: "Received now, belongs to next year",
+    hint: "Income (other than members' dues, which the ledger handles) received this year for next year.",
+    needs: ["income"],
+    reverseNextYear: true,
+    lines: (f) => [dr(f.income, f.amount), cr("incomeInAdvance", f.amount)],
+    narration: (f, c) => `${nameOf(f.income, c)} received in advance`,
+  },
+  {
+    id: "depreciation",
+    title: "Depreciation",
+    hint: "Wear and tear of fixed assets for the year, as worked out for the audit.",
+    needs: ["asset"],
+    lines: (f) => [dr("exp:Depreciation", f.amount), cr(f.asset, f.amount)],
+    narration: (f, c) => `Depreciation for the year on ${nameOf(f.asset, c)}`,
+  },
+  {
+    id: "fd-interest",
+    title: "Interest added to a fixed deposit",
+    hint: "Interest the bank added to a cumulative FD (from the interest certificate). Goes to income, or to the fund the FD belongs to.",
+    needs: ["credit"],
+    lines: (f) => [dr("investments", f.amount), cr(f.credit, f.amount)],
+    narration: (f, c) => `Interest added to fixed deposits – ${nameOf(f.credit, c)}`,
+  },
+  {
+    id: "tds-bank",
+    title: "TDS deducted by the bank on interest",
+    hint: "From Form 16A / 26AS. The interest entered was after TDS; this adds the TDS back to the interest and shows it as recoverable.",
+    needs: ["credit"],
+    lines: (f) => [dr("tdsReceivable", f.amount), cr(f.credit, f.amount)],
+    narration: (f, c) => `TDS deducted by the bank on ${nameOf(f.credit, c)}`,
+  },
+  {
+    id: "to-fund",
+    title: "Transfer to a fund",
+    hint: "Set aside part of the year's surplus, as decided in the general body meeting.",
+    needs: ["fund"],
+    lines: (f, c) => [dr(`exp:Transfer to ${nameOf(f.fund, c)}`, f.amount), cr(f.fund, f.amount)],
+    narration: (f, c) => `Transfer to ${nameOf(f.fund, c)}`,
+  },
+  {
+    id: "from-fund",
+    title: "Expense met from a fund",
+    hint: "E.g. major repairs paid out of the repairs fund: takes the expense out of the year's account and reduces the fund.",
+    needs: ["fund", "expense"],
+    lines: (f) => [dr(f.fund, f.amount), cr(f.expense, f.amount)],
+    narration: (f, c) => `${nameOf(f.expense, c)} met from ${nameOf(f.fund, c)}`,
+  },
+  {
+    id: "free",
+    title: "Other (write your own)",
+    hint: "Any debit and credit lines; they must add up to the same total.",
+    needs: [],
+  },
+];
+
+type Form = {
+  id?: string;
+  preset: PresetId;
+  date: string;
+  narration: string;
+  amount: string;
+  expense: string;
+  income: string;
+  asset: string;
+  fund: string;
+  credit: string;
+  reverseNextYear: boolean;
+  lines: Array<{ account: string; debit: string; credit: string }>;
+};
+
+export default function AdjustmentsPage() {
+  const params = useParams();
+  const societyId = params.id as string;
+  const yearId = params.yearId as string;
+  const base = `/society/${societyId}/year/${yearId}`;
+  const data = useYearData(societyId, yearId);
+  const { user } = useAuth();
+  const { canEdit } = useYearAccess();
+  const chart = chartFor(data);
+  const range = getFinancialYearRange(data.year?.year);
+  const [form, setForm] = useState<Form | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const journals = useMemo(
+    () =>
+      Object.entries(data.year?.journals || {})
+        .map(([id, j]) => ({ ...j, id }))
+        .sort((a, b) => (a.date || 0) - (b.date || 0) || (a.createdAt || 0) - (b.createdAt || 0)),
+    [data.year],
+  );
+
+  const incomeHeads = useMemo(
+    () =>
+      Array.from(
+        new Set([
+          ...incomeTypeOptions.map((o) => o.value),
+          "Bank Interest",
+          INTEREST_HEAD_NAME,
+          ...data.demands.map((h) => h.name),
+          ...data.transactions.filter((t) => t.transactionType === "income").map((t) => t.incomeType || ""),
+        ]),
+      )
+        .filter((h) => h && h !== "Contra" && h !== "F.D. Closed")
+        .map((h) => `inc:${h}`),
+    [data.demands, data.transactions],
+  );
+  const expenseHeads = useMemo(
+    () =>
+      Array.from(
+        new Set([
+          ...expenseTypeOptions.map((o) => o.value),
+          "Depreciation",
+          ...data.transactions.filter((t) => t.transactionType === "expense").map((t) => t.expenseType || ""),
+        ]),
+      )
+        .filter((h) => h && !["Contra", "Fixed Deposit", "Advance Return", "Electric Deposit"].includes(h))
+        .map((h) => `exp:${h}`),
+    [data.transactions],
+  );
+  const bsChoices = useMemo(() => accountChoices(chart), [chart]);
+  const funds = bsChoices.filter((c) => c.type === "fund");
+  const assets = bsChoices.filter((c) => c.id === "fixedAssets" || (c.id.startsWith("custom:") && c.type === "asset"));
+
+  const preset = PRESETS.find((p) => p.id === form?.preset) || PRESETS[0];
+
+  const fields = (f: Form): PresetFields => ({
+    amount: round2(Number(f.amount) || 0),
+    expense: f.expense,
+    income: f.income,
+    asset: f.asset,
+    fund: f.fund,
+    credit: f.credit,
+  });
+
+  const formLines = (f: Form): JournalLine[] => {
+    if (f.preset === "free") {
+      return f.lines
+        .map((l) => ({ account: l.account, debit: round2(Number(l.debit) || 0), credit: round2(Number(l.credit) || 0) }))
+        .filter((l) => l.account && (l.debit || l.credit));
+    }
+    const p = PRESETS.find((x) => x.id === f.preset);
+    return p?.lines ? p.lines(fields(f), chart) : [];
+  };
+
+  const openNew = () => {
+    setError("");
+    setForm({
+      preset: "outstanding",
+      date: range ? formatDate(range.end - 86400000) : formatDate(Date.now()),
+      narration: "",
+      amount: "",
+      expense: expenseHeads[0] || "",
+      income: incomeHeads.find((h) => h === "inc:F.D.R. Interest") || incomeHeads[0] || "",
+      asset: "fixedAssets",
+      fund: funds[0]?.id || "",
+      credit: "inc:F.D.R. Interest",
+      reverseNextYear: true,
+      lines: [
+        { account: "", debit: "", credit: "" },
+        { account: "", debit: "", credit: "" },
+      ],
+    });
+  };
+
+  const save = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!form || !user) return;
+    const date = parseDDMMYYYY(form.date);
+    if (date === null || (range && (date < range.start || date >= range.end))) {
+      setError(`Enter a date within FY ${data.year?.year} (usually 31 March).`);
+      return;
+    }
+    const lines = formLines(form);
+    const debit = round2(lines.reduce((s, l) => s + l.debit, 0));
+    const credit = round2(lines.reduce((s, l) => s + l.credit, 0));
+    if (!lines.length || debit <= 0) {
+      setError("Enter the amount.");
+      return;
+    }
+    if (lines.some((l) => !l.account)) {
+      setError("Choose an account on every line.");
+      return;
+    }
+    if (Math.abs(debit - credit) > 0.004) {
+      setError(`Debits (${formatMoney(debit)}) and credits (${formatMoney(credit)}) must be equal.`);
+      return;
+    }
+    const p = PRESETS.find((x) => x.id === form.preset);
+    const narration = form.narration.trim() || p?.narration?.(fields(form), chart) || "Adjustment";
+    const id = form.id || newKey(`financialYears/${yearId}/journals`);
+    const before = data.year?.journals?.[id] || null;
+    const record = {
+      date,
+      narration,
+      lines,
+      preset: form.preset,
+      reverseNextYear: form.preset === "free" ? form.reverseNextYear : !!p?.reverseNextYear,
+      createdAt: before?.createdAt || Date.now(),
+      byEmail: user.email || "",
+    };
+    setBusy(true);
+    setError("");
+    try {
+      await saveChanges(
+        { [`financialYears/${yearId}/journals/${id}`]: record },
+        {
+          societyId,
+          yearId,
+          action: before ? "update" : "create",
+          entity: "journal",
+          entityId: id,
+          summary: `Adjustment ${formatMoney(debit)} – ${narration}`,
+          before,
+          after: record,
+        },
+      );
+      setForm(null);
+      data.reload();
+    } catch (err) {
+      setError(saveErrorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const remove = async (id: string) => {
+    const j = data.year?.journals?.[id];
+    if (!j || !window.confirm(`Delete the adjustment “${j.narration}”?`)) return;
+    try {
+      await saveChanges(
+        { [`financialYears/${yearId}/journals/${id}`]: null },
+        {
+          societyId,
+          yearId,
+          action: "delete",
+          entity: "journal",
+          entityId: id,
+          summary: `Deleted adjustment – ${j.narration}`,
+          before: j,
+        },
+      );
+      data.reload();
+    } catch (err) {
+      alert(saveErrorMessage(err));
+    }
+  };
+
+  const edit = (id: string) => {
+    const j = data.year?.journals?.[id];
+    if (!j) return;
+    setError("");
+    // Edits always use the line editor so nothing is lost.
+    setForm({
+      id,
+      preset: "free",
+      date: formatDate(j.date),
+      narration: j.narration || "",
+      amount: "",
+      expense: "",
+      income: "",
+      asset: "",
+      fund: "",
+      credit: "",
+      reverseNextYear: !!j.reverseNextYear,
+      lines: (j.lines || []).map((l) => ({
+        account: l.account,
+        debit: l.debit ? String(l.debit) : "",
+        credit: l.credit ? String(l.credit) : "",
+      })),
+    });
+  };
+
+  if (data.loading) return <div className="page"><PageLoader /></div>;
+  if (data.error) {
+    return (
+      <div className="page">
+        <Alert tone="danger">{data.error}</Alert>
+      </div>
+    );
+  }
+
+  const accountSelect = (value: string, onChange: (v: string) => void, options: string[], label: string, id: string) => (
+    <select id={id} aria-label={label} className="input" value={value} onChange={(e) => onChange(e.target.value)}>
+      {options.map((o) => (
+        <option key={o} value={o}>
+          {nameOf(o, chart)}
+        </option>
+      ))}
+    </select>
+  );
+
+  const allAccounts = [
+    ...incomeHeads,
+    ...expenseHeads,
+    ...bsChoices.map((c) => c.id),
+  ];
+  const preview = form ? formLines(form) : [];
+
+  return (
+    <div className="page">
+      <PageHeader
+        title="Adjustments"
+        description="Year-end entries that aren't receipts or payments: bills not yet paid, income earned but not received, depreciation, interest added to FDs, transfers to funds. They go into the final accounts only."
+        actions={
+          canEdit && (
+            <button type="button" className="btn btn-primary" onClick={openNew}>
+              <Icon name="plus" /> Add adjustment
+            </button>
+          )
+        }
+      />
+      <Section flush>
+        {journals.length === 0 ? (
+          <EmptyState
+            icon="file"
+            title="No adjustments"
+            description="Add them when closing the year, as the auditor advises."
+          />
+        ) : (
+          <ul className="divide-y divide-slate-100">
+            {journals.map((j) => {
+              const total = round2((j.lines || []).reduce((s, l) => s + (Number(l.debit) || 0), 0));
+              return (
+                <li key={j.id} className="px-4 py-3 sm:px-5">
+                  <div className="flex flex-wrap items-start gap-3">
+                    <div className="min-w-0 flex-1">
+                      <p className="font-medium text-slate-900">{j.narration}</p>
+                      <p className="text-xs text-slate-500">
+                        {formatDate(j.date)}
+                        {j.byEmail ? ` · ${j.byEmail}` : ""}
+                      </p>
+                      {j.reverseNextYear && (
+                        <div className="mt-1">
+                          <Badge tone="blue">Turns around on 1 April</Badge>
+                        </div>
+                      )}
+                    </div>
+                    <span className="tabular font-semibold">{formatMoney(total)}</span>
+                    {canEdit && (
+                      <div className="flex gap-1">
+                        <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label={`Edit ${j.narration}`} onClick={() => edit(j.id)}>
+                          <Icon name="edit" />
+                        </button>
+                        <button type="button" className="btn btn-danger-ghost btn-icon btn-sm" aria-label={`Delete ${j.narration}`} onClick={() => remove(j.id)}>
+                          <Icon name="trash" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  <table className="mt-2 w-full text-sm">
+                    <tbody>
+                      {(j.lines || []).map((l, i) => (
+                        <tr key={i} className="text-slate-600">
+                          <td className={l.credit ? "pl-6" : ""}>
+                            {l.credit ? "To " : ""}
+                            {nameOf(l.account, chart)}
+                            {l.debit ? " Dr" : ""}
+                          </td>
+                          <td className="num w-28">{l.debit ? formatMoney(l.debit) : ""}</td>
+                          <td className="num w-28">{l.credit ? formatMoney(l.credit) : ""}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </Section>
+      <p className="mt-3 text-xs text-slate-500">
+        See the effect in{" "}
+        <Link className="link" href={`${base}/accounts`}>
+          Final accounts
+        </Link>
+        .
+      </p>
+
+      <Modal isOpen={form !== null} onClose={() => setForm(null)} title={form?.id ? "Edit adjustment" : "Add adjustment"} size="lg">
+        {form && (
+          <form onSubmit={save} className="space-y-4">
+            {!form.id && (
+              <Field label="What is it?" htmlFor="adj-preset">
+                <select
+                  id="adj-preset"
+                  className="input"
+                  value={form.preset}
+                  onChange={(e) => setForm({ ...form, preset: e.target.value as PresetId })}
+                >
+                  {PRESETS.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.title}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+            )}
+            {!form.id && <p className="-mt-2 text-sm text-slate-500">{preset.hint}</p>}
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field label="Date" required>
+                <DatePicker required value={form.date} onChange={(v) => setForm({ ...form, date: v })} />
+              </Field>
+              {form.preset !== "free" && (
+                <Field label="Amount (₹)" htmlFor="adj-amount" required>
+                  <input
+                    id="adj-amount"
+                    className="input"
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    inputMode="decimal"
+                    value={form.amount}
+                    onChange={(e) => setForm({ ...form, amount: e.target.value })}
+                  />
+                </Field>
+              )}
+              {preset.needs.includes("expense") && form.preset !== "free" && (
+                <Field label="Expense head" htmlFor="adj-expense">
+                  {accountSelect(form.expense, (v) => setForm({ ...form, expense: v }), expenseHeads, "Expense head", "adj-expense")}
+                </Field>
+              )}
+              {preset.needs.includes("income") && form.preset !== "free" && (
+                <Field label="Income head" htmlFor="adj-income">
+                  {accountSelect(form.income, (v) => setForm({ ...form, income: v }), incomeHeads, "Income head", "adj-income")}
+                </Field>
+              )}
+              {preset.needs.includes("asset") && form.preset !== "free" && (
+                <Field label="Asset" htmlFor="adj-asset">
+                  {accountSelect(form.asset, (v) => setForm({ ...form, asset: v }), assets.map((a) => a.id), "Asset", "adj-asset")}
+                </Field>
+              )}
+              {preset.needs.includes("fund") && form.preset !== "free" && (
+                <Field label="Fund" htmlFor="adj-fund" hint={funds.length ? undefined : "Add funds in Accounts → Setup first."}>
+                  {accountSelect(form.fund, (v) => setForm({ ...form, fund: v }), funds.map((f) => f.id), "Fund", "adj-fund")}
+                </Field>
+              )}
+              {preset.needs.includes("credit") && form.preset !== "free" && (
+                <Field label="Interest goes to" htmlFor="adj-credit">
+                  {accountSelect(
+                    form.credit,
+                    (v) => setForm({ ...form, credit: v }),
+                    [
+                      "inc:F.D.R. Interest",
+                      "inc:Bank Interest",
+                      ...funds.map((f) => f.id),
+                      ...(form.preset === "tds-bank" ? ["investments"] : []),
+                    ],
+                    "Interest goes to",
+                    "adj-credit",
+                  )}
+                </Field>
+              )}
+            </div>
+
+            {form.preset === "free" && (
+              <div className="space-y-2">
+                <div className="grid grid-cols-[1fr_7rem_7rem_2rem] gap-2 text-xs font-semibold text-slate-500">
+                  <span>Account</span>
+                  <span className="text-right">Debit</span>
+                  <span className="text-right">Credit</span>
+                  <span />
+                </div>
+                {form.lines.map((l, i) => (
+                  <div key={i} className="grid grid-cols-[1fr_7rem_7rem_2rem] gap-2">
+                    <select
+                      aria-label={`Account, line ${i + 1}`}
+                      className="input"
+                      value={l.account}
+                      onChange={(e) => {
+                        const lines = [...form.lines];
+                        lines[i] = { ...l, account: e.target.value };
+                        setForm({ ...form, lines });
+                      }}
+                    >
+                      <option value="">Choose…</option>
+                      <optgroup label="Income">
+                        {incomeHeads.map((h) => (
+                          <option key={h} value={h}>
+                            {nameOf(h, chart)}
+                          </option>
+                        ))}
+                      </optgroup>
+                      <optgroup label="Expenditure">
+                        {expenseHeads.map((h) => (
+                          <option key={h} value={h}>
+                            {nameOf(h, chart)}
+                          </option>
+                        ))}
+                      </optgroup>
+                      <optgroup label="Balance sheet">
+                        {bsChoices.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.name}
+                          </option>
+                        ))}
+                      </optgroup>
+                      {l.account && !allAccounts.includes(l.account) && <option value={l.account}>{nameOf(l.account, chart)}</option>}
+                    </select>
+                    {(["debit", "credit"] as const).map((side) => (
+                      <input
+                        key={side}
+                        aria-label={`${side}, line ${i + 1}`}
+                        className="input text-right"
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        inputMode="decimal"
+                        value={l[side]}
+                        onChange={(e) => {
+                          const lines = [...form.lines];
+                          lines[i] = { ...l, [side]: e.target.value };
+                          setForm({ ...form, lines });
+                        }}
+                      />
+                    ))}
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-icon btn-sm"
+                      aria-label={`Remove line ${i + 1}`}
+                      disabled={form.lines.length <= 2}
+                      onClick={() => setForm({ ...form, lines: form.lines.filter((_, k) => k !== i) })}
+                    >
+                      <Icon name="x" />
+                    </button>
+                  </div>
+                ))}
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setForm({ ...form, lines: [...form.lines, { account: "", debit: "", credit: "" }] })}
+                >
+                  <Icon name="plus" /> Add line
+                </button>
+                <label className="flex items-center gap-2 text-sm text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={form.reverseNextYear}
+                    onChange={(e) => setForm({ ...form, reverseNextYear: e.target.checked })}
+                  />
+                  Turn around on 1 April next year (outstanding, prepaid or accrued items)
+                </label>
+              </div>
+            )}
+
+            <Field label="Narration" htmlFor="adj-narration" hint={form.preset !== "free" ? "Leave empty for the standard wording." : undefined}>
+              <input
+                id="adj-narration"
+                className="input"
+                value={form.narration}
+                placeholder={form.preset !== "free" ? preset.narration?.(fields(form), chart) : "What this adjustment is for"}
+                onChange={(e) => setForm({ ...form, narration: e.target.value })}
+              />
+            </Field>
+
+            {preview.length > 0 && form.preset !== "free" && (
+              <div className="rounded-lg bg-slate-50 p-3 text-sm text-slate-700">
+                {preview.map((l, i) => (
+                  <div key={i} className="flex justify-between gap-3">
+                    <span className={l.credit ? "pl-6" : ""}>
+                      {l.credit ? "To " : ""}
+                      {nameOf(l.account, chart)}
+                      {l.debit ? " Dr" : ""}
+                    </span>
+                    <span className="tabular">{formatMoney(l.debit || l.credit)}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+            {error && <Alert tone="danger">{error}</Alert>}
+            <div className={footerClass}>
+              <button type="button" className="btn btn-secondary" onClick={() => setForm(null)}>
+                Back
+              </button>
+              <button type="submit" className="btn btn-primary" disabled={busy}>
+                {busy ? "Saving…" : "Save"}
+              </button>
+            </div>
+          </form>
+        )}
+      </Modal>
+    </div>
+  );
+}
