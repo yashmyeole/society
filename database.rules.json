@@ -9,7 +9,7 @@
       ".read": "auth != null && query.orderByChild === 'userId' && query.equalTo === auth.uid",
       "$societyId": {
         ".read": "auth != null && (root.child('societies').child($societyId).child('userId').val() === auth.uid || (auth.token.email_verified === true && (root.child('societies').child($societyId).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor' || root.child('societies').child($societyId).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'viewer')))",
-        ".write": "auth != null && (data.exists() ? data.child('userId').val() === auth.uid && (!newData.exists() || newData.child('userId').val() === auth.uid) : newData.child('userId').val() === auth.uid)",
+        ".write": "auth != null && (data.exists() ? data.child('userId').val() === auth.uid && (!newData.exists() || newData.child('userId').val() === auth.uid) : newData.child('userId').val() === auth.uid && !root.child('auditLog').child($societyId).exists())",
         "accounts": {
           ".write": "auth != null && (root.child('societies').child($societyId).child('userId').val() === auth.uid || (auth.token.email_verified === true && root.child('societies').child($societyId).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor'))"
         },

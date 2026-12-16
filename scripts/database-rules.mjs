@@ -50,8 +50,11 @@ const rules = {
       $societyId: {
         ".read": signedIn(canRead("$societyId")),
         // Owner creates, changes and deletes; the owner can't be changed.
+        // A deleted society's id isn't handed out again: its years, members
+        // and entries stay in the database, and whoever owns the id can read
+        // them. Its activity log (append-only) shows the id was used.
         ".write": signedIn(
-          "(data.exists() ? data.child('userId').val() === auth.uid && (!newData.exists() || newData.child('userId').val() === auth.uid) : newData.child('userId').val() === auth.uid)",
+          "(data.exists() ? data.child('userId').val() === auth.uid && (!newData.exists() || newData.child('userId').val() === auth.uid) : newData.child('userId').val() === auth.uid && !root.child('auditLog').child($societyId).exists())",
         ),
         // Society-wide settings editors keep.
         accounts: { ".write": signedIn(canWrite("$societyId")) },
