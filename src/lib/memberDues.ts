@@ -75,6 +75,8 @@ export interface MemberDuesRecord {
   openingDue?: number | null;
   /** Legacy: per-member monthly maintenance. */
   monthlyCharge?: number | null;
+  /** Part of a positive openingDue that is unpaid interest (never earns interest). */
+  openingInterest?: number | null;
 }
 
 export interface DuesMember {
@@ -169,6 +171,8 @@ export interface TransferOutInfo {
   carry: boolean;
   /** Seller's balance on the transfer date (+ due, - advance). */
   balanceAtTransfer: number;
+  /** With interest on: the balance split into bills and interest, for the buyer. */
+  interestPosition?: InterestPosition;
 }
 
 export interface MemberStatement {
@@ -177,8 +181,12 @@ export interface MemberStatement {
   openingDue: number;
   openingIsLegacy: boolean;
   rows: StatementRow[];
-  /** Total demand of the year (all heads, only this member's months). */
+  /** Total demand of the year (all heads, only this member's months; includes interest). */
   demandTotal: number;
+  /** Interest on late payment included in demandTotal (0 when interest is off). */
+  interestTotal: number;
+  /** Unpaid interest inside closingDue (carried forward as openingInterest). */
+  closingInterestDue: number;
   /** Payments received. */
   paymentTotal: number;
   /** Payments by income head. */
@@ -772,6 +780,335 @@ function describePayment(t: DuesTransaction): string {
 }
 
 // ---------------------------------------------------------------------------
+// Interest on late payment
+// ---------------------------------------------------------------------------
+
+type Draft = Omit<StatementRow, "balance" | "upcoming">;
+
+export const INTEREST_HEAD_ID = "interest";
+export const INTEREST_HEAD_NAME = "Interest on arrears";
+/** Maharashtra (Rule 106C-12, 2026 amendment): at most 12 % simple interest a year. */
+export const INTEREST_RATE_CAP_MAHARASHTRA = 12;
+/** Highest rate the form accepts (older model bye-laws allowed 21 %). */
+export const INTEREST_RATE_MAX = 21;
+export const DEFAULT_GRACE_DAYS = 15;
+
+/** Which part of the dues a payment clears first. */
+export type PaymentOrder = "dues-first" | "interest-first";
+
+/**
+ * Interest on late payment, fixed by the general body for the year.
+ *
+ * Method (simple interest – no interest on interest):
+ * - a monthly or one-time bill is due `graceDays` days after its date; a
+ *   quarterly, half-yearly or yearly bill gets at least one month,
+ * - every day, interest = overdue dues x rate / 365,
+ * - payments clear the oldest bills first; interest already charged is
+ *   cleared before (interest-first) or after (dues-first) the bills,
+ * - a month's interest is posted on its last day, rounded to whole rupees
+ *   (the paise are carried to the next month). The current month is posted
+ *   once it is over.
+ * - arrears brought forward (opening balance, arrears taken over on a flat
+ *   transfer) are overdue from day one; interest brought forward never
+ *   earns interest,
+ * - a bounced cheque (reversal with the same receipt number) cancels the
+ *   payment as if it had never been made,
+ * - interest stops on the day the member's ownership ends.
+ */
+export interface InterestSettings {
+  /** Simple interest, % a year. 0 = no interest. */
+  rate: number;
+  /** Days after the bill date allowed for payment. */
+  graceDays: number;
+  /** Interest is counted only for days from this date (null = whole year). */
+  fromDate: number | null;
+  applyTo: PaymentOrder;
+  /** General body resolution that fixed the rate (shown on bills). */
+  resolution: string;
+}
+
+export const NO_INTEREST: InterestSettings = {
+  rate: 0,
+  graceDays: DEFAULT_GRACE_DAYS,
+  fromDate: null,
+  applyTo: "dues-first",
+  resolution: "",
+};
+
+export function normaliseInterest(raw: unknown): InterestSettings {
+  const value = (raw || {}) as Partial<Record<keyof InterestSettings, unknown>>;
+  const rate = Number(value.rate);
+  const grace = Number(value.graceDays);
+  return {
+    rate:
+      Number.isFinite(rate) && rate > 0
+        ? Math.min(round2(rate), INTEREST_RATE_MAX)
+        : 0,
+    graceDays:
+      Number.isFinite(grace) && grace >= 0
+        ? Math.min(Math.round(grace), 365)
+        : DEFAULT_GRACE_DAYS,
+    fromDate: isValidDate(value.fromDate) ? startOfDay(value.fromDate) : null,
+    applyTo: value.applyTo === "interest-first" ? "interest-first" : "dues-first",
+    resolution: typeof value.resolution === "string" ? value.resolution.trim() : "",
+  };
+}
+
+export function isInterestOn(settings?: InterestSettings | null): boolean {
+  return !!settings && settings.rate > 0;
+}
+
+const addDays = (ms: number, days: number) => {
+  const d = new Date(ms);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + days).getTime();
+};
+
+/** Last day to pay a bill of this date without interest. */
+export function billDueDate(
+  billDate: number,
+  graceDays: number,
+  frequency: DemandFrequency = "monthly",
+): number {
+  const day = startOfDay(billDate);
+  const grace = addDays(day, graceDays);
+  if (frequency === "monthly" || frequency === "one-time") return grace;
+  const d = new Date(day);
+  const monthLater = new Date(d.getFullYear(), d.getMonth() + 1, d.getDate() - 1).getTime();
+  return Math.max(grace, monthLater);
+}
+
+export interface InterestLot {
+  remaining: number;
+  /** Overdue on the days after this one. */
+  dueBy: number;
+}
+
+/** What a member owes, split for interest: bills (by due date) and interest. */
+export interface InterestPosition {
+  lots: InterestLot[];
+  interestDue: number;
+  advance: number;
+}
+
+const positionTotal = (p: InterestPosition) =>
+  round2(p.lots.reduce((s, l) => s + l.remaining, 0) + p.interestDue - p.advance);
+
+const normaliseReceipt = (value?: string) =>
+  (value || "").trim().toLowerCase();
+
+/**
+ * Interest lines for one member's year, from the statement entries that are
+ * not interest. See InterestSettings for the method.
+ */
+function buildInterest({
+  drafts,
+  openingDue,
+  openingInterest,
+  takenOver,
+  frequencyOf,
+  settings,
+  yearLabel,
+  member,
+  now,
+}: {
+  drafts: Draft[];
+  openingDue: number;
+  openingInterest: number;
+  /** The seller's position handed over with the flat (carry mode). */
+  takenOver?: InterestPosition;
+  frequencyOf: (headId?: string) => DemandFrequency;
+  settings: InterestSettings;
+  yearLabel?: string;
+  member: DuesMember;
+  now: number;
+}): { drafts: Draft[]; position: InterestPosition; complete: boolean } {
+  const empty = { lots: [], interestDue: 0, advance: 0 };
+  const range = getFinancialYearRange(yearLabel);
+  if (!range || !(settings.rate > 0)) {
+    return { drafts: [], position: empty, complete: false };
+  }
+
+  const exit = isValidDate(member.exitDate)
+    ? startOfDay(member.exitDate)
+    : Number.POSITIVE_INFINITY;
+  const today = startOfDay(now);
+  const until = Math.min(range.end, exit, today);
+  const from = Math.max(
+    range.start,
+    isValidDate(member.joinDate) ? startOfDay(member.joinDate) : range.start,
+    settings.fromDate ?? range.start,
+  );
+
+  type Event =
+    | { date: number; order: number; type: "lot"; amount: number; dueBy: number }
+    | { date: number; order: number; type: "interest"; amount: number }
+    | { date: number; order: number; type: "position"; position: InterestPosition }
+    | { date: number; order: number; type: "credit"; amount: number };
+  const events: Event[] = [];
+  const dayBefore = (ms: number) => addDays(startOfDay(ms), -1);
+
+  // Opening balance: bills overdue from 1 April, plus interest brought forward.
+  if (openingDue > 0) {
+    const interestPart = Math.min(Math.max(openingInterest, 0), openingDue);
+    const principal = round2(openingDue - interestPart);
+    if (principal > 0) {
+      events.push({ date: range.start, order: 0, type: "lot", amount: principal, dueBy: dayBefore(range.start) });
+    }
+    if (interestPart > 0) {
+      events.push({ date: range.start, order: 0, type: "interest", amount: interestPart });
+    }
+  } else if (openingDue < 0) {
+    events.push({ date: range.start, order: 2, type: "credit", amount: -openingDue });
+  }
+
+  // A bounced cheque cancels its payment: leave both out.
+  const cancelled = new Set<string>();
+  drafts.forEach((rev) => {
+    if (rev.kind !== "reversal" || !normaliseReceipt(rev.receiptNumber)) return;
+    const match = drafts.find(
+      (p) =>
+        p.kind === "payment" &&
+        !cancelled.has(p.key) &&
+        normaliseReceipt(p.receiptNumber) === normaliseReceipt(rev.receiptNumber) &&
+        round2(p.credit) === round2(rev.debit) &&
+        (p.date ?? 0) <= (rev.date ?? 0),
+    );
+    if (match) {
+      cancelled.add(match.key);
+      cancelled.add(rev.key);
+    }
+  });
+
+  drafts.forEach((d) => {
+    if (d.date === null || cancelled.has(d.key)) return;
+    const date = startOfDay(d.date);
+    if (d.kind === "demand") {
+      if (d.debit > 0) {
+        events.push({
+          date,
+          order: 0,
+          type: "lot",
+          amount: d.debit,
+          dueBy: billDueDate(date, settings.graceDays, frequencyOf(d.headId)),
+        });
+      }
+    } else if (d.kind === "transfer-in" && d.debit > 0) {
+      if (takenOver && Math.abs(positionTotal(takenOver) - d.debit) < 0.05) {
+        events.push({ date, order: -1, type: "position", position: takenOver });
+      } else {
+        events.push({ date, order: -1, type: "lot", amount: d.debit, dueBy: dayBefore(date) });
+      }
+    } else if (d.debit > 0) {
+      // Reversal without its receipt, advance refunded: due at once.
+      events.push({ date, order: 1, type: "lot", amount: d.debit, dueBy: dayBefore(date) });
+    } else if (d.credit > 0) {
+      events.push({ date, order: 2, type: "credit", amount: d.credit });
+    }
+  });
+  events.sort((a, b) => a.date - b.date || a.order - b.order);
+
+  const lots: InterestLot[] = [];
+  let interestDue = 0;
+  let advance = 0;
+
+  const payInterest = (left: number) => {
+    const used = Math.min(interestDue, left);
+    interestDue = round2(interestDue - used);
+    return round2(left - used);
+  };
+  const payLots = (left: number) => {
+    for (const lot of lots) {
+      if (left <= 0) break;
+      const used = Math.min(lot.remaining, left);
+      lot.remaining = round2(lot.remaining - used);
+      left = round2(left - used);
+    }
+    return left;
+  };
+  const applyCredit = (amount: number) => {
+    let left = amount;
+    if (settings.applyTo === "interest-first") left = payLots(payInterest(left));
+    else left = payInterest(payLots(left));
+    if (left > 0) advance = round2(advance + left);
+  };
+  const addLot = (amount: number, dueBy: number) => {
+    const used = Math.min(advance, amount);
+    advance = round2(advance - used);
+    if (amount - used > 0) lots.push({ remaining: round2(amount - used), dueBy });
+  };
+  const addInterest = (amount: number) => {
+    const used = Math.min(advance, amount);
+    advance = round2(advance - used);
+    interestDue = round2(interestDue + amount - used);
+  };
+  const apply = (e: Event) => {
+    if (e.type === "lot") addLot(e.amount, e.dueBy);
+    else if (e.type === "interest") addInterest(e.amount);
+    else if (e.type === "credit") applyCredit(e.amount);
+    else {
+      e.position.lots.forEach((l) => addLot(l.remaining, l.dueBy));
+      if (e.position.interestDue > 0) addInterest(e.position.interestDue);
+      if (e.position.advance > 0) applyCredit(e.position.advance);
+    }
+  };
+
+  const result: Draft[] = [];
+  const rate = settings.rate;
+  let bucket = 0;
+  let eventIndex = 0;
+
+  const post = (day: number, final: boolean) => {
+    const amount = Math.round(bucket);
+    if (amount >= 1) {
+      const monthStart = new Date(new Date(day).getFullYear(), new Date(day).getMonth(), 1);
+      result.push({
+        key: `interest-${monthStart.getFullYear()}-${monthStart.getMonth() + 1}`,
+        date: day,
+        particulars: `${INTEREST_HEAD_NAME} @ ${rate}% p.a. – ${monthYear(monthStart)}${
+          final && addDays(day, 1) < range.end && new Date(addDays(day, 1)).getDate() !== 1
+            ? " (part month)"
+            : ""
+        }`,
+        kind: "demand",
+        headId: INTEREST_HEAD_ID,
+        debit: amount,
+        credit: 0,
+      });
+      addInterest(amount);
+      bucket -= amount;
+    }
+    if (final) bucket = 0;
+  };
+
+  for (let day = range.start; day < until; day = addDays(day, 1)) {
+    while (eventIndex < events.length && events[eventIndex].date <= day) {
+      apply(events[eventIndex++]);
+    }
+    if (day >= from) {
+      let overdue = 0;
+      for (const lot of lots) {
+        if (lot.remaining > 0 && lot.dueBy < day) overdue += lot.remaining;
+      }
+      bucket += (overdue * rate) / 100 / 365;
+    }
+    const next = addDays(day, 1);
+    if (next >= range.end) post(day, true);
+    else if (new Date(next).getDate() === 1) post(day, false);
+    else if (next >= until && until === exit) post(day, true); // ownership ended
+  }
+  // Entries on the last day (payments on the transfer date) belong to it.
+  while (eventIndex < events.length && events[eventIndex].date <= until) {
+    apply(events[eventIndex++]);
+  }
+
+  return {
+    drafts: result,
+    position: { lots: lots.filter((l) => l.remaining > 0), interestDue, advance },
+    complete: until === range.end || until === exit,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Statements
 // ---------------------------------------------------------------------------
 
@@ -804,13 +1141,16 @@ export interface BuildStatementInput {
   /** Transactions of this financial year only. */
   transactions: DuesTransaction[];
   /** Buyer side of a transfer that happened in this financial year. */
-  transferIn?: Omit<TransferInInfo, "fromMemberId"> & { fromMemberId?: string };
+  transferIn?: Omit<TransferInInfo, "fromMemberId"> & {
+    fromMemberId?: string;
+    interestPosition?: InterestPosition;
+  };
   /** Seller side of a transfer that happened in this financial year. */
   transferOut?: Omit<TransferOutInfo, "balanceAtTransfer">;
+  /** Interest on late payment; leave out where only the demand is shown. */
+  interest?: InterestSettings | null;
   now?: number;
 }
-
-type Draft = Omit<StatementRow, "balance" | "upcoming">;
 
 export function buildMemberStatement({
   member,
@@ -822,6 +1162,7 @@ export function buildMemberStatement({
   transactions,
   transferIn,
   transferOut,
+  interest,
   now = Date.now(),
 }: BuildStatementInput): MemberStatement {
   const { openingDue, isLegacy } = resolveOpeningDue(dues, legacyOpening);
@@ -941,6 +1282,37 @@ export function buildMemberStatement({
     });
   }
 
+  let interestTotal = 0;
+  let interestPosition: InterestPosition | undefined;
+  let interestComplete = false;
+  if (interest && isInterestOn(interest)) {
+    const frequencies = new Map(demands.map((h) => [h.id, h.frequency]));
+    const built = buildInterest({
+      drafts,
+      openingDue,
+      openingInterest: Number(dues?.openingInterest) || 0,
+      takenOver: transferIn?.interestPosition,
+      frequencyOf: (headId) => (headId && frequencies.get(headId)) || "monthly",
+      settings: interest,
+      yearLabel,
+      member,
+      now,
+    });
+    const interestDrafts = built.drafts;
+    interestPosition = built.position;
+    interestComplete = built.complete;
+    interestTotal = round2(interestDrafts.reduce((sum, d) => sum + d.debit, 0));
+    drafts.push(...interestDrafts);
+    charges.push({
+      headId: INTEREST_HEAD_ID,
+      name: INTEREST_HEAD_NAME,
+      frequency: "monthly",
+      amount: 0,
+      source: "default",
+      demand: interestTotal,
+    });
+  }
+
   // Undated (annual) demand first, then by date and KIND_ORDER. The sort is
   // stable, so demands of one date stay in the order of the heads.
   drafts.sort((a, b) => {
@@ -981,6 +1353,13 @@ export function buildMemberStatement({
         row.particulars = "Membership ended";
       }
       transferredOut = { ...transferOut, balanceAtTransfer };
+      if (
+        interestPosition &&
+        interestComplete &&
+        Math.abs(positionTotal(interestPosition) - balanceAtTransfer) < 0.05
+      ) {
+        transferredOut.interestPosition = interestPosition;
+      }
     }
 
     balance = round2(balance + row.debit - row.credit);
@@ -1010,6 +1389,11 @@ export function buildMemberStatement({
     openingIsLegacy: isLegacy,
     rows,
     demandTotal: round2(demandTotal),
+    interestTotal,
+    closingInterestDue:
+      interestPosition && balance > 0
+        ? round2(Math.min(interestPosition.interestDue, balance))
+        : 0,
     paymentTotal: round2(paymentTotal),
     paidByHead: Array.from(paidByHead, ([incomeHead, amount]) => ({
       incomeHead,
@@ -1025,7 +1409,9 @@ export function buildMemberStatement({
     hasUpcomingDemand,
     transferredIn: transferIn
       ? {
-          ...transferIn,
+          date: transferIn.date,
+          fromName: transferIn.fromName,
+          carry: transferIn.carry,
           fromMemberId: transferIn.fromMemberId || "",
           amount: transferIn.carry ? round2(transferIn.amount) : 0,
         }
@@ -1044,6 +1430,8 @@ export interface YearStatementsInput {
   legacyOpeningByName?: Record<string, number | undefined>;
   /** Transactions of this financial year only. */
   transactions: DuesTransaction[];
+  /** Interest on late payment; leave out where only the demand is shown. */
+  interest?: InterestSettings | null;
   now?: number;
 }
 
@@ -1058,6 +1446,7 @@ export function buildYearStatements({
   memberDues = {},
   legacyOpeningByName = {},
   transactions,
+  interest,
   now = Date.now(),
 }: YearStatementsInput): Map<string, MemberStatement> {
   const byId = new Map(members.map((m) => [m.id, m]));
@@ -1083,12 +1472,17 @@ export function buildYearStatements({
       if (carry && !inProgress.has(seller.id)) {
         amount = compute(seller).transferredOut?.balanceAtTransfer ?? 0;
       }
+      const sellerOut =
+        carry && !inProgress.has(seller.id)
+          ? compute(seller).transferredOut
+          : undefined;
       transferIn = {
         date: startOfDay(member.joinDate),
         fromMemberId: seller.id,
         fromName: seller.name,
         carry,
         amount,
+        interestPosition: sellerOut?.interestPosition,
       };
     }
 
@@ -1121,6 +1515,7 @@ export function buildYearStatements({
       transactions,
       transferIn,
       transferOut,
+      interest,
       now,
     });
     inProgress.delete(member.id);
@@ -1350,7 +1745,7 @@ export function buildFlatStatements(
     let doubleCharged = false;
     owners.forEach((o) =>
       o.rows.forEach((r) => {
-        if (r.kind !== "demand" || !r.headId) return;
+        if (r.kind !== "demand" || !r.headId || r.headId === INTEREST_HEAD_ID) return;
         const slot = `${r.headId}|${r.date ?? ""}`;
         const by = charged.get(slot);
         if (by && by !== o.member.id) doubleCharged = true;

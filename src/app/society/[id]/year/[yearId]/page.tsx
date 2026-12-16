@@ -18,7 +18,9 @@ import {
   isMemberActiveInYear,
   isStatementRelevant,
   normaliseDemands,
+  normaliseInterest,
 } from "@/lib/memberDues";
+import { cashEffect, isBankMethod } from "@/lib/cash";
 import { Icon, type IconName } from "@/components/Icon";
 import {
   Badge,
@@ -36,6 +38,7 @@ interface YearRecord {
   demands?: Record<string, unknown>;
   maintenance?: unknown;
   memberDues?: Record<string, MemberDuesRecord>;
+  interest?: unknown;
 }
 
 interface MemberRecord {
@@ -55,9 +58,6 @@ interface OverviewTransaction extends DuesTransaction {
   userId?: string;
 }
 
-const isBankMethod = (method?: string) =>
-  method === "bank" || method === "cheque" || method === "upi";
-
 const SECTIONS: Array<{
   path: string;
   title: string;
@@ -67,14 +67,20 @@ const SECTIONS: Array<{
   {
     path: "/transactions",
     title: "Transactions",
-    description: "Record money received from members and money paid out.",
+    description: "Record money received and paid out. Print a receipt for any payment.",
     icon: "transactions",
   },
   {
-    path: "/cashbook",
-    title: "Cashbook",
-    description: "Bank and cash book with running balances. Export to Excel or PDF.",
-    icon: "book",
+    path: "/bills",
+    title: "Bills",
+    description: "Monthly maintenance bills for every flat – print, save as PDF or send on WhatsApp.",
+    icon: "printer",
+  },
+  {
+    path: "/defaulters",
+    title: "Defaulters",
+    description: "Who owes what and for how long, with ready-made reminders.",
+    icon: "clock",
   },
   {
     path: "/ledger",
@@ -83,16 +89,28 @@ const SECTIONS: Array<{
     icon: "ledger",
   },
   {
+    path: "/cashbook",
+    title: "Cashbook",
+    description: "Bank and cash book with running balances. Export to Excel or PDF.",
+    icon: "book",
+  },
+  {
+    path: "/reports",
+    title: "Reports",
+    description: "Receipts & payments account, dues control, demand register and checks for the audit.",
+    icon: "chart",
+  },
+  {
+    path: "/demands",
+    title: "Demands & interest",
+    description: "What each flat is charged, and interest on late payment.",
+    icon: "receipt",
+  },
+  {
     path: "/members",
     title: "Members",
     description: "Flats and owners. Record a flat sale with Transfer flat.",
     icon: "users",
-  },
-  {
-    path: "/demands",
-    title: "Demands",
-    description: "What each flat is charged: maintenance, sinking fund and more.",
-    icon: "receipt",
   },
 ];
 
@@ -208,8 +226,8 @@ export default function YearOverviewPage() {
       } else {
         expense += t.amount;
       }
-      // Same rule as the Cashbook page
-      const delta = t.transactionType === "income" ? t.amount : -t.amount;
+      // Same rule as the Cashbook page (a reversed receipt takes money off)
+      const delta = cashEffect(t);
       if (isBankMethod(t.paymentMethod)) bank += delta;
       else cash += delta;
     });
@@ -224,6 +242,7 @@ export default function YearOverviewPage() {
       memberDues: year?.memberDues || {},
       legacyOpeningByName: legacyOpening,
       transactions,
+      interest: normaliseInterest(year?.interest),
     });
     let due = 0;
     let advance = 0;
@@ -395,7 +414,13 @@ export default function YearOverviewPage() {
                 ? `${dues.membersDue} ${dues.membersDue === 1 ? "member owes" : "members owe"}, as of today`
                 : "Set up demands to see dues"
             }
-          />
+          >
+            {anyDemand && dues.membersDue > 0 && (
+              <Link href={`${base}/defaulters`} className="link mt-2 inline-flex items-center gap-1 text-sm">
+                See defaulters <Icon name="arrowRight" className="h-4 w-4" />
+              </Link>
+            )}
+          </StatCard>
           <StatCard
             label="Advance received"
             value={anyDemand ? formatMoney(dues.advance) : "—"}

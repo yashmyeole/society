@@ -542,11 +542,43 @@ input[type="date"]::-webkit-outer-spin-button {
   }
 }
 
+.print-only {
+  display: none;
+}
+
 @media print {
+  @page {
+    size: A4;
+    margin: 12mm;
+  }
   .no-print {
     display: none !important;
   }
-  body {
-    background: #fff;
+  .print-only {
+    display: block !important;
+  }
+  body,
+  .app-shell {
+    background: #fff !important;
+  }
+  .page {
+    padding: 0 !important;
+    max-width: none !important;
+  }
+  /* A printed document (bill, receipt, report) on its own page(s) */
+  .print-sheet {
+    box-shadow: none !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    margin: 0 !important;
+    break-inside: avoid;
+  }
+  .print-sheet + .print-sheet {
+    break-before: page;
+  }
+  .table th,
+  .table td {
+    padding-top: 0.3rem !important;
+    padding-bottom: 0.3rem !important;
   }
 }

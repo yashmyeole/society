@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
+import Link from "next/link";
 import { useParams } from "next/navigation";
 import { ref, get, push, set } from "firebase/database";
 import { db } from "@/lib/firebase";
@@ -22,6 +23,7 @@ import {
 import { formatMoney } from "@/lib/format";
 import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
 import { expenseTypeOptions, incomeTypeOptions } from "@/lib/transactionHeads";
+import { isReceiptNumberUsed, suggestNextReceiptNumber } from "@/lib/reports";
 import {
   formatMemberOptionLabel,
   isChargeableMonth,
@@ -549,6 +551,20 @@ export default function TransactionsPage() {
     0,
   );
 
+  const receiptBase = `/society/${societyId}/year/${yearId}/transactions/receipt`;
+  const nextReceiptNumber = useMemo(
+    () => suggestNextReceiptNumber(transactions),
+    [transactions],
+  );
+  const incomeReceiptTaken =
+    incomeForm.type !== "debit" &&
+    isReceiptNumberUsed(transactions, incomeForm.receiptNumber);
+  const editReceiptTaken =
+    !!editingTransaction &&
+    editingTransaction.transactionType === "income" &&
+    editForm.type !== "debit" &&
+    isReceiptNumberUsed(transactions, editForm.receiptNumber, editingTransaction.id);
+
   const handleEditTransaction = (transaction: Transaction) => {
     setEditingTransaction(transaction);
     setEditForm({
@@ -900,6 +916,11 @@ export default function TransactionsPage() {
                           </div>
                         )}
                         <div className="-ml-3 mt-1.5 flex gap-1">
+                          {income && !isReversal(t) && (
+                            <Link href={`${receiptBase}/${t.id}`} className="btn btn-ghost btn-sm">
+                              <Icon name="printer" /> Receipt
+                            </Link>
+                          )}
                           <button
                             type="button"
                             onClick={() => handleEditTransaction(t)}
@@ -988,6 +1009,16 @@ export default function TransactionsPage() {
                           </td>
                           <td className="w-px">
                             <div className="flex justify-end gap-1">
+                              {t.transactionType === "income" && !isReversal(t) && (
+                                <Link
+                                  href={`${receiptBase}/${t.id}`}
+                                  className="btn btn-ghost btn-icon btn-sm"
+                                  aria-label={`Receipt for: ${label}`}
+                                  title="Print receipt"
+                                >
+                                  <Icon name="printer" />
+                                </Link>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => handleEditTransaction(t)}
@@ -1037,7 +1068,32 @@ export default function TransactionsPage() {
                 }
               />
             </Field>
-            <Field label="Receipt no." htmlFor="income-receipt" required>
+            <Field
+              label="Receipt no."
+              htmlFor="income-receipt"
+              required
+              error={
+                incomeReceiptTaken
+                  ? `Receipt no. ${incomeForm.receiptNumber.trim()} is already used this year.`
+                  : undefined
+              }
+              hint={
+                incomeForm.type === "debit" ? (
+                  "Use the number of the receipt you are reversing."
+                ) : nextReceiptNumber &&
+                  incomeForm.receiptNumber.trim() !== nextReceiptNumber ? (
+                  <button
+                    type="button"
+                    className="link"
+                    onClick={() =>
+                      setIncomeForm({ ...incomeForm, receiptNumber: nextReceiptNumber })
+                    }
+                  >
+                    Use next number: {nextReceiptNumber}
+                  </button>
+                ) : undefined
+              }
+            >
               <input
                 id="income-receipt"
                 type="text"
@@ -1050,7 +1106,7 @@ export default function TransactionsPage() {
                   })
                 }
                 className="input"
-                placeholder="e.g. REC-001"
+                placeholder={nextReceiptNumber ? `e.g. ${nextReceiptNumber}` : "e.g. 001"}
               />
             </Field>
           </div>
@@ -1330,7 +1386,15 @@ export default function TransactionsPage() {
                 }
               />
             </Field>
-            <Field label="Receipt no." htmlFor="edit-receipt">
+            <Field
+              label="Receipt no."
+              htmlFor="edit-receipt"
+              error={
+                editReceiptTaken
+                  ? `Receipt no. ${editForm.receiptNumber.trim()} is already used this year.`
+                  : undefined
+              }
+            >
               <input
                 id="edit-receipt"
                 type="text"

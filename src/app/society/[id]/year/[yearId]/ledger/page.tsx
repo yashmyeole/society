@@ -50,6 +50,7 @@ import {
   isStatementRelevant,
   membershipLabel,
   normaliseDemands,
+  normaliseInterest,
   orderMembersByFlat,
 } from "@/lib/memberDues";
 import {
@@ -77,6 +78,8 @@ interface FinancialYearRecord {
   /** Legacy single maintenance setting. */
   maintenance?: unknown;
   memberDues?: Record<string, MemberDuesRecord>;
+  /** Interest on late payment (see InterestSettings). */
+  interest?: unknown;
   /** Opening balances for non-member ledgers, keyed by encoded name. */
   personOpeningBalances?: Record<string, number>;
 }
@@ -340,6 +343,8 @@ export default function LedgerPage() {
     [societyTransactions, yearId],
   );
 
+  const interest = useMemo(() => normaliseInterest(year?.interest), [year]);
+
   const statements = useMemo(
     () =>
       buildYearStatements({
@@ -349,8 +354,9 @@ export default function LedgerPage() {
         memberDues,
         legacyOpeningByName: legacyBalances[yearId],
         transactions: yearTransactions,
+        interest,
       }),
-    [members, yearLabel, demands, memberDues, legacyBalances, yearId, yearTransactions],
+    [members, yearLabel, demands, memberDues, legacyBalances, yearId, yearTransactions, interest],
   );
 
   const summaryStatements = useMemo(
@@ -537,6 +543,20 @@ export default function LedgerPage() {
     setFetched(true);
   };
 
+  // Other pages link here with ?member=<id> to open that member's ledger.
+  const deepLinkHandled = useRef(false);
+  useEffect(() => {
+    if (loading || deepLinkHandled.current) return;
+    deepLinkHandled.current = true;
+    const memberId = new URLSearchParams(window.location.search).get("member");
+    if (!memberId || !members.some((m) => m.id === memberId)) return;
+    window.history.replaceState(null, "", window.location.pathname);
+    setView("member");
+    setSelectedPerson(`${MEMBER_PREFIX}${memberId}`);
+    setSelectedTransactionHead("");
+    setFetched(true);
+  }, [loading, members]);
+
   const rememberView = (next: LedgerView) => {
     setView(next);
     try {
@@ -599,13 +619,18 @@ export default function LedgerPage() {
       return;
     }
     const openingDue = duesForm.openingType === "advance" ? -amount : amount;
+    const current = year?.memberDues?.[selectedMember.id];
+    // The interest part of a carried-forward balance only stays valid while
+    // the balance itself is unchanged.
+    const openingInterest =
+      current?.openingDue === openingDue ? (current?.openingInterest ?? null) : null;
     setSaving(true);
     try {
       // update() keeps other fields of the record (e.g. an old per-member
       // maintenance rate that the legacy setting still uses).
       await update(
         ref(db, `financialYears/${yearId}/memberDues/${selectedMember.id}`),
-        { openingDue },
+        { openingDue, openingInterest },
       );
       setYear((prev) =>
         prev
@@ -616,6 +641,7 @@ export default function LedgerPage() {
                 [selectedMember.id]: {
                   ...(prev.memberDues?.[selectedMember.id] || {}),
                   openingDue,
+                  openingInterest,
                 },
               },
             }
@@ -684,16 +710,23 @@ export default function LedgerPage() {
       transactions: societyTransactions.filter(
         (t) => t.yearId === previousYear.id,
       ),
+      interest: normaliseInterest(previousYear.interest),
     });
 
-    const updates: Record<string, number> = {};
+    const updates: Record<string, number | null> = {};
     let count = 0;
     let arrears = 0;
     let advance = 0;
+    let interestCarried = 0;
     members.forEach((m) => {
-      const closing = prevStatements.get(m.id)?.closingDue ?? 0;
+      const prev = prevStatements.get(m.id);
+      const closing = prev?.closingDue ?? 0;
       if (!isMemberActiveInYear(m, yearLabel) && closing === 0) return;
       updates[`${m.id}/openingDue`] = closing;
+      // Unpaid interest is kept apart so it never earns interest this year.
+      const interestPart = prev?.closingInterestDue ?? 0;
+      updates[`${m.id}/openingInterest`] = interestPart > 0 ? interestPart : null;
+      interestCarried += interestPart;
       count++;
       if (closing > 0) arrears += closing;
       else advance += -closing;
@@ -705,7 +738,9 @@ export default function LedgerPage() {
     }
     const ok = window.confirm(
       `Set opening balances of FY ${yearLabel} from the closing balances of FY ${previousYear.year}?\n\n` +
-        `${count} members\nArrears brought forward: ${formatMoney(arrears)}\nAdvance brought forward: ${formatMoney(advance)}\n\n` +
+        `${count} members\nArrears brought forward: ${formatMoney(arrears)}${
+          interestCarried > 0 ? ` (of which interest ${formatMoney(interestCarried)})` : ""
+        }\nAdvance brought forward: ${formatMoney(advance)}\n\n` +
         "This replaces opening balances already entered for these members.",
     );
     if (!ok) return;
@@ -717,8 +752,8 @@ export default function LedgerPage() {
         if (!prev) return prev;
         const nextDues = { ...(prev.memberDues || {}) };
         Object.entries(updates).forEach(([path, value]) => {
-          const memberId = path.split("/")[0];
-          nextDues[memberId] = { ...(nextDues[memberId] || {}), openingDue: value };
+          const [memberId, field] = path.split("/");
+          nextDues[memberId] = { ...(nextDues[memberId] || {}), [field]: value };
         });
         return { ...prev, memberDues: nextDues };
       });

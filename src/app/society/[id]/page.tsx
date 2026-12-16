@@ -3,7 +3,7 @@
 import { useState, useEffect } from "react";
 import Link from "next/link";
 import { useRouter, useParams } from "next/navigation";
-import { ref, get, push, set, remove } from "firebase/database";
+import { ref, get, push, set, remove, update } from "firebase/database";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
 import { Modal } from "@/components/Modal";
@@ -13,6 +13,13 @@ import { Icon, type IconName } from "@/components/Icon";
 import { Alert, EmptyState, Field, PageHeader, PageLoader } from "@/components/ui";
 import { formatDate } from "@/lib/dateFormat";
 import { nextFinancialYearLabel } from "@/lib/format";
+import {
+  type SocietyProfile,
+  INDIAN_STATES,
+  SOCIETY_PROFILE_FIELDS,
+  hasPaymentDetails,
+  normaliseSociety,
+} from "@/lib/society";
 
 interface FinancialYear {
   id: string;
@@ -20,11 +27,41 @@ interface FinancialYear {
   createdAt: number;
 }
 
-interface Society {
-  id: string;
-  name: string;
-  address: string;
-}
+type Society = SocietyProfile & { id: string };
+
+const DETAIL_GROUPS: Array<{
+  title: string;
+  fields: Array<{
+    key: keyof SocietyProfile;
+    label: string;
+    placeholder?: string;
+    hint?: string;
+    wide?: boolean;
+  }>;
+}> = [
+  {
+    title: "Society",
+    fields: [
+      { key: "name", label: "Society name", wide: true },
+      { key: "address", label: "Address", wide: true },
+      { key: "registrationNo", label: "Registration no.", placeholder: "e.g. TNA/HSG/(TC)/1234/2005" },
+      { key: "state", label: "State", hint: "Decides which rules the app shows (e.g. interest cap)." },
+      { key: "contactNumber", label: "Office / contact number" },
+      { key: "gstin", label: "GSTIN (if registered)", placeholder: "Leave empty if not registered" },
+    ],
+  },
+  {
+    title: "Bank and UPI – printed on bills",
+    fields: [
+      { key: "bankAccountName", label: "Account name", placeholder: "As in the bank" },
+      { key: "bankAccountNumber", label: "Account number" },
+      { key: "ifsc", label: "IFSC" },
+      { key: "bankName", label: "Bank and branch" },
+      { key: "upiId", label: "UPI ID", placeholder: "e.g. society@okbank" },
+      { key: "signatory", label: "Signed by", placeholder: "e.g. Hon. Treasurer" },
+    ],
+  },
+];
 
 interface FinancialYearRecord {
   year: string;
@@ -52,6 +89,39 @@ export default function SocietyPage() {
   const [deleteError, setDeleteError] = useState("");
   const { user } = useAuth();
   const router = useRouter();
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [details, setDetails] = useState<SocietyProfile>(normaliseSociety(null));
+  const [savingDetails, setSavingDetails] = useState(false);
+  const [detailsError, setDetailsError] = useState("");
+
+  const openDetails = () => {
+    setDetails(normaliseSociety(society));
+    setDetailsError("");
+    setDetailsOpen(true);
+  };
+
+  const saveDetails = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = normaliseSociety(details);
+    if (!clean.name) {
+      setDetailsError("Please enter the society name.");
+      return;
+    }
+    setSavingDetails(true);
+    setDetailsError("");
+    try {
+      const values: Record<string, string> = {};
+      SOCIETY_PROFILE_FIELDS.forEach((key) => (values[key] = clean[key]));
+      await update(ref(db, `societies/${societyId}`), values);
+      setSociety((prev) => (prev ? { ...prev, ...clean } : prev));
+      setDetailsOpen(false);
+    } catch (error) {
+      console.error("Error saving society details:", error);
+      setDetailsError("Couldn't save the details. Please try again.");
+    } finally {
+      setSavingDetails(false);
+    }
+  };
 
   useEffect(() => {
     fetchSocietyAndYears();
@@ -69,8 +139,8 @@ export default function SocietyPage() {
       if (societySnapshot.exists()) {
         setSociety({
           id: societyId,
-          ...societySnapshot.val(),
-        } as Society);
+          ...normaliseSociety(societySnapshot.val()),
+        });
       }
 
       // Fetch financial years
@@ -214,6 +284,44 @@ export default function SocietyPage() {
             }
           />
 
+          {!loading && society && (
+            <section className="card mb-6 p-4 sm:p-5">
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                <div className="min-w-0">
+                  <h2 className="text-base font-semibold text-slate-900">Society details</h2>
+                  <p className="mt-0.5 text-sm text-slate-500">
+                    Printed on bills and receipts.
+                  </p>
+                </div>
+                <button type="button" onClick={openDetails} className="btn btn-secondary btn-sm self-start">
+                  <Icon name="edit" /> Edit details
+                </button>
+              </div>
+              <dl className="mt-4 grid grid-cols-1 gap-x-6 gap-y-2 text-sm sm:grid-cols-2 lg:grid-cols-4">
+                {[
+                  ["Registration no.", society.registrationNo],
+                  ["State", society.state],
+                  ["Bank account", society.bankAccountNumber ? `${society.bankAccountNumber}${society.ifsc ? ` · ${society.ifsc}` : ""}` : ""],
+                  ["UPI ID", society.upiId],
+                ].map(([label, value]) => (
+                  <div key={label} className="flex justify-between gap-3 sm:block">
+                    <dt className="text-slate-500">{label}</dt>
+                    <dd className={`truncate font-medium ${value ? "text-slate-900" : "text-slate-400"}`}>
+                      {value || "Not added"}
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+              {(!hasPaymentDetails(society) || !society.registrationNo) && (
+                <div className="mt-4">
+                  <Alert tone="info">
+                    Add the registration number and bank or UPI details so members know where to pay.
+                  </Alert>
+                </div>
+              )}
+            </section>
+          )}
+
           <h2 className="mb-3 text-base font-semibold text-slate-900">
             Financial years
           </h2>
@@ -340,6 +448,77 @@ export default function SocietyPage() {
                 className="btn btn-primary"
               >
                 {submitting ? "Adding…" : "Add and open"}
+              </button>
+            </div>
+          </form>
+        </Modal>
+
+        {/* Society details */}
+        <Modal
+          isOpen={detailsOpen}
+          onClose={() => !savingDetails && setDetailsOpen(false)}
+          title="Society details"
+          description="Shown on bills and receipts."
+          size="lg"
+        >
+          <form onSubmit={saveDetails} className="space-y-6">
+            {DETAIL_GROUPS.map((group) => (
+              <fieldset key={group.title}>
+                <legend className="mb-3 text-sm font-semibold text-slate-900">{group.title}</legend>
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  {group.fields.map((f) => (
+                    <div key={f.key} className={f.wide ? "sm:col-span-2" : ""}>
+                      <Field label={f.label} htmlFor={`society-${f.key}`} hint={f.hint} required={f.key === "name"}>
+                        {f.key === "state" ? (
+                          <select
+                            id="society-state"
+                            className="input"
+                            value={details.state}
+                            onChange={(e) => setDetails({ ...details, state: e.target.value })}
+                          >
+                            <option value="">Select state</option>
+                            {INDIAN_STATES.map((st) => (
+                              <option key={st} value={st}>
+                                {st}
+                              </option>
+                            ))}
+                          </select>
+                        ) : f.key === "address" ? (
+                          <textarea
+                            id="society-address"
+                            className="input min-h-20"
+                            rows={2}
+                            value={details.address}
+                            onChange={(e) => setDetails({ ...details, address: e.target.value })}
+                          />
+                        ) : (
+                          <input
+                            id={`society-${f.key}`}
+                            type="text"
+                            className="input"
+                            placeholder={f.placeholder}
+                            value={details[f.key]}
+                            onChange={(e) => setDetails({ ...details, [f.key]: e.target.value })}
+                          />
+                        )}
+                      </Field>
+                    </div>
+                  ))}
+                </div>
+              </fieldset>
+            ))}
+            {detailsError && <Alert tone="danger">{detailsError}</Alert>}
+            <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={savingDetails}
+                onClick={() => setDetailsOpen(false)}
+              >
+                Cancel
+              </button>
+              <button type="submit" className="btn btn-primary" disabled={savingDetails}>
+                {savingDetails ? "Saving…" : "Save details"}
               </button>
             </div>
           </form>

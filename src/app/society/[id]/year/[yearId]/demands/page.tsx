@@ -7,6 +7,7 @@ import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
 import { DatePicker } from "@/components/DatePicker";
 import { Icon } from "@/components/Icon";
+import { InterestSettingsCard } from "@/components/InterestSettingsCard";
 import {
   Alert,
   EmptyState,
@@ -578,8 +579,8 @@ export default function DemandsPage() {
   return (
     <div className="page">
       <PageHeader
-        title="Demands"
-        description={`What each flat is charged in ${fyText} – maintenance, sinking fund, parking, one-time contributions. All demands add up in each member's account.`}
+        title="Demands & interest"
+        description={`What each flat is charged in ${fyText} – maintenance, sinking fund, parking, one-time contributions – and the interest on late payment. All of it adds up in each member's account.`}
         actions={
           <button
             type="button"
@@ -1170,6 +1171,8 @@ export default function DemandsPage() {
             </p>
           </Section>
         )}
+
+        <InterestSettingsCard societyId={societyId} yearId={yearId} />
       </div>
     </div>
   );

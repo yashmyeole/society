@@ -27,14 +27,39 @@ const SECTIONS: Array<{
   path: string;
   label: string;
   icon: IconName;
+  /** Pages shown under this tab (first = where the tab goes). */
+  pages?: Array<{ path: string; label: string }>;
 }> = [
   { path: "", label: "Overview", icon: "overview" },
   { path: "/transactions", label: "Transactions", icon: "transactions" },
   { path: "/cashbook", label: "Cashbook", icon: "book" },
-  { path: "/ledger", label: "Ledger", icon: "ledger" },
+  {
+    path: "/ledger",
+    label: "Ledger",
+    icon: "ledger",
+    pages: [
+      { path: "/ledger", label: "Member ledgers" },
+      { path: "/defaulters", label: "Defaulters" },
+    ],
+  },
+  {
+    path: "/bills",
+    label: "Billing",
+    icon: "receipt",
+    pages: [
+      { path: "/bills", label: "Bills" },
+      { path: "/demands", label: "Demands & interest" },
+    ],
+  },
   { path: "/members", label: "Members", icon: "users" },
-  { path: "/demands", label: "Demands", icon: "receipt" },
+  { path: "/reports", label: "Reports", icon: "chart" },
 ];
+
+/** Tab of a section path ("/demands" -> Billing). */
+const sectionOf = (path: string) =>
+  SECTIONS.find((s) =>
+    s.pages ? s.pages.some((p) => path.startsWith(p.path)) : s.path === path || (s.path !== "" && path.startsWith(s.path)),
+  );
 
 /**
  * Every page of a financial year shares this frame: where you are
@@ -117,6 +142,7 @@ export default function YearLayout({ children }: { children: ReactNode }) {
 
   const base = `/society/${societyId}/year/${yearId}`;
   const section = pathname.startsWith(base) ? pathname.slice(base.length) : "";
+  const activeSection = sectionOf(section);
   const current = years.find((y) => y.id === yearId);
   const yearLabel = current ? `FY ${current.year}` : "Financial year";
 
@@ -154,7 +180,7 @@ export default function YearLayout({ children }: { children: ReactNode }) {
                 }
               >
                 {SECTIONS.map((s) => {
-                  const active = section === s.path;
+                  const active = activeSection === s;
                   return (
                     <Link
                       key={s.path}
@@ -190,6 +216,32 @@ export default function YearLayout({ children }: { children: ReactNode }) {
                 </label>
               )}
             </div>
+            {activeSection?.pages && (
+              <div className="border-t border-slate-100 bg-slate-50/70">
+                <nav
+                  aria-label={`${activeSection.label} pages`}
+                  className="no-scrollbar mx-auto flex max-w-6xl gap-1 overflow-x-auto px-2 py-1.5 sm:px-4"
+                >
+                  {activeSection.pages.map((p) => {
+                    const on = section.startsWith(p.path);
+                    return (
+                      <Link
+                        key={p.path}
+                        href={`${base}${p.path}`}
+                        aria-current={on ? "page" : undefined}
+                        className={`shrink-0 rounded-md px-3 py-1.5 text-sm font-medium transition-colors ${
+                          on
+                            ? "bg-white text-blue-700 shadow-sm ring-1 ring-slate-200"
+                            : "text-slate-600 hover:bg-white hover:text-slate-900"
+                        }`}
+                      >
+                        {p.label}
+                      </Link>
+                    );
+                  })}
+                </nav>
+              </div>
+            )}
             {years.length > 1 && (
               <div className="border-t border-slate-100 px-4 py-2 sm:hidden">
                 <select

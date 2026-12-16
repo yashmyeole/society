@@ -2,18 +2,24 @@
 
 import { useState, useEffect, useMemo, type ReactNode } from "react";
 import { useParams } from "next/navigation";
-import { ref, get, set } from "firebase/database";
+import { ref, get, set, update } from "firebase/database";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
 import { SearchableSelect } from "@/components/SearchableSelect";
 import { Icon, type IconName } from "@/components/Icon";
-import { Field, PageHeader, PageLoader, StatCard } from "@/components/ui";
+import { Alert, Field, PageHeader, PageLoader, StatCard } from "@/components/ui";
 import { formatMoney } from "@/lib/format";
 import jsPDF from "jspdf";
 import html2canvas from "html2canvas";
 import ExcelJS, { Alignment, Style, Borders } from "exceljs";
 import { saveAs } from "file-saver";
 import { formatDate } from "@/lib/dateFormat";
+import { cashBalances, cashEffect } from "@/lib/cash";
+import { findPreviousYear } from "@/lib/memberDues";
+
+/** Money going out: an expense, or a reversed receipt (e.g. a bounced cheque). */
+const isMoneyOut = (t: { transactionType: string; type?: string }) =>
+  t.transactionType === "expense" || t.type === "debit";
 
 interface Transaction {
   id: string;
@@ -31,6 +37,9 @@ interface Transaction {
 
 interface FinancialYear {
   year: string;
+  createdAt?: number;
+  societyId?: string;
+  userId?: string;
   bankOpeningBalance?: number;
   cashOpeningBalance?: number;
   bankClosingBalance?: number;
@@ -120,7 +129,7 @@ function BookTable({
               const balance = balanceAt(index);
               const details =
                 trans.transactionType === "income"
-                  ? trans.memberName
+                  ? `${trans.memberName || ""}${trans.type === "debit" ? " (receipt reversed)" : ""}`
                   : trans.reason || trans.expenseType;
               return (
                 <tr key={trans.id}>
@@ -131,7 +140,7 @@ function BookTable({
                   <td>{trans.chequeNumber || <Dash />}</td>
                   <td>{details || <Dash />}</td>
                   <td className="num">
-                    {trans.transactionType === "expense" ? (
+                    {isMoneyOut(trans) ? (
                       <span className="text-out">
                         {formatMoney(trans.amount)}
                       </span>
@@ -140,7 +149,7 @@ function BookTable({
                     )}
                   </td>
                   <td className="num">
-                    {trans.transactionType === "income" ? (
+                    {!isMoneyOut(trans) ? (
                       <span className="text-in">
                         {formatMoney(trans.amount)}
                       </span>
@@ -324,6 +333,12 @@ export default function CashbookPage() {
   const [editingCashOpening, setEditingCashOpening] = useState(false);
   const [savingBalance, setSavingBalance] = useState(false);
   const [selectedMonth, setSelectedMonth] = useState<string>("all");
+  /** Closing balances of the year before, to check this year's openings. */
+  const [previousClosing, setPreviousClosing] = useState<{
+    label: string;
+    bank: number;
+    cash: number;
+  } | null>(null);
   const { user } = useAuth();
 
   const monthKeyFromDate = (date: number) => {
@@ -381,13 +396,8 @@ export default function CashbookPage() {
         transaction.paymentMethod === "upi";
       const targetBalance = isBank ? "bank" : "cash";
 
-      if (transaction.transactionType === "income") {
-        if (targetBalance === "bank") bankBalance += transaction.amount;
-        else cashBalance += transaction.amount;
-      } else {
-        if (targetBalance === "bank") bankBalance -= transaction.amount;
-        else cashBalance -= transaction.amount;
-      }
+      if (targetBalance === "bank") bankBalance += cashEffect(transaction);
+      else cashBalance += cashEffect(transaction);
     });
 
     return { bank: bankBalance, cash: cashBalance };
@@ -413,19 +423,11 @@ export default function CashbookPage() {
     let cashBalance = getOpeningBalancesForMonth.cash;
 
     bankTrans.forEach((trans) => {
-      if (trans.transactionType === "income") {
-        bankBalance += trans.amount;
-      } else {
-        bankBalance -= trans.amount;
-      }
+      bankBalance += cashEffect(trans);
     });
 
     cashTrans.forEach((trans) => {
-      if (trans.transactionType === "income") {
-        cashBalance += trans.amount;
-      } else {
-        cashBalance -= trans.amount;
-      }
+      cashBalance += cashEffect(trans);
     });
 
     setBankClosingBalance(bankBalance);
@@ -480,6 +482,38 @@ export default function CashbookPage() {
       transData.sort((a, b) => a.date - b.date);
       setTransactions(transData);
 
+      // Closing balances of the previous financial year
+      try {
+        const yearsSnap = await get(ref(db, "financialYears"));
+        const years: Array<FinancialYear & { id: string }> = [];
+        if (yearsSnap.exists()) {
+          Object.entries(yearsSnap.val() as Record<string, FinancialYear>).forEach(
+            ([id, y]) => {
+              if (y.societyId === societyId && y.userId === user.uid) years.push({ ...y, id });
+            },
+          );
+        }
+        const prev = yearData
+          ? findPreviousYear(years, { id: yearId, year: yearData.year, createdAt: yearData.createdAt })
+          : undefined;
+        if (prev && transSnapshot.exists()) {
+          const prevEntries = Object.values(
+            transSnapshot.val() as Record<string, Transaction & { yearId?: string; userId?: string }>,
+          )
+            .filter((t) => t.yearId === prev.id && t.userId === user.uid)
+            .map((t) => ({ ...t, amount: Number(t.amount) || 0 }));
+          const closing = cashBalances(prevEntries, {
+            bank: prev.bankOpeningBalance,
+            cash: prev.cashOpeningBalance,
+          });
+          setPreviousClosing({ label: prev.year, ...closing });
+        } else {
+          setPreviousClosing(null);
+        }
+      } catch {
+        setPreviousClosing(null);
+      }
+
       // Calculate closing balances
       calculateAndSaveClosingBalances(transData, yearData);
     } catch (error) {
@@ -508,19 +542,11 @@ export default function CashbookPage() {
     let cashBalance = cashOpen;
 
     bankTrans.forEach((trans) => {
-      if (trans.transactionType === "income") {
-        bankBalance += trans.amount;
-      } else {
-        bankBalance -= trans.amount;
-      }
+      bankBalance += cashEffect(trans);
     });
 
     cashTrans.forEach((trans) => {
-      if (trans.transactionType === "income") {
-        cashBalance += trans.amount;
-      } else {
-        cashBalance -= trans.amount;
-      }
+      cashBalance += cashEffect(trans);
     });
 
     setBankClosingBalance(bankBalance);
@@ -565,6 +591,39 @@ export default function CashbookPage() {
     }
   };
 
+  const openingMismatch =
+    previousClosing &&
+    (Math.abs(previousClosing.bank - (Number(year?.bankOpeningBalance) || 0)) > 0.004 ||
+      Math.abs(previousClosing.cash - (Number(year?.cashOpeningBalance) || 0)) > 0.004);
+
+  const handleUsePreviousClosing = async () => {
+    if (!previousClosing || !yearId) return;
+    const ok = window.confirm(
+      `Set this year's opening balances to FY ${previousClosing.label}'s closing?\n\n` +
+        `Bank: ${formatMoney(previousClosing.bank)}\nCash: ${formatMoney(previousClosing.cash)}`,
+    );
+    if (!ok) return;
+    setSavingBalance(true);
+    try {
+      await update(ref(db, `financialYears/${yearId}`), {
+        bankOpeningBalance: previousClosing.bank,
+        cashOpeningBalance: previousClosing.cash,
+      });
+      setBankOpeningBalance(previousClosing.bank);
+      setCashOpeningBalance(previousClosing.cash);
+      setYear((prev) =>
+        prev
+          ? { ...prev, bankOpeningBalance: previousClosing.bank, cashOpeningBalance: previousClosing.cash }
+          : prev,
+      );
+    } catch (error) {
+      console.error("Error saving opening balances:", error);
+      alert("Failed to save opening balances.");
+    } finally {
+      setSavingBalance(false);
+    }
+  };
+
   const getBankTransactions = () =>
     selectedTransactions.filter(
       (t) =>
@@ -581,11 +640,7 @@ export default function CashbookPage() {
     let balance = getOpeningBalancesForMonth.bank;
     for (let i = 0; i <= index; i++) {
       const trans = bankTrans[i];
-      if (trans.transactionType === "income") {
-        balance += trans.amount;
-      } else {
-        balance -= trans.amount;
-      }
+      balance += cashEffect(trans);
     }
     return balance;
   };
@@ -595,11 +650,7 @@ export default function CashbookPage() {
     let balance = getOpeningBalancesForMonth.cash;
     for (let i = 0; i <= index; i++) {
       const trans = cashTrans[i];
-      if (trans.transactionType === "income") {
-        balance += trans.amount;
-      } else {
-        balance -= trans.amount;
-      }
+      balance += cashEffect(trans);
     }
     return balance;
   };
@@ -607,10 +658,10 @@ export default function CashbookPage() {
   const getBankTotals = () => {
     const bankTrans = getBankTransactions();
     const income = bankTrans
-      .filter((t) => t.transactionType === "income")
+      .filter((t) => !isMoneyOut(t))
       .reduce((sum, t) => sum + t.amount, 0);
     const expense = bankTrans
-      .filter((t) => t.transactionType === "expense")
+      .filter(isMoneyOut)
       .reduce((sum, t) => sum + t.amount, 0);
     return { income, expense };
   };
@@ -618,10 +669,10 @@ export default function CashbookPage() {
   const getCashTotals = () => {
     const cashTrans = getCashTransactions();
     const income = cashTrans
-      .filter((t) => t.transactionType === "income")
+      .filter((t) => !isMoneyOut(t))
       .reduce((sum, t) => sum + t.amount, 0);
     const expense = cashTrans
-      .filter((t) => t.transactionType === "expense")
+      .filter(isMoneyOut)
       .reduce((sum, t) => sum + t.amount, 0);
     return { income, expense };
   };
@@ -776,11 +827,12 @@ export default function CashbookPage() {
       */
 
         transactions.forEach((t) => {
-          if (t.transactionType === "income") balance += t.amount;
-          else balance -= t.amount;
+          balance += cashEffect(t);
 
           let details =
-            t.transactionType === "income" ? t.memberName : t.reason || "";
+            t.transactionType === "income"
+              ? `${t.memberName || ""}${t.type === "debit" ? " (receipt reversed)" : ""}`
+              : t.reason || "";
           if (t.paymentMethod === "cheque" && t.chequeNumber) {
             details += ` (Cheque: ${t.chequeNumber})`;
           }
@@ -790,8 +842,8 @@ export default function CashbookPage() {
             t.receiptNumber || "",
             t.chequeNumber || "",
             details,
-            t.transactionType === "expense" ? t.amount : "",
-            t.transactionType === "income" ? t.amount : "",
+            isMoneyOut(t) ? t.amount : "",
+            !isMoneyOut(t) ? t.amount : "",
             balance,
           ]);
 
@@ -1078,6 +1130,28 @@ export default function CashbookPage() {
             cash book. Debit = money paid out, credit = money received.
           </p>
         </div>
+
+        {openingMismatch && previousClosing && (
+          <Alert
+            tone="warning"
+            title={`Opening balances don't match FY ${previousClosing.label}'s closing`}
+            action={
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={savingBalance}
+                onClick={handleUsePreviousClosing}
+              >
+                Use last year&apos;s closing
+              </button>
+            }
+          >
+            Last year closed with bank {formatMoney(previousClosing.bank)} and cash{" "}
+            {formatMoney(previousClosing.cash)}. This year opens with bank{" "}
+            {formatMoney(Number(year?.bankOpeningBalance) || 0)} and cash{" "}
+            {formatMoney(Number(year?.cashOpeningBalance) || 0)}.
+          </Alert>
+        )}
 
         {/* Opening balances */}
         <div className="grid gap-3 sm:grid-cols-2 sm:gap-4">
