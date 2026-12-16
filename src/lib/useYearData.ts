@@ -21,6 +21,7 @@ import {
 } from "@/lib/memberDues";
 import { type SocietyProfile, normaliseSociety } from "@/lib/society";
 import type { IssuedBills } from "@/lib/reports";
+import type { OpeningItem } from "@/lib/brs";
 
 export interface YearData {
   id: string;
@@ -36,6 +37,10 @@ export interface YearData {
   interest?: unknown;
   /** Bills issued per month ("2026-03"). */
   issuedBills?: Record<string, IssuedBills>;
+  /** Bank statement balance per month end ("2026-03"). */
+  brs?: Record<string, { balance: number; savedAt?: number; byEmail?: string; source?: string }>;
+  /** Uncleared cheques from before the first year kept in the app. */
+  brsOpening?: Record<string, Omit<OpeningItem, "id">>;
   lock?: unknown;
 }
 
