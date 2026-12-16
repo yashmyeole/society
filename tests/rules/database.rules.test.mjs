@@ -934,3 +934,30 @@ describe("statement links (publicStatements)", () => {
     });
   });
 });
+
+// ---- deleted societies ---------------------------------------------------------
+
+describe("a deleted society", () => {
+  it("its id can't be claimed again: its years, members, entries and log are still stored", async () => {
+    const updates = { [`societies/${S1}`]: null };
+    for (const who of ["editor", "viewer", "unverified", "oddRole"]) {
+      updates[`userInvites/${keyOf(who)}/${S1}`] = null;
+    }
+    await assertSucceeds(save("owner", S1, updates, { action: "delete", entity: "society" }));
+    // Society ids show in page addresses and in every statement link.
+    await allFail({
+      claim: () =>
+        save("stranger", S1, { [`societies/${S1}`]: { name: "Mine", userId: USERS.stranger.uid, createdAt: 5 } }, {
+          action: "create",
+          entity: "society",
+        }),
+      "claim without a log line": () =>
+        write("stranger", { [`societies/${S1}`]: { name: "Mine", userId: USERS.stranger.uid, createdAt: 5 } }),
+    });
+    await allFail({
+      years: () => readWhere("stranger", "financialYears", "societyId", S1),
+      members: () => readWhere("stranger", "members", "societyId", S1),
+      log: () => read("stranger", `auditLog/${S1}`),
+    });
+  });
+});
