@@ -11,6 +11,7 @@ import { ROLE_LABELS, loadSocietyRecords } from "@/lib/access";
 import { newKey, saveChanges, saveErrorMessage, under } from "@/lib/audit";
 import { PAN_PATTERN, TAN_PATTERN } from "@/lib/tds";
 import { Modal } from "@/components/Modal";
+import { SharingCard } from "@/components/SharingCard";
 import { ProtectedRoute } from "@/components/ProtectedRoute";
 import { AppShell } from "@/components/AppShell";
 import { Icon, type IconName } from "@/components/Icon";
@@ -356,6 +357,16 @@ export default function SocietyPage() {
                 </div>
               )}
             </section>
+          )}
+
+          {!loading && society && (
+            <SharingCard
+              societyId={societyId}
+              societyName={society.name}
+              society={access.society as never}
+              role={access.role}
+              onChanged={access.reload}
+            />
           )}
 
           <h2 className="mb-3 text-base font-semibold text-slate-900">

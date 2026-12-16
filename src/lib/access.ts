@@ -46,6 +46,7 @@ interface SocietyAccessRecord {
 interface AccessUser {
   uid: string;
   email?: string | null;
+  emailVerified?: boolean;
 }
 
 export function roleFor(
@@ -54,6 +55,8 @@ export function roleFor(
 ): Role | null {
   if (!society || !user) return null;
   if (society.userId && society.userId === user.uid) return "owner";
+  // Anyone can sign up with any address, so shared access needs a verified one.
+  if (!user.email || !user.emailVerified) return null;
   const invite = society.invites?.[emailKey(user.email)];
   if (invite?.role === "editor" || invite?.role === "viewer") return invite.role;
   return null;

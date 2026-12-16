@@ -11,6 +11,8 @@ import { loadSocietyRecords, loadYearTransactions } from "@/lib/access";
 import { saveChanges, saveErrorMessage } from "@/lib/audit";
 import { activeEntries } from "@/lib/entries";
 import { SearchableSelect } from "@/components/SearchableSelect";
+import { StatementShare } from "@/components/StatementShare";
+import type { StatementLink } from "@/lib/publicStatement";
 import {
   Alert,
   Badge,
@@ -85,6 +87,8 @@ interface FinancialYearRecord {
   interest?: unknown;
   /** Opening balances for non-member ledgers, keyed by encoded name. */
   personOpeningBalances?: Record<string, number>;
+  /** Members' statements shared by link, by member id. */
+  statementLinks?: Record<string, StatementLink>;
 }
 
 interface FinancialYearEntry extends FinancialYearRecord {
@@ -206,7 +210,7 @@ export default function LedgerPage() {
   const [tempOpeningBalance, setTempOpeningBalance] = useState<string>("");
 
   const resultsRef = useRef<HTMLDivElement>(null);
-  const { ownerId, canEdit } = useYearAccess();
+  const { ownerId, canEdit, canEditSociety } = useYearAccess();
 
   useEffect(() => {
     fetchData();
@@ -1120,7 +1124,23 @@ export default function LedgerPage() {
             description={[formatMemberLocation(member), `FY ${yearLabel}`]
               .filter(Boolean)
               .join(" · ")}
-            actions={downloadButton}
+            actions={
+              <div className="flex flex-wrap gap-2">
+                <StatementShare
+                  societyId={societyId}
+                  yearId={yearId}
+                  yearLabel={yearLabel}
+                  society={society}
+                  statement={statement}
+                  location={formatMemberLocation(member)}
+                  link={year?.statementLinks?.[member.id] || null}
+                  contactNumber={(member as { contactNumber?: string }).contactNumber}
+                  canShare={canEditSociety}
+                  onChanged={fetchData}
+                />
+                {downloadButton}
+              </div>
+            }
           >
             <div className="overflow-x-auto">
               <table className="table min-w-175">

@@ -1,0 +1,213 @@
+"use client";
+
+import { useState } from "react";
+import { useAuth } from "@/context/AuthContext";
+import { saveChanges, saveErrorMessage } from "@/lib/audit";
+import { formatDate } from "@/lib/dateFormat";
+import type { MemberStatement } from "@/lib/memberDues";
+import {
+  type StatementLink,
+  buildPublicStatement,
+  newStatementToken,
+  statementUrl,
+} from "@/lib/publicStatement";
+import { normaliseSociety, paymentDetailLines, whatsappLink } from "@/lib/society";
+import { Modal } from "@/components/Modal";
+import { Icon } from "@/components/Icon";
+import { Alert } from "@/components/ui";
+
+/**
+ * Share one member's statement as a link the member opens without signing
+ * in. The link shows a copy made now; "Update" refreshes it, "Stop sharing"
+ * deletes it.
+ */
+export function StatementShare({
+  societyId,
+  yearId,
+  yearLabel,
+  society,
+  statement,
+  location,
+  link,
+  contactNumber,
+  canShare,
+  onChanged,
+}: {
+  societyId: string;
+  yearId: string;
+  yearLabel: string;
+  society: unknown;
+  statement: MemberStatement;
+  location: string;
+  link: StatementLink | null;
+  contactNumber?: string;
+  canShare: boolean;
+  onChanged: () => void;
+}) {
+  const { user } = useAuth();
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [copied, setCopied] = useState(false);
+  const member = statement.member;
+  const url = link ? statementUrl(typeof window === "undefined" ? "" : window.location.origin, link.token) : "";
+
+  if (!canShare && !link) return null;
+
+  const write = async (token: string, mode: "create" | "update") => {
+    if (!user) return;
+    const profile = normaliseSociety(society);
+    const now = Date.now();
+    const copy = buildPublicStatement({
+      societyId,
+      yearId,
+      yearLabel,
+      society: profile,
+      paymentLines: paymentDetailLines(profile),
+      statement,
+      location,
+      by: user.uid,
+      now,
+    });
+    const record: StatementLink = { token, createdAt: link?.createdAt || now, updatedAt: now };
+    setBusy(true);
+    setError("");
+    try {
+      await saveChanges(
+        {
+          [`publicStatements/${token}`]: copy,
+          [`financialYears/${yearId}/statementLinks/${member.id}`]: record,
+        },
+        {
+          societyId,
+          yearId,
+          action: mode === "create" ? "share" : "update",
+          entity: "statement-link",
+          entityId: member.id,
+          summary: `${mode === "create" ? "Shared a statement link with" : "Updated the shared statement of"} ${member.name}${location ? ` (${location})` : ""}`,
+          after: { memberId: member.id, closingDue: copy.closingDue, dueNow: copy.dueNow },
+        },
+      );
+      onChanged();
+    } catch (err) {
+      setError(saveErrorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const stop = async () => {
+    if (!link || !window.confirm(`Stop sharing ${member.name}'s statement? The link stops working.`)) return;
+    setBusy(true);
+    setError("");
+    try {
+      await saveChanges(
+        {
+          [`publicStatements/${link.token}`]: null,
+          [`financialYears/${yearId}/statementLinks/${member.id}`]: null,
+        },
+        {
+          societyId,
+          yearId,
+          action: "unshare",
+          entity: "statement-link",
+          entityId: member.id,
+          summary: `Stopped sharing the statement of ${member.name}${location ? ` (${location})` : ""}`,
+        },
+      );
+      setOpen(false);
+      onChanged();
+    } catch (err) {
+      setError(saveErrorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setError("Couldn't copy – select the link and copy it.");
+    }
+  };
+
+  return (
+    <>
+      <button
+        type="button"
+        className="btn btn-secondary btn-sm"
+        onClick={() => {
+          setError("");
+          setOpen(true);
+        }}
+      >
+        <Icon name="link" /> {link ? "Shared link" : "Share link"}
+      </button>
+      <Modal
+        isOpen={open}
+        onClose={() => setOpen(false)}
+        title={`Statement link – ${member.name}`}
+        description="The member opens it on their phone without signing in and can pay by UPI from it. It shows only this member's entries."
+      >
+        <div className="space-y-4">
+          {link ? (
+            <>
+              <div className="flex gap-2">
+                <input className="input flex-1" readOnly value={url} onFocus={(e) => e.currentTarget.select()} aria-label="Statement link" />
+                <button type="button" className="btn btn-secondary" onClick={copy}>
+                  {copied ? "Copied" : "Copy"}
+                </button>
+              </div>
+              <p className="text-sm text-slate-600">
+                Shows the statement as on <span className="font-medium">{formatDate(link.updatedAt)}</span>. Update it after
+                adding receipts or bills.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <a
+                  className="btn btn-secondary btn-sm"
+                  href={whatsappLink(
+                    `Dear ${member.name}, your maintenance statement for FY ${yearLabel}${location ? ` (${location})` : ""}: ${url}`,
+                    contactNumber,
+                  )}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  <Icon name="message" /> Send on WhatsApp
+                </a>
+                <a className="btn btn-ghost btn-sm" href={url} target="_blank" rel="noopener noreferrer">
+                  Open
+                </a>
+                {canShare && (
+                  <>
+                    <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => write(link.token, "update")}>
+                      Update to today
+                    </button>
+                    <button type="button" className="btn btn-danger-ghost btn-sm" disabled={busy} onClick={stop}>
+                      Stop sharing
+                    </button>
+                  </>
+                )}
+              </div>
+            </>
+          ) : (
+            <>
+              <Alert tone="info">
+                Anyone who has the link can see this statement, so send it only to the member. You can stop sharing at any
+                time.
+              </Alert>
+              <div className="flex justify-end">
+                <button type="button" className="btn btn-primary" disabled={busy} onClick={() => write(newStatementToken(), "create")}>
+                  {busy ? "Creating…" : "Create link"}
+                </button>
+              </div>
+            </>
+          )}
+          {error && <Alert tone="danger">{error}</Alert>}
+        </div>
+      </Modal>
+    </>
+  );
+}

@@ -23,6 +23,7 @@ import { useAuth } from "@/context/AuthContext";
 import { useYearAccess } from "@/context/SocietyAccess";
 import { saveChanges, saveErrorMessage } from "@/lib/audit";
 import { type SocietyProfile, hasPaymentDetails, paymentDetailLines, whatsappLink } from "@/lib/society";
+import { UpiQr } from "@/components/UpiQr";
 import { useYearData } from "@/lib/useYearData";
 
 /** Month to open with: this month in the current year, else the year's first or last. */
@@ -463,16 +464,27 @@ function BillSheet({
         <p className="mt-2 text-sm font-medium text-slate-800">{amountInWords(bill.totalPayable)}</p>
       )}
 
-      <div className="mt-4 space-y-1 text-xs text-slate-600">
-        {payment.length > 0 && (
-          <p>
-            <span className="font-semibold text-slate-800">How to pay: </span>
-            {payment.join(" · ")}
-            {society.name ? ` · Cheques in favour of “${society.name}”` : ""}
-          </p>
+      <div className="mt-4 flex items-start gap-4">
+        <div className="min-w-0 flex-1 space-y-1 text-xs text-slate-600">
+          {payment.length > 0 && (
+            <p>
+              <span className="font-semibold text-slate-800">How to pay: </span>
+              {payment.join(" · ")}
+              {society.name ? ` · Cheques in favour of “${society.name}”` : ""}
+            </p>
+          )}
+          {terms && <p>{terms}</p>}
+          <p>Payments received after the bill date will show on the next bill.</p>
+        </div>
+        {bill.totalPayable > 0 && (
+          <UpiQr
+            upiId={society.upiId}
+            payee={society.bankAccountName || society.name}
+            amount={bill.totalPayable}
+            note={`Bill ${bill.billNo} ${bill.location || bill.memberName}`}
+            size={96}
+          />
         )}
-        {terms && <p>{terms}</p>}
-        <p>Payments received after the bill date will show on the next bill.</p>
       </div>
 
       <SignatureBlock society={society} />

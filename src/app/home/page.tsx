@@ -7,6 +7,7 @@ import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
 import { newKey, saveChanges, under } from "@/lib/audit";
 import { Modal } from "@/components/Modal";
+import { SharedSocieties } from "@/components/SharedSocieties";
 import { ProtectedRoute } from "@/components/ProtectedRoute";
 import { AppShell } from "@/components/AppShell";
 import { Icon } from "@/components/Icon";
@@ -19,6 +20,7 @@ interface Society {
   contactNumber: string;
   ownerName: string;
   createdAt: number;
+  invites?: Record<string, unknown>;
 }
 
 interface SocietyRecord {
@@ -28,6 +30,7 @@ interface SocietyRecord {
   ownerName: string;
   userId: string;
   createdAt?: number;
+  invites?: Record<string, unknown>;
 }
 
 export default function HomePage() {
@@ -80,6 +83,7 @@ export default function HomePage() {
             contactNumber: societyValue.contactNumber,
             ownerName: societyValue.ownerName,
             createdAt: societyValue.createdAt || Date.now(),
+            invites: societyValue.invites,
           });
         });
 
@@ -208,15 +212,20 @@ export default function HomePage() {
 
     try {
       const deleting = societies.find((x) => x.id === deletingSocietyId);
+      const updates: Record<string, null> = { [`societies/${deletingSocietyId}`]: null };
+      // People it was shared with no longer see it.
+      Object.keys(deleting?.invites || {}).forEach((key) => {
+        updates[`userInvites/${key}/${deletingSocietyId}`] = null;
+      });
       await saveChanges(
-        { [`societies/${deletingSocietyId}`]: null },
+        updates,
         {
           societyId: deletingSocietyId,
           action: "delete",
           entity: "society",
           entityId: deletingSocietyId,
           summary: `Deleted society ${deleting?.name || ""}`.trim(),
-          before: deleting || null,
+          before: deleting ? { ...deleting, invites: null } : null,
         },
       );
 
@@ -414,6 +423,7 @@ export default function HomePage() {
               ))}
             </div>
           )}
+          {!loading && <SharedSocieties />}
         </div>
 
         {/* Add society */}

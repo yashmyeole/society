@@ -88,6 +88,32 @@ export function paymentDetailLines(s: SocietyProfile): string[] {
   return lines;
 }
 
+/**
+ * UPI payment link (NPCI "upi://pay"), opened by any UPI app or scanned as a
+ * QR code. The amount is fixed when given; the note shows in the payer's app.
+ */
+export function upiLink({
+  upiId,
+  payee,
+  amount,
+  note,
+}: {
+  upiId: string;
+  payee: string;
+  amount?: number;
+  note?: string;
+}): string {
+  const enc = (v: string) => encodeURIComponent(v).replace(/%40/g, "@");
+  const parts = [`pa=${enc(upiId.trim())}`, `pn=${enc(payee.trim().slice(0, 50))}`];
+  if (amount && amount > 0) parts.push(`am=${(Math.round(amount * 100) / 100).toFixed(2)}`);
+  parts.push("cu=INR");
+  if (note) parts.push(`tn=${enc(note.trim().slice(0, 50))}`);
+  return `upi://pay?${parts.join("&")}`;
+}
+
+/** A UPI ID looks like name@bank. */
+export const isUpiId = (v?: string) => /^[a-zA-Z0-9._-]{2,256}@[a-zA-Z][a-zA-Z0-9.-]{1,63}$/.test((v || "").trim());
+
 export const hasPaymentDetails = (s: SocietyProfile) =>
   !!(s.bankAccountNumber || s.upiId);
 

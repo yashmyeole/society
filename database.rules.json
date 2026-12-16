@@ -3,32 +3,115 @@
     ".read": false,
     ".write": false,
     "societies": {
-      ".indexOn": "userId",
+      ".indexOn": [
+        "userId"
+      ],
       ".read": "auth != null && query.orderByChild === 'userId' && query.equalTo === auth.uid",
       "$societyId": {
-        ".read": "auth != null && data.child('userId').val() === auth.uid",
-        ".write": "auth != null && (data.exists() ? data.child('userId').val() === auth.uid : newData.child('userId').val() === auth.uid)"
+        ".read": "auth != null && (root.child('societies').child($societyId).child('userId').val() === auth.uid || (auth.token.email_verified === true && (root.child('societies').child($societyId).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor' || root.child('societies').child($societyId).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'viewer')))",
+        ".write": "auth != null && (data.exists() ? data.child('userId').val() === auth.uid && (!newData.exists() || newData.child('userId').val() === auth.uid) : newData.child('userId').val() === auth.uid)",
+        "accounts": {
+          ".write": "auth != null && (root.child('societies').child($societyId).child('userId').val() === auth.uid || (auth.token.email_verified === true && root.child('societies').child($societyId).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor'))"
+        },
+        "fds": {
+          ".write": "auth != null && (root.child('societies').child($societyId).child('userId').val() === auth.uid || (auth.token.email_verified === true && root.child('societies').child($societyId).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor'))"
+        },
+        "vendors": {
+          ".write": "auth != null && (root.child('societies').child($societyId).child('userId').val() === auth.uid || (auth.token.email_verified === true && root.child('societies').child($societyId).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor'))"
+        },
+        "invites": {
+          "$emailKey": {
+            ".validate": "newData.child('email').isString() && newData.child('email').val().toLowerCase().replace('.', ',') === $emailKey && (newData.child('role').val() === 'editor' || newData.child('role').val() === 'viewer')"
+          }
+        }
       }
     },
     "financialYears": {
-      ".indexOn": ["userId", "societyId"],
+      ".indexOn": [
+        "userId",
+        "societyId"
+      ],
+      ".read": "auth != null && query.orderByChild === 'societyId' && query.equalTo != null && (root.child('societies').child(query.equalTo).child('userId').val() === auth.uid || (auth.token.email_verified === true && (root.child('societies').child(query.equalTo).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor' || root.child('societies').child(query.equalTo).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'viewer')))",
       "$yearId": {
-        ".read": "auth != null && data.child('userId').val() === auth.uid",
-        ".write": "auth != null && (data.exists() ? data.child('userId').val() === auth.uid : newData.child('userId').val() === auth.uid)"
+        ".read": "auth != null && (root.child('societies').child(data.child('societyId').val()).child('userId').val() === auth.uid || (auth.token.email_verified === true && (root.child('societies').child(data.child('societyId').val()).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor' || root.child('societies').child(data.child('societyId').val()).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'viewer')))",
+        ".write": "auth != null && ((!data.exists() && newData.exists() && newData.child('userId').val() === auth.uid && root.child('societies').child(newData.child('societyId').val()).child('userId').val() === auth.uid) || (data.exists() && !newData.exists() && !data.child('lock').exists() && root.child('societies').child(data.child('societyId').val()).child('userId').val() === auth.uid))",
+        "lock": {
+          ".write": "auth != null && root.child('societies').child(root.child('financialYears').child($yearId).child('societyId').val()).child('userId').val() === auth.uid"
+        },
+        "chartSnapshot": {
+          ".write": "auth != null && root.child('societies').child(root.child('financialYears').child($yearId).child('societyId').val()).child('userId').val() === auth.uid"
+        },
+        "statementLinks": {
+          ".write": "auth != null && (root.child('societies').child(root.child('financialYears').child($yearId).child('societyId').val()).child('userId').val() === auth.uid || (auth.token.email_verified === true && root.child('societies').child(root.child('financialYears').child($yearId).child('societyId').val()).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor'))"
+        },
+        "societyId": {
+          ".validate": "!data.exists() || newData.val() === data.val()"
+        },
+        "userId": {
+          ".validate": "!data.exists() || newData.val() === data.val()"
+        },
+        "$field": {
+          ".write": "auth != null && !root.child('financialYears').child($yearId).child('lock').exists() && (root.child('societies').child(root.child('financialYears').child($yearId).child('societyId').val()).child('userId').val() === auth.uid || (auth.token.email_verified === true && root.child('societies').child(root.child('financialYears').child($yearId).child('societyId').val()).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor'))"
+        }
       }
     },
     "members": {
-      ".indexOn": ["userId", "societyId"],
+      ".indexOn": [
+        "userId",
+        "societyId"
+      ],
+      ".read": "auth != null && query.orderByChild === 'societyId' && query.equalTo != null && (root.child('societies').child(query.equalTo).child('userId').val() === auth.uid || (auth.token.email_verified === true && (root.child('societies').child(query.equalTo).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor' || root.child('societies').child(query.equalTo).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'viewer')))",
       "$memberId": {
-        ".read": "auth != null && data.child('userId').val() === auth.uid",
-        ".write": "auth != null && (data.exists() ? data.child('userId').val() === auth.uid : newData.child('userId').val() === auth.uid)"
+        ".read": "auth != null && (root.child('societies').child(data.child('societyId').val()).child('userId').val() === auth.uid || (auth.token.email_verified === true && (root.child('societies').child(data.child('societyId').val()).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor' || root.child('societies').child(data.child('societyId').val()).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'viewer')))",
+        ".write": "auth != null && (!data.exists() || (root.child('societies').child(data.child('societyId').val()).child('userId').val() === auth.uid || (auth.token.email_verified === true && root.child('societies').child(data.child('societyId').val()).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor'))) && (!newData.exists() || ((root.child('societies').child(newData.child('societyId').val()).child('userId').val() === auth.uid || (auth.token.email_verified === true && root.child('societies').child(newData.child('societyId').val()).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor')) && newData.child('userId').val() === root.child('societies').child(newData.child('societyId').val()).child('userId').val()))"
       }
     },
     "transactions": {
-      ".indexOn": ["userId", "societyId", "yearId"],
-      "$transactionId": {
-        ".read": "auth != null && data.child('userId').val() === auth.uid",
-        ".write": "auth != null && (data.exists() ? data.child('userId').val() === auth.uid : newData.child('userId').val() === auth.uid)"
+      ".indexOn": [
+        "userId",
+        "societyId",
+        "yearId"
+      ],
+      ".read": "auth != null && query.orderByChild === 'yearId' && query.equalTo != null && (root.child('societies').child(root.child('financialYears').child(query.equalTo).child('societyId').val()).child('userId').val() === auth.uid || (auth.token.email_verified === true && (root.child('societies').child(root.child('financialYears').child(query.equalTo).child('societyId').val()).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor' || root.child('societies').child(root.child('financialYears').child(query.equalTo).child('societyId').val()).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'viewer')))",
+      "$entryId": {
+        ".read": "auth != null && (root.child('societies').child(root.child('financialYears').child(data.child('yearId').val()).child('societyId').val()).child('userId').val() === auth.uid || (auth.token.email_verified === true && (root.child('societies').child(root.child('financialYears').child(data.child('yearId').val()).child('societyId').val()).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor' || root.child('societies').child(root.child('financialYears').child(data.child('yearId').val()).child('societyId').val()).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'viewer')))",
+        ".write": "auth != null && (!data.exists() || ((root.child('societies').child(root.child('financialYears').child(data.child('yearId').val()).child('societyId').val()).child('userId').val() === auth.uid || (auth.token.email_verified === true && root.child('societies').child(root.child('financialYears').child(data.child('yearId').val()).child('societyId').val()).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor')) && !root.child('financialYears').child(data.child('yearId').val()).child('lock').exists())) && (!newData.exists() || ((root.child('societies').child(root.child('financialYears').child(newData.child('yearId').val()).child('societyId').val()).child('userId').val() === auth.uid || (auth.token.email_verified === true && root.child('societies').child(root.child('financialYears').child(newData.child('yearId').val()).child('societyId').val()).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor')) && !root.child('financialYears').child(newData.child('yearId').val()).child('lock').exists() && newData.child('userId').val() === root.child('societies').child(root.child('financialYears').child(newData.child('yearId').val()).child('societyId').val()).child('userId').val()))",
+        "clearedOn": {
+          ".write": "auth != null && data.parent().exists() && (root.child('societies').child(root.child('financialYears').child(data.parent().child('yearId').val()).child('societyId').val()).child('userId').val() === auth.uid || (auth.token.email_verified === true && root.child('societies').child(root.child('financialYears').child(data.parent().child('yearId').val()).child('societyId').val()).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor'))",
+          ".validate": "newData.isNumber()"
+        }
+      }
+    },
+    "personOpeningBalances": {
+      "$societyId": {
+        ".read": "auth != null && (root.child('societies').child($societyId).child('userId').val() === auth.uid || (auth.token.email_verified === true && (root.child('societies').child($societyId).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor' || root.child('societies').child($societyId).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'viewer')))",
+        "$yearId": {
+          ".write": "auth != null && (root.child('societies').child($societyId).child('userId').val() === auth.uid || (auth.token.email_verified === true && root.child('societies').child($societyId).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor')) && !root.child('financialYears').child($yearId).child('lock').exists()"
+        }
+      }
+    },
+    "auditLog": {
+      "$societyId": {
+        ".read": "auth != null && (root.child('societies').child($societyId).child('userId').val() === auth.uid || (auth.token.email_verified === true && (root.child('societies').child($societyId).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor' || root.child('societies').child($societyId).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'viewer')))",
+        "$entryId": {
+          ".write": "auth != null && !data.exists() && newData.exists() && ((root.child('societies').child($societyId).child('userId').val() === auth.uid || (auth.token.email_verified === true && root.child('societies').child($societyId).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor')) || newData.parent().parent().parent().child('societies').child($societyId).child('userId').val() === auth.uid)",
+          ".validate": "newData.child('uid').val() === auth.uid && newData.child('at').val() === now"
+        }
+      }
+    },
+    "userInvites": {
+      "$emailKey": {
+        ".read": "auth != null && auth.token.email_verified === true && auth.token.email.toLowerCase().replace('.', ',') === $emailKey",
+        "$societyId": {
+          ".write": "auth != null && root.child('societies').child($societyId).child('userId').val() === auth.uid"
+        }
+      }
+    },
+    "publicStatements": {
+      "$token": {
+        ".read": "$token.length >= 20",
+        ".write": "auth != null && (!data.exists() || (root.child('societies').child(data.child('societyId').val()).child('userId').val() === auth.uid || (auth.token.email_verified === true && root.child('societies').child(data.child('societyId').val()).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor'))) && (!newData.exists() || (root.child('societies').child(newData.child('societyId').val()).child('userId').val() === auth.uid || (auth.token.email_verified === true && root.child('societies').child(newData.child('societyId').val()).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor')))",
+        ".validate": "$token.length >= 20 && newData.hasChildren(['societyId', 'yearId', 'memberId'])"
       }
     }
   }
