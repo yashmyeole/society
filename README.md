@@ -124,6 +124,16 @@ npm run build
 npm start
 ```
 
+### Database Rules Tests
+
+`database.rules.json` is built by `scripts/database-rules.mjs`: change the script, not the JSON. To check the rules:
+
+```bash
+npm run test:rules
+```
+
+This rebuilds the rules, starts the Realtime Database emulator with a demo project (never your real database) and runs the tests in `tests/rules`. It needs Java 11 or newer. The first run downloads the emulator (34.5 MB) into `~/.cache/firebase/emulators`.
+
 ## Project Structure
 
 ```
