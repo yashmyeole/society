@@ -69,6 +69,7 @@ const SECTIONS: Array<{
     icon: "users",
     pages: [
       { path: "/members", label: "Members" },
+      { path: "/portal", label: "Member portal" },
       { path: "/registers", label: "Registers" },
     ],
   },

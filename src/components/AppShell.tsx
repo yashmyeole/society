@@ -152,8 +152,8 @@ function AccountMenu() {
               onClick={() => setOpen(false)}
               className="flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100"
             >
-              <Icon name="building" className="h-4 w-4 text-slate-500" />
-              Your societies
+              <Icon name="home" className="h-4 w-4 text-slate-500" />
+              Home
             </Link>
             <button
               type="button"

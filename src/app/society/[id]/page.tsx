@@ -9,6 +9,7 @@ import { useAuth } from "@/context/AuthContext";
 import { useSocietyAccess } from "@/context/SocietyAccess";
 import { ROLE_LABELS, loadSocietyRecords } from "@/lib/access";
 import { newKey, saveChanges, saveErrorMessage, under } from "@/lib/audit";
+import { removePublicCopies } from "@/lib/publicCopies";
 import { PAN_PATTERN, TAN_PATTERN } from "@/lib/tds";
 import { Modal } from "@/components/Modal";
 import { SharingCard } from "@/components/SharingCard";
@@ -236,8 +237,10 @@ export default function SocietyPage() {
     if (!user || !yearToDelete) return;
     setDeleting(true);
     try {
+      // Its statement links and member-portal copies go with it.
+      const copies = await removePublicCopies({ kind: "year", societyId, yearId: yearToDelete.id });
       await saveChanges(
-        { [`financialYears/${yearToDelete.id}`]: null },
+        { [`financialYears/${yearToDelete.id}`]: null, ...copies },
         {
           societyId,
           yearId: yearToDelete.id,

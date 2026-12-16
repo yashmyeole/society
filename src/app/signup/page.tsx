@@ -3,7 +3,7 @@
 import { useState, useEffect } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { createUserWithEmailAndPassword } from "firebase/auth";
+import { createUserWithEmailAndPassword, sendEmailVerification } from "firebase/auth";
 import { auth } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
 import { friendlyAuthError } from "@/lib/authErrors";
@@ -43,7 +43,11 @@ export default function SignupPage() {
     setLoading(true);
 
     try {
-      await createUserWithEmailAndPassword(auth, email, password);
+      const created = await createUserWithEmailAndPassword(auth, email, password);
+      // Members' statements and societies shared with the e-mail need it verified.
+      await sendEmailVerification(created.user).catch((error) =>
+        console.error("Error sending verification email:", error),
+      );
       router.push("/home");
     } catch (err) {
       setError(

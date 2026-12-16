@@ -3,7 +3,6 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { get, ref } from "firebase/database";
-import { sendEmailVerification } from "firebase/auth";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
 import { ROLE_LABELS, type SharedRole, emailKey } from "@/lib/access";
@@ -42,11 +41,10 @@ async function loadShared(email: string): Promise<SharedSociety[]> {
   }
 }
 
-/** Societies other people shared with the signed-in email. */
+/** Societies other people shared with the signed-in email (once it is verified, see VerifyEmailPrompt). */
 export function SharedSocieties() {
   const { user } = useAuth();
   const [list, setList] = useState<SharedSociety[] | null>(null);
-  const [verifying, setVerifying] = useState<"" | "sent" | "busy" | "error">("");
   const verified = !!user?.email && !!user?.emailVerified;
 
   useEffect(() => {
@@ -60,54 +58,9 @@ export function SharedSocieties() {
     };
   }, [user, verified]);
 
-  const sendLink = async () => {
-    if (!user) return;
-    setVerifying("busy");
-    try {
-      await sendEmailVerification(user);
-      setVerifying("sent");
-    } catch (error) {
-      console.error("Error sending verification email:", error);
-      setVerifying("error");
-    }
-  };
-
-  const recheck = async () => {
-    if (!user) return;
-    setVerifying("busy");
-    try {
-      await user.reload();
-      // The database checks the verified flag in the sign-in token.
-      await user.getIdToken(true);
-      window.location.reload();
-    } catch {
-      setVerifying("error");
-    }
-  };
-
   if (!user) return null;
 
-  if (!verified) {
-    return (
-      <p className="mt-8 text-xs text-slate-500">
-        Societies others share with you show here once your email is verified.{" "}
-        {verifying === "sent" ? (
-          <>
-            Link sent to {user.email}. Open it, then{" "}
-            <button type="button" className="link" onClick={recheck}>
-              check again
-            </button>
-            .
-          </>
-        ) : (
-          <button type="button" className="link" onClick={sendLink} disabled={verifying === "busy"}>
-            Send a verification link
-          </button>
-        )}
-        {verifying === "error" && <span className="text-red-600"> Couldn&apos;t do that – try again later.</span>}
-      </p>
-    );
-  }
+  if (!verified) return null;
 
   if (!list || list.length === 0) return null;
 

@@ -9,6 +9,7 @@ import { useAuth } from "@/context/AuthContext";
 import { useYearAccess } from "@/context/SocietyAccess";
 import { loadSocietyRecords, loadYearTransactions } from "@/lib/access";
 import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
+import { removeCopiesForOldEmail, removePublicCopies } from "@/lib/publicCopies";
 import { Modal } from "@/components/Modal";
 import { DatePicker } from "@/components/DatePicker";
 import { Icon } from "@/components/Icon";
@@ -263,6 +264,8 @@ export default function MembersPage() {
         updates[`members/${buyer.id}/previousMemberId`] = null;
         updates[`members/${buyer.id}/transferBalance`] = null;
       }
+      // The member's statement links and member-portal copies go too.
+      Object.assign(updates, await removePublicCopies({ kind: "member", societyId, memberId: memberToDelete.id }));
       const { id: _deletedId, ...deletedRecord } = memberToDelete;
       void _deletedId;
       await saveChanges(updates, {
@@ -414,6 +417,10 @@ export default function MembersPage() {
       // Keep both sides of a flat transfer on the same date.
       if (seller) updates[`members/${seller.id}/exitDate`] = joinDate;
       if (buyer) updates[`members/${buyer.id}/joinDate`] = exitDate;
+      // A changed e-mail no longer sees the member's statements in the member portal.
+      if ((memberToEdit.email || "") !== formData.email.trim()) {
+        Object.assign(updates, await removeCopiesForOldEmail(societyId, memberId, formData.email.trim()));
+      }
       await saveChanges(updates, {
         societyId,
         yearId,

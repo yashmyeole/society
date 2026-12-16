@@ -6,8 +6,10 @@ import { ref, get, query, orderByChild, equalTo } from "firebase/database";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
 import { newKey, saveChanges, under } from "@/lib/audit";
+import { removePublicCopies } from "@/lib/publicCopies";
 import { Modal } from "@/components/Modal";
 import { SharedSocieties } from "@/components/SharedSocieties";
+import { MemberFlats, VerifyEmailPrompt, useMemberPortal } from "@/components/MemberPortal";
 import { ProtectedRoute } from "@/components/ProtectedRoute";
 import { AppShell } from "@/components/AppShell";
 import { Icon } from "@/components/Icon";
@@ -52,6 +54,8 @@ export default function HomePage() {
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState("");
   const { user } = useAuth();
+  const portal = useMemberPortal();
+  const flats = portal.status === "ready" ? portal.flats : [];
 
   useEffect(() => {
     fetchSocieties();
@@ -217,6 +221,8 @@ export default function HomePage() {
       Object.keys(deleting?.invites || {}).forEach((key) => {
         updates[`userInvites/${key}/${deletingSocietyId}`] = null;
       });
+      // Members' statement links and member-portal copies stop working.
+      Object.assign(updates, await removePublicCopies({ kind: "society", societyId: deletingSocietyId }));
       await saveChanges(
         updates,
         {
@@ -326,10 +332,24 @@ export default function HomePage() {
     </>
   );
 
+  const pageLoading = loading || (societies.length === 0 && portal.status === "loading");
+  // Members who keep no books of their own see their flats first.
+  const memberOnly = !pageLoading && societies.length === 0 && flats.length > 0;
+  const openAddSociety = () => {
+    setFormData(emptyForm);
+    setIsModalOpen(true);
+  };
+
   return (
     <ProtectedRoute>
-      <AppShell crumbs={[{ label: "Your societies" }]}>
+      <AppShell crumbs={[{ label: memberOnly ? "Home" : "Your societies" }]}>
         <div className="page">
+          {memberOnly ? (
+            <PageHeader
+              title={flats.length === 1 ? "Your flat" : "Your flats"}
+              description="Your maintenance account as your society published it: bills, payments and what is due."
+            />
+          ) : (
           <PageHeader
             title="Your societies"
             description="Open a society to see its financial years, members and accounts."
@@ -347,9 +367,30 @@ export default function HomePage() {
               )
             }
           />
+          )}
 
-          {loading ? (
+          {!pageLoading && societies.length === 0 && <VerifyEmailPrompt prominent />}
+          {!pageLoading && societies.length === 0 && portal.status === "ready" && flats.length === 0 && (
+            <div className="mb-6">
+              <Alert tone="info" title="Here to see your flat's account?">
+                Nothing has been published for your e-mail yet. Ask your society office to publish it from the app&apos;s
+                Member portal page, for the e-mail you signed up with.
+              </Alert>
+            </div>
+          )}
+
+          {pageLoading ? (
             <PageLoader />
+          ) : memberOnly ? (
+            <>
+              <MemberFlats flats={flats} heading={false} />
+              <p className="mt-8 text-sm text-slate-500">
+                Keeping the books for a society?{" "}
+                <button type="button" className="link" onClick={openAddSociety}>
+                  Add a society
+                </button>
+              </p>
+            </>
           ) : societies.length === 0 ? (
             <div className="card">
               <EmptyState
@@ -423,7 +464,9 @@ export default function HomePage() {
               ))}
             </div>
           )}
-          {!loading && <SharedSocieties />}
+          {!pageLoading && !memberOnly && <MemberFlats flats={flats} />}
+          {!pageLoading && <SharedSocieties />}
+          {!pageLoading && societies.length > 0 && <VerifyEmailPrompt />}
         </div>
 
         {/* Add society */}

@@ -28,15 +28,9 @@ export interface Invite {
   invitedBy?: string;
 }
 
-/** An email as a database key: lower case, "." -> "," (keys can't hold "."). */
-export function emailKey(email?: string | null): string {
-  return (email || "").trim().toLowerCase().replace(/\./g, ",");
-}
+import { emailKey, isShareableEmail } from "@/lib/emailKey";
 
-/** Plain addresses only: the characters Firebase keys forbid are refused. */
-export function isShareableEmail(email: string): boolean {
-  return /^[^\s@#$[\]/]+@[^\s@#$[\]/]+\.[^\s@#$[\]/]+$/.test(email.trim());
-}
+export { emailKey, isShareableEmail };
 
 interface SocietyAccessRecord {
   userId?: string;
