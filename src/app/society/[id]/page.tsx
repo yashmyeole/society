@@ -9,6 +9,7 @@ import { useAuth } from "@/context/AuthContext";
 import { useSocietyAccess } from "@/context/SocietyAccess";
 import { ROLE_LABELS, loadSocietyRecords } from "@/lib/access";
 import { newKey, saveChanges, saveErrorMessage, under } from "@/lib/audit";
+import { PAN_PATTERN, TAN_PATTERN } from "@/lib/tds";
 import { Modal } from "@/components/Modal";
 import { ProtectedRoute } from "@/components/ProtectedRoute";
 import { AppShell } from "@/components/AppShell";
@@ -52,6 +53,8 @@ const DETAIL_GROUPS: Array<{
       { key: "state", label: "State", hint: "Decides which rules the app shows (e.g. interest cap)." },
       { key: "contactNumber", label: "Office / contact number" },
       { key: "gstin", label: "GSTIN (if registered)", placeholder: "Leave empty if not registered" },
+      { key: "pan", label: "PAN", placeholder: "e.g. AAAAS1234A" },
+      { key: "tan", label: "TAN (for TDS)", placeholder: "e.g. MUMS12345A", hint: "Needed to deduct TDS from contractors and pay it." },
     ],
   },
   {
@@ -102,6 +105,14 @@ export default function SocietyPage() {
     const clean = normaliseSociety(details);
     if (!clean.name) {
       setDetailsError("Please enter the society name.");
+      return;
+    }
+    if (clean.pan && !PAN_PATTERN.test(clean.pan)) {
+      setDetailsError("The PAN should look like AAAAS1234A (5 letters, 4 digits, 1 letter).");
+      return;
+    }
+    if (clean.tan && !TAN_PATTERN.test(clean.tan)) {
+      setDetailsError("The TAN should look like MUMS12345A (4 letters, 5 digits, 1 letter).");
       return;
     }
     setSavingDetails(true);

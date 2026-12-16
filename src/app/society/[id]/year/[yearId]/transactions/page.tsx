@@ -14,6 +14,8 @@ import { getFinancialYearRange } from "@/lib/memberDues";
 import { Modal } from "@/components/Modal";
 import { DatePicker } from "@/components/DatePicker";
 import { SearchableSelect } from "@/components/SearchableSelect";
+import { TdsFields, type TdsValue } from "@/components/TdsFields";
+import { type Vendor, tdsRule, PAN_PATTERN } from "@/lib/tds";
 import { Icon } from "@/components/Icon";
 import {
   Alert,
@@ -68,6 +70,10 @@ interface Transaction {
   bounced?: { on: number; reversalId: string; chargesId?: string | null } | null;
   /** Set on the reversal that a bounced cheque created. */
   bounceOf?: string | null;
+  vendorId?: string | null;
+  /** TDS held back from the bill (the amount is what was paid). */
+  tdsAmount?: number | null;
+  tdsSection?: string | null;
 }
 
 interface FinancialYear {
@@ -206,6 +212,10 @@ export default function TransactionsPage() {
   const [bouncing, setBouncing] = useState<Transaction | null>(null);
   const [bounceForm, setBounceForm] = useState({ date: "", charges: "" });
   const [actionError, setActionError] = useState("");
+  const [vendors, setVendors] = useState<Vendor[]>([]);
+  const blankTds: TdsValue = { vendorId: "", billAmount: "", tdsAmount: "" };
+  const [expenseTds, setExpenseTds] = useState<TdsValue>(blankTds);
+  const [editTds, setEditTds] = useState<TdsValue>(blankTds);
 
   // Monthly view state
   const [selectedMonth, setSelectedMonth] = useState<string | "all">("all");
@@ -299,7 +309,19 @@ export default function TransactionsPage() {
       const societyRef = ref(db, `societies/${societyId}`);
       const societySnapshot = await get(societyRef);
       if (societySnapshot.exists()) {
-        setSociety(societySnapshot.val() as Society);
+        const raw = societySnapshot.val() as Society & { vendors?: Record<string, Omit<Vendor, "id">> };
+        setSociety(raw);
+        setVendors(
+          Object.entries(raw.vendors || {})
+            .map(([id, v]) => ({
+              ...v,
+              id,
+              name: v.name || "",
+              kind: v.kind === "individual" ? ("individual" as const) : ("other" as const),
+              nature: v.nature || "none",
+            }))
+            .sort((a, b) => a.name.localeCompare(b.name)),
+        );
       }
 
       // Fetch financial year
@@ -338,6 +360,23 @@ export default function TransactionsPage() {
     } finally {
       setLoading(false);
     }
+  };
+
+  /** vendorId / tdsAmount / tdsSection of an expense (none for TDS payments and contra). */
+  const tdsRecord = (value: TdsValue, head: string) => {
+    if (head === "TDS Paid" || head === "Contra") return { vendorId: null, tdsAmount: null, tdsSection: null };
+    const vendor = vendors.find((v) => v.id === value.vendorId);
+    const tds = Math.round((Number(value.tdsAmount) || 0) * 100) / 100;
+    const range = getFinancialYearRange(year?.year);
+    const rule =
+      vendor && range
+        ? tdsRule(vendor.nature, vendor.kind, PAN_PATTERN.test((vendor.pan || "").toUpperCase()), range.start)
+        : null;
+    return {
+      vendorId: vendor ? vendor.id : null,
+      tdsAmount: tds > 0 ? tds : null,
+      tdsSection: tds > 0 ? rule?.section || null : null,
+    };
   };
 
   const validateIncomeForm = () => {
@@ -513,6 +552,7 @@ export default function TransactionsPage() {
         type: "debit",
         memberName: expenseForm.expenseType,
         memberId: "",
+        ...tdsRecord(expenseTds, expenseForm.expenseType),
         societyId,
         yearId,
         userId: ownerId || user.uid,
@@ -539,6 +579,7 @@ export default function TransactionsPage() {
         paymentMethod: "cash",
         chequeNumber: "",
       });
+      setExpenseTds(blankTds);
       setIsExpenseModalOpen(false);
       fetchData();
     } catch (error) {
@@ -620,6 +661,12 @@ export default function TransactionsPage() {
       type: transaction.type || "credit",
       transactionType: transaction.transactionType,
     });
+    const tds = Number(transaction.tdsAmount) || 0;
+    setEditTds({
+      vendorId: transaction.vendorId || "",
+      billAmount: tds ? String(Math.round((Number(transaction.amount) + tds) * 100) / 100) : "",
+      tdsAmount: tds ? String(tds) : "",
+    });
     setIsEditModalOpen(true);
   };
 
@@ -652,6 +699,7 @@ export default function TransactionsPage() {
           editForm.paymentMethod === "cheque" ? editForm.chequeNumber : "",
         type: editForm.type,
         transactionType: editForm.transactionType,
+        ...(editForm.transactionType === "expense" ? tdsRecord(editTds, editForm.expenseType) : {}),
       } as Omit<Transaction, "id">;
       await saveChanges(
         { [`transactions/${editingTransaction.id}`]: after },
@@ -1249,6 +1297,8 @@ export default function TransactionsPage() {
                           {methodLabel(t.paymentMethod)}
                           {t.receiptNumber ? ` · Receipt ${t.receiptNumber}` : ""}
                           {t.chequeNumber ? ` · Cheque ${t.chequeNumber}` : ""}
+                          {t.vendorId ? ` · ${vendors.find((v) => v.id === t.vendorId)?.name || "vendor"}` : ""}
+                          {t.tdsAmount ? ` · TDS ${formatMoney(Number(t.tdsAmount))}` : ""}
                         </p>
                         {(isReversal(t) || t.cancelled || t.bounced) && (
                           <div className="mt-1.5 flex flex-wrap gap-1.5">{entryBadges(t)}</div>
@@ -1321,6 +1371,9 @@ export default function TransactionsPage() {
                           </td>
                           <td className="text-slate-600">
                             {methodLabel(t.paymentMethod)}
+                            {t.tdsAmount ? (
+                              <div className="text-xs text-slate-500">TDS {formatMoney(Number(t.tdsAmount))}</div>
+                            ) : null}
                           </td>
                           <td className="num">
                             <EntryAmount t={t} />
@@ -1585,6 +1638,26 @@ export default function TransactionsPage() {
             />
           </Field>
 
+          {expenseForm.expenseType !== "TDS Paid" && expenseForm.expenseType !== "Contra" && (
+            <TdsFields
+              idPrefix="expense"
+              vendors={vendors}
+              value={expenseTds}
+              onChange={setExpenseTds}
+              onAmount={(amount) => setExpenseForm({ ...expenseForm, amount })}
+              date={parseDDMMYYYY(expenseForm.date)}
+              entries={transactions}
+              yearStart={getFinancialYearRange(year?.year)?.start ?? 0}
+              vendorsHref={`/society/${societyId}/year/${yearId}/vendors`}
+            />
+          )}
+          {expenseForm.expenseType === "TDS Paid" && (
+            <Alert tone="info">
+              TDS paid to the government. Write the challan no. and the month it is for in Notes, e.g. “Challan
+              00123, BSR 0510308, TDS for May 2026”.
+            </Alert>
+          )}
+
           <Field
             label="Notes"
             htmlFor="expense-notes"
@@ -1736,6 +1809,23 @@ export default function TransactionsPage() {
               />
             </Field>
           )}
+
+          {editForm.transactionType === "expense" &&
+            editForm.expenseType !== "TDS Paid" &&
+            editForm.expenseType !== "Contra" && (
+              <TdsFields
+                idPrefix="edit"
+                vendors={vendors}
+                value={editTds}
+                onChange={setEditTds}
+                onAmount={(amount) => setEditForm({ ...editForm, amount })}
+                date={parseDDMMYYYY(editForm.date)}
+                entries={transactions}
+                yearStart={getFinancialYearRange(year?.year)?.start ?? 0}
+                excludeId={editingTransaction?.id}
+                vendorsHref={`/society/${societyId}/year/${yearId}/vendors`}
+              />
+            )}
 
           {editForm.transactionType === "income" && (
             <>

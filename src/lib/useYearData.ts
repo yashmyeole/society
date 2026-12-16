@@ -23,6 +23,7 @@ import { type SocietyProfile, normaliseSociety } from "@/lib/society";
 import type { IssuedBills } from "@/lib/reports";
 import type { OpeningItem } from "@/lib/brs";
 import type { ChartConfig, FixedDeposit, Journal, OpeningBalanceItem } from "@/lib/accounts";
+import type { Vendor } from "@/lib/tds";
 
 export interface YearData {
   id: string;
@@ -60,6 +61,9 @@ export interface YearMember extends DuesMember {
 export interface YearTransaction extends DuesTransaction {
   userId?: string;
   createdAt?: number;
+  vendorId?: string | null;
+  tdsAmount?: number | null;
+  tdsSection?: string | null;
   cancelled?: { at: number; reason?: string; by?: string } | null;
 }
 
@@ -220,6 +224,20 @@ export function useYearData(societyId: string, yearId: string) {
     [societyRecord],
   );
 
+  const vendors: Vendor[] = useMemo(
+    () =>
+      Object.entries((societyRecord.vendors || {}) as Record<string, Omit<Vendor, "id">>)
+        .map(([id, v]) => ({
+          ...v,
+          id,
+          name: v.name || "",
+          kind: v.kind === "individual" ? ("individual" as const) : ("other" as const),
+          nature: v.nature || "none",
+        }))
+        .sort((a, b) => a.name.localeCompare(b.name)),
+    [societyRecord],
+  );
+
   return {
     loading,
     error,
@@ -228,6 +246,7 @@ export function useYearData(societyId: string, yearId: string) {
     societyRecord,
     chart,
     fds,
+    vendors,
     year,
     previousYear,
     members,

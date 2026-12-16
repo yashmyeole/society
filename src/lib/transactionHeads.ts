@@ -45,5 +45,6 @@ export const expenseTypeOptions = [
   { value: "Property Tax", label: "Property Tax" },
   { value: "Other Expenses", label: "Other Expenses" },
   { value: "Conveyance Deed Expenses", label: "Conveyance Deed Expenses" },
+  { value: "TDS Paid", label: "TDS Paid (to the government)" },
   { value: "Contra", label: "Contra" },
 ];

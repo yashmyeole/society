@@ -8,6 +8,10 @@ export interface SocietyProfile {
   registrationNo: string;
   state: string;
   gstin: string;
+  /** Income-tax PAN of the society. */
+  pan: string;
+  /** Tax deduction account number, needed to deduct and pay TDS. */
+  tan: string;
   bankName: string;
   bankAccountName: string;
   bankAccountNumber: string;
@@ -24,6 +28,8 @@ export const SOCIETY_PROFILE_FIELDS: Array<keyof SocietyProfile> = [
   "registrationNo",
   "state",
   "gstin",
+  "pan",
+  "tan",
   "bankName",
   "bankAccountName",
   "bankAccountNumber",
@@ -54,6 +60,8 @@ export function normaliseSociety(raw: unknown): SocietyProfile {
     registrationNo: text("registrationNo"),
     state: text("state"),
     gstin: text("gstin").toUpperCase(),
+    pan: text("pan").toUpperCase(),
+    tan: text("tan").toUpperCase(),
     bankName: text("bankName"),
     bankAccountName: text("bankAccountName"),
     bankAccountNumber: text("bankAccountNumber"),
