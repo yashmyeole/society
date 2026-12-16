@@ -24,6 +24,8 @@ import type { IssuedBills } from "@/lib/reports";
 import type { OpeningItem } from "@/lib/brs";
 import type { ChartConfig, FixedDeposit, Journal, OpeningBalanceItem } from "@/lib/accounts";
 import type { Vendor } from "@/lib/tds";
+import type { YearBudget } from "@/lib/budget";
+import type { MemberRegister } from "@/lib/registers";
 
 export interface YearData {
   id: string;
@@ -47,8 +49,8 @@ export interface YearData {
   openingBalances?: Record<string, OpeningBalanceItem>;
   /** Year-end adjustments. */
   journals?: Record<string, Omit<Journal, "id">>;
-  /** Budget per income/expense account ("inc:…", "exp:…"). */
-  budget?: Record<string, number>;
+  /** Budget per income/expense account (see budget.ts). */
+  budget?: YearBudget | null;
   /** Heads setup frozen when the year was locked. */
   chartSnapshot?: ChartConfig | null;
   lock?: unknown;
@@ -56,6 +58,8 @@ export interface YearData {
 
 export interface YearMember extends DuesMember {
   contactNumber: string;
+  /** Statutory register details (see registers.ts). */
+  register?: MemberRegister | null;
 }
 
 export interface YearTransaction extends DuesTransaction {
@@ -79,6 +83,7 @@ interface MemberRecord {
   previousMemberId?: string | null;
   nextMemberId?: string | null;
   transferBalance?: DuesMember["transferBalance"];
+  register?: MemberRegister | null;
 }
 
 /**
@@ -137,6 +142,7 @@ export function useYearData(societyId: string, yearId: string) {
             previousMemberId: m.previousMemberId ?? null,
             nextMemberId: m.nextMemberId ?? null,
             transferBalance: m.transferBalance ?? null,
+            register: m.register ?? null,
           })),
         );
 

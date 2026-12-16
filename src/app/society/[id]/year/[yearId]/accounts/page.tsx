@@ -5,10 +5,12 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { Icon } from "@/components/Icon";
 import { DocumentHeader } from "@/components/DocumentHeader";
+import { TallyExport } from "@/components/TallyExport";
 import { Alert, PageHeader, PageLoader } from "@/components/ui";
 import { type StatementLineOut, accountInfo, accountLedger, isDebitNature } from "@/lib/accounts";
 import { formatDate } from "@/lib/dateFormat";
 import { formatMoney } from "@/lib/format";
+import { getFinancialYearRange } from "@/lib/memberDues";
 import { type ExcelTable, downloadTables, fileName } from "@/lib/tableExcel";
 import { chartFor, useAccounts } from "@/lib/useAccounts";
 import { useYearData } from "@/lib/useYearData";
@@ -197,6 +199,16 @@ export default function FinalAccountsPage() {
               <button type="button" className="btn btn-secondary" onClick={exportExcel}>
                 <Icon name="download" /> Excel
               </button>
+              <TallyExport
+                result={accounts}
+                chart={chart}
+                demands={data.demands}
+                statements={data.statements}
+                transactions={data.transactions}
+                society={data.society}
+                yearLabel={data.year?.year || ""}
+                yearStart={getFinancialYearRange(data.year?.year)?.start ?? 0}
+              />
               <button type="button" className="btn btn-primary" onClick={() => window.print()}>
                 <Icon name="printer" /> Print
               </button>

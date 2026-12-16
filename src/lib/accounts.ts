@@ -275,6 +275,16 @@ export interface AccountsResult {
   checks: Array<{ tone: "warning" | "info"; text: string }>;
 }
 
+/** Account a member charge goes to (by the demand head that raised it). */
+export function chargeAccountOf(demands: DemandHead[], chart?: ChartConfig) {
+  const duesHeads = countedIncomeHeads(demands);
+  const headName = new Map(demands.map((h) => [h.id, h.name]));
+  return (headId?: string) => {
+    const name = headId === INTEREST_HEAD_ID ? INTEREST_HEAD_NAME : headName.get(headId || "") || "Maintenance";
+    return headAccount(chart, "demand", name, duesHeads);
+  };
+}
+
 export function buildAccounts(input: AccountsInput): AccountsResult {
   const { chart, demands } = input;
   const yearOver = input.now >= input.yearEnd;
@@ -360,15 +370,13 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
   });
 
   // Member charges -----------------------------------------------------------------
-  const headName = new Map(demands.map((h) => [h.id, h.name]));
+  const chargeAccount = chargeAccountOf(demands, chart);
   const charged = new Map<string, number>();
   input.statements.forEach((st) => {
     st.rows.forEach((r) => {
       if (r.kind !== "demand" || !r.debit) return;
       if (!yearOver && r.upcoming) return;
-      const name =
-        r.headId === INTEREST_HEAD_ID ? INTEREST_HEAD_NAME : headName.get(r.headId || "") || "Maintenance";
-      const account = headAccount(chart, "demand", name, duesHeads);
+      const account = chargeAccount(r.headId);
       charged.set(account, round2((charged.get(account) || 0) + r.debit));
     });
   });
