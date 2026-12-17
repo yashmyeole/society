@@ -5,8 +5,12 @@
 // Publish the result in the Firebase console (Realtime Database → Rules) or
 // with `firebase deploy --only database`.
 //
-// Who may do what (see src/lib/access.ts):
-//   owner  – societies/{id}/userId: everything, sharing, locking years
+// Who may do what (see src/lib/access.ts and src/lib/posts.ts):
+//   admin  – admins/{uid} (set in the Firebase console): adds societies.
+//            Accounts are made by invitation (src/lib/invitations.ts); an
+//            account nobody invited opens nothing here.
+//   owner  – societies/{id}/userId (the admin who added it): everything,
+//            sharing, locking years, members' posts
 //   editor – invited, verified email: books and society settings, not sharing or locking
 //   viewer – invited, verified email: reads only
 // A locked year's books can't change, except the date a cheque reached the
@@ -38,6 +42,11 @@ const signedIn = (expr) => `auth != null && ${expr}`;
 
 const member = (id) => `root.child('members').child(${id})`;
 
+const isAdmin = "root.child('admins').child(auth.uid).val() === true";
+// Posts in the society (src/lib/posts.ts); no post: an ordinary member.
+const isPostValue = (v) =>
+  `(${["chairman", "secretary", "treasurer", "committee"].map((p) => `${v} === '${p}'`).join(" || ")})`;
+
 // Entries: the society comes from the entry's year.
 const entrySociety = (snap) => yearSociety(`${snap}.child('yearId').val()`);
 const entryLocked = (snap) => yearLocked(`${snap}.child('yearId').val()`);
@@ -53,12 +62,13 @@ const rules = {
       ".read": signedIn("query.orderByChild === 'userId' && query.equalTo === auth.uid"),
       $societyId: {
         ".read": signedIn(canRead("$societyId")),
-        // Owner creates, changes and deletes; the owner can't be changed.
-        // A deleted society's id isn't handed out again: its years, members
-        // and entries stay in the database, and whoever owns the id can read
-        // them. Its activity log (append-only) shows the id was used.
+        // Only the admin adds a society; its owner changes and deletes it,
+        // and the owner can't be changed. A deleted society's id isn't handed
+        // out again: its years, members and entries stay in the database, and
+        // whoever owns the id can read them. Its activity log (append-only)
+        // shows the id was used.
         ".write": signedIn(
-          "(data.exists() ? data.child('userId').val() === auth.uid && (!newData.exists() || newData.child('userId').val() === auth.uid) : newData.child('userId').val() === auth.uid && !root.child('auditLog').child($societyId).exists())",
+          `(data.exists() ? data.child('userId').val() === auth.uid && (!newData.exists() || newData.child('userId').val() === auth.uid) : newData.child('userId').val() === auth.uid && ${isAdmin} && !root.child('auditLog').child($societyId).exists())`,
         ),
         // Society-wide settings editors keep.
         accounts: { ".write": signedIn(canWrite("$societyId")) },
@@ -68,8 +78,8 @@ const rules = {
         portal: { ".write": signedIn(canWrite("$societyId")) },
         invites: {
           $emailKey: {
-            ".validate":
-              "newData.child('email').isString() && newData.child('email').val().toLowerCase().replace('.', ',') === $emailKey && (newData.child('role').val() === 'editor' || newData.child('role').val() === 'viewer')",
+            // Access given for a post carries the post.
+            ".validate": `newData.child('email').isString() && newData.child('email').val().toLowerCase().replace('.', ',') === $emailKey && (newData.child('role').val() === 'editor' || newData.child('role').val() === 'viewer') && (!newData.child('post').exists() || ${isPostValue("newData.child('post').val()")})`,
           },
         },
       },
@@ -104,6 +114,13 @@ const rules = {
         ".write": signedIn(
           `(!data.exists() || ${canWrite("data.child('societyId').val()")}) && (!newData.exists() || (${canWrite("newData.child('societyId').val()")} && newData.child('userId').val() === ${ownerOf("newData.child('societyId').val()")}))`,
         ),
+        // A post decides who may open the books, so only the society's owner
+        // (the admin) gives, changes or takes one away. Editors keep it as it
+        // is (deleting the member takes it with it).
+        ".validate": `!data.child('post').exists() || newData.child('post').val() === data.child('post').val() || ${ownerOf("newData.child('societyId').val()")} === auth.uid`,
+        post: {
+          ".validate": `${isPostValue("newData.val()")} && (newData.val() === data.val() || ${ownerOf("newData.parent().child('societyId').val()")} === auth.uid)`,
+        },
       },
     },
 
@@ -146,6 +163,12 @@ const rules = {
           ".validate": "newData.child('uid').val() === auth.uid && newData.child('at').val() === now",
         },
       },
+    },
+
+    // The app's admins: set in the Firebase console, never by the app. Each
+    // admin reads only their own entry.
+    admins: {
+      $uid: { ".read": "auth != null && auth.uid === $uid" },
     },
 
     // Societies shared with an email (read by that person, written by owners).

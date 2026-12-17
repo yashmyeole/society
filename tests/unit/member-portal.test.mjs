@@ -211,8 +211,5 @@ test("member portal: what a signed-in member sees", () => {
   assert.ok(Array.isArray(flats[0].years[0].rows) && flats[0].years[0].rows.length === 2, "rows kept as a list");
   assert.deepStrictEqual(mp.portalFlats(null), []);
   assert.deepStrictEqual(mp.portalFlats({ s1: { a: {} } }), []);
-
-  const text = mp.portalInviteMessage({ societyName: "Sample CHS", memberName: "Asha", location: "A - 101", email: "asha@x.com", signupUrl: "https://app.example/signup" });
-  assert.match(text, /^Dear Asha,/);
-  assert.ok(text.includes("for A - 101 with Sample CHS") && text.includes("https://app.example/signup with this e-mail: asha@x.com"));
+  assert.strictEqual(mp.portalInviteMessage, undefined, "no sign-up link to send: accounts are by invitation");
 });

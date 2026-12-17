@@ -175,16 +175,28 @@ src/
 
 ## How to Use
 
-### 1. Create Account
+### 1. Accounts are by invitation
 
-- Go to signup page and create a new account with email and password
-- You'll be redirected to the home page after successful registration
+Nobody can sign up on their own. The app's admin adds societies and invites people:
+
+- **Members → Edit member**: save the person's e-mail and their **Post** (Chairman, Secretary, Treasurer, Committee member, or Member). Chairman, Secretary and Treasurer can keep the books; committee members can see them; members see only their own flat's account (Member portal).
+- **Invite** (on the member, or on the Member portal page) creates the account and Firebase e-mails a link to set the password. People without a flat (the auditor) are added under **People with access** on the society page.
+- Signed in, the admin sees their societies. Everyone else goes straight into the society they help run, or to their own flat's account.
+- **Forgot password?** on the sign-in page e-mails a link to set a new one.
+
+One-time setup in the [Firebase console](https://console.firebase.google.com) (after the app with this change is deployed):
+
+1. **Realtime Database → Rules**: publish `database.rules.json`.
+2. **Realtime Database → Data**: add `admins` → `<your uid>` with the value `true`. The home page shows your uid.
+3. **Authentication → Templates → Password reset**: this e-mail is the invitation too. Suggested subject: `Set your password for %APP_NAME%`; message: `Hello, follow this link to set your password for your %EMAIL% account on %APP_NAME%: %LINK% If you weren't expecting this e-mail, you can ignore it.`
+4. **Authentication → Settings → Authorized domains**: add the app's address, so the e-mail's Continue button leads back to it.
+
+Firebase's free plan sends up to 150 of these e-mails a day.
 
 ### 2. Create a Society
 
-- Click "Create Society" button
+- The admin clicks "Add society"
 - Fill in society details: name, address, owner name, and contact number
-- Click "Create Society"
 
 ### 3. Add Financial Year
 
@@ -195,7 +207,7 @@ src/
 ### 4. Manage Finances
 
 - Click on a financial year to view transactions
-- **Add Income**: Click "+ Add Income", enter date, receipt number, member name, transaction type, payment method, and amount
+- **Add Income**: Click "+ Add Income", enter date, receipt number, member name, transaction type, payment method, and amount. For a member with an e-mail, tick **E-mail the receipt**: once saved, your e-mail app opens with the receipt filled in; press Send.
 - **Add Expense**: Click "+ Add Expense", enter date, reason (from dropdown), payment method, and amount
 - View real-time balance calculations
 
@@ -209,8 +221,8 @@ src/
 
 ### Authentication
 
-- Users can sign up with email and password
-- Secure login with Firebase Authentication
+- Accounts are made by invitation only (see "Accounts are by invitation" above); there is no sign-up
+- Secure login with Firebase Authentication; the database rules give an account nobody invited nothing
 - Protected routes that redirect unauthorized users to login
 
 ### Society Management

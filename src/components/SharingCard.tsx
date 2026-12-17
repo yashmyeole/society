@@ -13,14 +13,19 @@ import {
   isShareableEmail,
 } from "@/lib/access";
 import { saveChanges, saveErrorMessage } from "@/lib/audit";
+import { formatDate } from "@/lib/dateFormat";
+import { invitationContinueUrl, invitationErrorMessage, sendInvitation } from "@/lib/invitations";
+import { postLabel } from "@/lib/posts";
 import { Modal } from "@/components/Modal";
 import { Icon } from "@/components/Icon";
 import { Alert, Field } from "@/components/ui";
 
 /**
- * Who can open the society: the owner, committee members who keep the books
- * (editors) and auditors or members who only look (viewers). Only the owner
- * shares; people sign in with the email they were given access with.
+ * Who can open the society: the admin (owner), office bearers who keep the
+ * books (editors) and committee members or the auditor who only look
+ * (viewers). Posts set in Members give access by themselves; this card adds
+ * people without a flat, like the auditor. Only the admin shares, and sharing
+ * e-mails them the link to set their password (accounts are by invitation).
  */
 export function SharingCard({
   societyId,
@@ -41,6 +46,38 @@ export function SharingCard({
   const [form, setForm] = useState<{ email: string; role: SharedRole; existing: boolean } | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [sending, setSending] = useState("");
+
+  /** E-mails the link to set a password, and notes when it went. */
+  const emailInvitation = async (email: string) => {
+    const key = emailKey(email);
+    setSending(key);
+    setNotice("");
+    try {
+      const result = await sendInvitation(email, invitationContinueUrl());
+      const at = Date.now();
+      await saveChanges(
+        { [`societies/${societyId}/invites/${key}/emailedAt`]: at },
+        {
+          societyId,
+          action: "invite",
+          entity: "access",
+          entityId: key,
+          summary: `Invited ${email} to sign in`,
+          after: { emailedAt: at },
+        },
+      ).catch((err) => console.error("Couldn't note the invitation:", err));
+      setNotice(
+        `Invitation e-mailed to ${email}${result === "existing" ? " (they already had an account)" : ""}. They set a password from the link, then sign in.`,
+      );
+      onChanged();
+    } catch (err) {
+      setNotice(`${email}: ${invitationErrorMessage(err)}`);
+    } finally {
+      setSending("");
+    }
+  };
 
   const save = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -77,6 +114,7 @@ export function SharingCard({
       );
       setForm(null);
       onChanged();
+      if (!form.existing) await emailInvitation(email);
     } catch (err) {
       setError(saveErrorMessage(err));
     } finally {
@@ -114,7 +152,8 @@ export function SharingCard({
         <div className="min-w-0">
           <h2 className="text-base font-semibold text-slate-900">People with access</h2>
           <p className="mt-0.5 text-sm text-slate-500">
-            Committee members and the auditor sign in with their own email. Every change is kept in Activity.
+            Posts set in Members (Chairman, Secretary, Treasurer, committee) give access by themselves. Share here with
+            people who have no flat, like the auditor. Every change is kept in Activity.
           </p>
         </div>
         {canManage && (
@@ -132,18 +171,40 @@ export function SharingCard({
       </div>
       <ul className="mt-4 divide-y divide-slate-100 text-sm">
         <li className="flex items-center justify-between gap-3 py-2">
-          <span className="font-medium text-slate-900">{role === "owner" ? "You" : "Owner"}</span>
+          <span className="font-medium text-slate-900">{role === "owner" ? "You" : "Admin"}</span>
           <span className="text-slate-500">{ROLE_LABELS.owner}</span>
         </li>
         {invites.map((invite) => (
           <li key={invite.email} className="flex items-center justify-between gap-3 py-2">
-            <span className="min-w-0 truncate text-slate-900">
-              {invite.email}
-              {user?.email && invite.email === user.email.toLowerCase() ? " (you)" : ""}
+            <span className="min-w-0">
+              <span className="block truncate text-slate-900">
+                {invite.email}
+                {user?.email && invite.email === user.email.toLowerCase() ? " (you)" : ""}
+              </span>
+              {canManage && (
+                <span className="block text-xs text-slate-500">
+                  {invite.emailedAt ? `Invitation e-mailed ${formatDate(invite.emailedAt)}` : "No invitation e-mailed yet"}
+                </span>
+              )}
             </span>
             <span className="flex shrink-0 items-center gap-1">
-              <span className="text-slate-500">{ROLE_LABELS[invite.role]}</span>
+              <span className="text-slate-500">
+                {invite.post ? `${postLabel(invite.post)} · ` : ""}
+                {ROLE_LABELS[invite.role]}
+              </span>
               {canManage && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-icon btn-sm"
+                  aria-label={`E-mail ${invite.email} the invitation`}
+                  title="E-mail the link to set a password"
+                  disabled={sending === emailKey(invite.email)}
+                  onClick={() => emailInvitation(invite.email)}
+                >
+                  <Icon name="mail" />
+                </button>
+              )}
+              {canManage && !invite.post && (
                 <>
                   <button
                     type="button"
@@ -173,12 +234,24 @@ export function SharingCard({
       {invites.length === 0 && canManage && (
         <p className="mt-1 text-xs text-slate-500">Only you can open this society.</p>
       )}
+      {invites.some((i) => i.post) && canManage && (
+        <p className="mt-1 text-xs text-slate-500">Access from a post changes with the post, in Members.</p>
+      )}
+      {notice && (
+        <div className="mt-3">
+          <Alert tone="info">{notice}</Alert>
+        </div>
+      )}
 
       <Modal
         isOpen={form !== null}
         onClose={() => setForm(null)}
         title={form?.existing ? "Change access" : "Share this society"}
-        description="No email is sent: tell them to sign in to this app with this address. It must be a verified email (Google sign-in is, or use the link the app sends)."
+        description={
+          form?.existing
+            ? "Change what they can do."
+            : "We e-mail them a link to set their password; then they sign in with this address. Nobody can make an account without an invitation."
+        }
       >
         {form && (
           <form onSubmit={save} className="space-y-4">
@@ -222,7 +295,7 @@ export function SharingCard({
                 Back
               </button>
               <button type="submit" className="btn btn-primary" disabled={busy}>
-                {busy ? "Saving…" : form.existing ? "Save" : "Share"}
+                {busy ? "Saving…" : form.existing ? "Save" : "Share and invite"}
               </button>
             </div>
           </form>

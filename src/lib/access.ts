@@ -3,7 +3,7 @@ import { db } from "@/lib/firebase";
 
 /**
  * Who may do what in a society.
- * owner  – created the society: everything, including sharing and locking years.
+ * owner  – the admin who created the society: everything, including sharing and locking years.
  * editor – committee member who keeps the books: can add and change entries.
  * viewer – auditor or committee member who only looks: no changes.
  */
@@ -11,7 +11,7 @@ export type Role = "owner" | "editor" | "viewer";
 export type SharedRole = Exclude<Role, "owner">;
 
 export const ROLE_LABELS: Record<Role, string> = {
-  owner: "Owner",
+  owner: "Admin",
   editor: "Can edit",
   viewer: "Can view",
 };
@@ -26,6 +26,11 @@ export interface Invite {
   role: SharedRole;
   invitedAt?: number;
   invitedBy?: string;
+  /** Access that comes from a member's post (see src/lib/posts.ts). */
+  post?: string | null;
+  memberId?: string | null;
+  /** When the e-mail with the link to set a password last went out. */
+  emailedAt?: number | null;
 }
 
 import { emailKey, isShareableEmail } from "@/lib/emailKey";

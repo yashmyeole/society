@@ -10,14 +10,10 @@ import { amountInWords, formatAmount, formatMoney } from "@/lib/format";
 import { formatDate } from "@/lib/dateFormat";
 import { formatMemberLocation, isIncomeFromMember } from "@/lib/memberDues";
 import { SendButtons } from "@/components/SendButtons";
+import { PAYMENT_METHOD_LABELS, receiptMessage, receiptSubject } from "@/lib/receiptMessage";
 import { useYearData } from "@/lib/useYearData";
 
-const METHOD: Record<string, string> = {
-  cash: "Cash",
-  cheque: "Cheque",
-  upi: "UPI",
-  bank: "Bank transfer",
-};
+const METHOD = PAYMENT_METHOD_LABELS;
 
 export default function ReceiptPage() {
   const params = useParams();
@@ -73,23 +69,19 @@ export default function ReceiptPage() {
   const towards = [t.incomeType, t.reason].filter(Boolean).join(" – ") || "Contribution";
   const balance = statementRow?.balance;
 
-  const message = [
-    `*${society.name || "Society"}* – Receipt no. ${t.receiptNumber || "—"}`,
-    `Received with thanks from ${from}${location ? ` (${location})` : ""} ${formatMoney(amount)} on ${formatDate(t.date)} by ${method}${
-      isCheque && t.chequeNumber ? ` no. ${t.chequeNumber}` : ""
-    } towards ${towards}.`,
-    isCheque ? "Cheque subject to realisation." : "",
-    balance !== undefined
-      ? balance > 0.004
-        ? `Balance due after this payment: ${formatMoney(balance)}.`
-        : balance < -0.004
-          ? `Advance with the society: ${formatMoney(-balance)}.`
-          : "No dues after this payment. Thank you!"
-      : "",
-    `– ${society.signatory || "Treasurer"}`,
-  ]
-    .filter(Boolean)
-    .join("\n");
+  const message = receiptMessage({
+    societyName: society.name,
+    signatory: society.signatory,
+    receiptNumber: t.receiptNumber,
+    from,
+    location,
+    amount,
+    date: t.date,
+    paymentMethod: t.paymentMethod,
+    chequeNumber: t.chequeNumber,
+    towards,
+    balance,
+  });
 
   const contact = member ? data.members.find((m) => m.id === member.id) : undefined;
   const phone = contact?.contactNumber;
@@ -107,7 +99,7 @@ export default function ReceiptPage() {
                 <SendButtons
                   className="btn btn-secondary"
                   text={message}
-                  subject={`${society.name || "Society"} – Receipt no. ${t.receiptNumber || "—"}`}
+                  subject={receiptSubject(society.name, t.receiptNumber)}
                   phone={phone}
                   email={contact?.email}
                 />

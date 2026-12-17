@@ -9,7 +9,7 @@
       ".read": "auth != null && query.orderByChild === 'userId' && query.equalTo === auth.uid",
       "$societyId": {
         ".read": "auth != null && (root.child('societies').child($societyId).child('userId').val() === auth.uid || (auth.token.email_verified === true && (root.child('societies').child($societyId).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor' || root.child('societies').child($societyId).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'viewer')))",
-        ".write": "auth != null && (data.exists() ? data.child('userId').val() === auth.uid && (!newData.exists() || newData.child('userId').val() === auth.uid) : newData.child('userId').val() === auth.uid && !root.child('auditLog').child($societyId).exists())",
+        ".write": "auth != null && (data.exists() ? data.child('userId').val() === auth.uid && (!newData.exists() || newData.child('userId').val() === auth.uid) : newData.child('userId').val() === auth.uid && root.child('admins').child(auth.uid).val() === true && !root.child('auditLog').child($societyId).exists())",
         "accounts": {
           ".write": "auth != null && (root.child('societies').child($societyId).child('userId').val() === auth.uid || (auth.token.email_verified === true && root.child('societies').child($societyId).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor'))"
         },
@@ -24,7 +24,7 @@
         },
         "invites": {
           "$emailKey": {
-            ".validate": "newData.child('email').isString() && newData.child('email').val().toLowerCase().replace('.', ',') === $emailKey && (newData.child('role').val() === 'editor' || newData.child('role').val() === 'viewer')"
+            ".validate": "newData.child('email').isString() && newData.child('email').val().toLowerCase().replace('.', ',') === $emailKey && (newData.child('role').val() === 'editor' || newData.child('role').val() === 'viewer') && (!newData.child('post').exists() || (newData.child('post').val() === 'chairman' || newData.child('post').val() === 'secretary' || newData.child('post').val() === 'treasurer' || newData.child('post').val() === 'committee'))"
           }
         }
       }
@@ -66,7 +66,11 @@
       ".read": "auth != null && query.orderByChild === 'societyId' && query.equalTo != null && (root.child('societies').child(query.equalTo).child('userId').val() === auth.uid || (auth.token.email_verified === true && (root.child('societies').child(query.equalTo).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor' || root.child('societies').child(query.equalTo).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'viewer')))",
       "$memberId": {
         ".read": "auth != null && (root.child('societies').child(data.child('societyId').val()).child('userId').val() === auth.uid || (auth.token.email_verified === true && (root.child('societies').child(data.child('societyId').val()).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor' || root.child('societies').child(data.child('societyId').val()).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'viewer')))",
-        ".write": "auth != null && (!data.exists() || (root.child('societies').child(data.child('societyId').val()).child('userId').val() === auth.uid || (auth.token.email_verified === true && root.child('societies').child(data.child('societyId').val()).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor'))) && (!newData.exists() || ((root.child('societies').child(newData.child('societyId').val()).child('userId').val() === auth.uid || (auth.token.email_verified === true && root.child('societies').child(newData.child('societyId').val()).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor')) && newData.child('userId').val() === root.child('societies').child(newData.child('societyId').val()).child('userId').val()))"
+        ".write": "auth != null && (!data.exists() || (root.child('societies').child(data.child('societyId').val()).child('userId').val() === auth.uid || (auth.token.email_verified === true && root.child('societies').child(data.child('societyId').val()).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor'))) && (!newData.exists() || ((root.child('societies').child(newData.child('societyId').val()).child('userId').val() === auth.uid || (auth.token.email_verified === true && root.child('societies').child(newData.child('societyId').val()).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor')) && newData.child('userId').val() === root.child('societies').child(newData.child('societyId').val()).child('userId').val()))",
+        ".validate": "!data.child('post').exists() || newData.child('post').val() === data.child('post').val() || root.child('societies').child(newData.child('societyId').val()).child('userId').val() === auth.uid",
+        "post": {
+          ".validate": "(newData.val() === 'chairman' || newData.val() === 'secretary' || newData.val() === 'treasurer' || newData.val() === 'committee') && (newData.val() === data.val() || root.child('societies').child(newData.parent().child('societyId').val()).child('userId').val() === auth.uid)"
+        }
       }
     },
     "transactions": {
@@ -100,6 +104,11 @@
           ".write": "auth != null && !data.exists() && newData.exists() && ((root.child('societies').child($societyId).child('userId').val() === auth.uid || (auth.token.email_verified === true && root.child('societies').child($societyId).child('invites').child(auth.token.email.toLowerCase().replace('.', ',')).child('role').val() === 'editor')) || newData.parent().parent().parent().child('societies').child($societyId).child('userId').val() === auth.uid)",
           ".validate": "newData.child('uid').val() === auth.uid && newData.child('at').val() === now"
         }
+      }
+    },
+    "admins": {
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid"
       }
     },
     "userInvites": {

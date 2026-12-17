@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { Icon } from "@/components/Icon";
 import { Modal } from "@/components/Modal";
-import { SendButtons } from "@/components/SendButtons";
+import { InviteButton, invitedTo } from "@/components/InviteButton";
 import { Alert, Badge, EmptyState, PageHeader, PageLoader, StatCard } from "@/components/ui";
 import { useAuth } from "@/context/AuthContext";
 import { useYearAccess } from "@/context/SocietyAccess";
@@ -25,14 +25,12 @@ import {
   type PortalStatus,
   dueOn,
   portalEmail,
-  portalInviteMessage,
   portalStatus,
   publishUpdates,
   removeYearUpdates,
   statementFingerprint,
 } from "@/lib/memberPortal";
 import { type PublicStatement, buildPublicStatement } from "@/lib/publicStatement";
-import { type SendVia, type SentMark, sentLabel } from "@/lib/send";
 import { type SocietyProfile, paymentDetailLines } from "@/lib/society";
 import type { MemberStatement } from "@/lib/memberDues";
 import { type YearMember, useYearData } from "@/lib/useYearData";
@@ -131,7 +129,7 @@ export default function MemberPortalPage() {
   const base = `/society/${societyId}/year/${yearId}`;
   const data = useYearData(societyId, yearId);
   const { user } = useAuth();
-  const { canEditSociety } = useYearAccess();
+  const { canEditSociety, canManage } = useYearAccess();
   const [now] = useState(() => Date.now());
   const [filter, setFilter] = useState<Filter>("all");
   const [search, setSearch] = useState("");
@@ -174,7 +172,6 @@ export default function MemberPortalPage() {
   const publishedCount = rows.filter((r) => r.status === "current" || r.status === "changed").length;
   const withoutEmail = rows.filter((r) => r.status === "no-email" || r.status === "bad-email").length;
   const publishedThisYear = Object.values(entries).filter((e) => e?.email && e.years?.[yearId]).length;
-  const signupUrl = `${typeof window === "undefined" ? "" : window.location.origin}/signup`;
 
   const shown = rows.filter((r) => {
     if (filter === "todo" && !NEEDS_PUBLISHING.has(r.status)) return false;
@@ -261,29 +258,6 @@ export default function MemberPortalPage() {
     }
   };
 
-  const recordInvite = async (member: YearMember, via: SendVia, due: number) => {
-    if (!user || !canEditSociety) return;
-    const mark: SentMark = { at: Date.now(), via, byEmail: user.email || null, total: due };
-    const updates = { [`societies/${societyId}/portal/${member.id}/invited`]: mark };
-    try {
-      await saveChanges(
-        updates,
-        {
-          societyId,
-          yearId,
-          action: "send",
-          entity: "portal",
-          entityId: member.id,
-          summary: `Invited ${[formatMemberLocation(member), member.name].filter(Boolean).join(" ")} to the member portal`,
-          after: mark,
-        },
-      );
-      setSaved((before) => [...before, updates]);
-    } catch (err) {
-      failed(err);
-    }
-  };
-
   if (data.loading) return <PageLoader />;
 
   return (
@@ -356,8 +330,8 @@ export default function MemberPortalPage() {
                 due on their own; members see them as due on the day.
               </li>
               <li>
-                Invite them. They create an account at <span className="font-medium">{signupUrl}</span> with that e-mail and
-                open the verification link. They see their own statement only.
+                The admin invites them (Invite, below or in Members): Firebase e-mails a link to set a password. They sign in
+                with that e-mail and see their own statement only. Nobody can make an account without an invitation.
               </li>
             </ol>
             {!canEditSociety && <p className="mt-3 text-slate-500">Only the owner and editors can publish.</p>}
@@ -435,28 +409,24 @@ export default function MemberPortalPage() {
                           </td>
                           <td>
                             {published && email ? (
-                              <>
-                                <SendButtons
-                                  compact
-                                  action="Invite"
-                                  text={portalInviteMessage({
-                                    societyName: data.society.name,
-                                    memberName: r.member.name,
-                                    location,
-                                    email,
-                                    signupUrl,
-                                  })}
-                                  subject={`${data.society.name || "Society"} – your maintenance account online`}
-                                  phone={r.member.contactNumber}
+                              canManage ? (
+                                <InviteButton
+                                  className="btn btn-ghost btn-sm"
+                                  societyId={societyId}
+                                  yearId={yearId}
+                                  memberId={r.member.id}
+                                  memberLabel={[location, r.member.name].filter(Boolean).join(" ")}
                                   email={email}
-                                  onSend={(via) => recordInvite(r.member, via, r.due)}
+                                  mark={r.entry?.accountInvite}
+                                  onSent={(updates) => setSaved((before) => [...before, updates])}
                                 />
-                                {r.entry?.invited && (
-                                  <span className="mt-0.5 block text-xs text-slate-500">
-                                    Invited {sentLabel(r.entry.invited, formatDate)}
-                                  </span>
-                                )}
-                              </>
+                              ) : (
+                                <span className="text-xs text-slate-500">
+                                  {invitedTo(r.entry?.accountInvite, email)
+                                    ? `Invited ${formatDate((r.entry?.accountInvite as { at: number }).at)}`
+                                    : "Not invited yet (the admin invites)"}
+                                </span>
+                              )
                             ) : (
                               <span className="text-xs text-slate-400">After publishing</span>
                             )}

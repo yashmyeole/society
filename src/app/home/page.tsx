@@ -2,13 +2,16 @@
 
 import { useState, useEffect } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { ref, get, query, orderByChild, equalTo } from "firebase/database";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
 import { newKey, saveChanges, under } from "@/lib/audit";
 import { removePublicCopies } from "@/lib/publicCopies";
 import { Modal } from "@/components/Modal";
-import { SharedSocieties } from "@/components/SharedSocieties";
+import { type SharedSociety, SharedSocieties, useSharedSocieties } from "@/components/SharedSocieties";
+import { loadSocietyRecords } from "@/lib/access";
+import { useAdmin } from "@/lib/useAdmin";
 import { MemberFlats, VerifyEmailPrompt, useMemberPortal } from "@/components/MemberPortal";
 import { ProtectedRoute } from "@/components/ProtectedRoute";
 import { AppShell } from "@/components/AppShell";
@@ -35,6 +38,17 @@ interface SocietyRecord {
   invites?: Record<string, unknown>;
 }
 
+/** Where someone who helps run one society starts: its newest financial year. */
+async function societyStart(society: SharedSociety): Promise<string> {
+  try {
+    const years = await loadSocietyRecords<{ year?: string }>("financialYears", society.id, society.ownerId);
+    years.sort((a, b) => (b.year || "").localeCompare(a.year || ""));
+    return years[0] ? `/society/${society.id}/year/${years[0].id}` : `/society/${society.id}`;
+  } catch {
+    return `/society/${society.id}`;
+  }
+}
+
 export default function HomePage() {
   const [societies, setSocieties] = useState<Society[]>([]);
   const [loading, setLoading] = useState(true);
@@ -56,6 +70,9 @@ export default function HomePage() {
   const { user } = useAuth();
   const portal = useMemberPortal();
   const flats = portal.status === "ready" ? portal.flats : [];
+  const router = useRouter();
+  const admin = useAdmin();
+  const shared = useSharedSocieties();
 
   useEffect(() => {
     fetchSocieties();
@@ -332,19 +349,54 @@ export default function HomePage() {
     </>
   );
 
-  const pageLoading = loading || (societies.length === 0 && portal.status === "loading");
-  // Members who keep no books of their own see their flats first.
-  const memberOnly = !pageLoading && societies.length === 0 && flats.length > 0;
-  const openAddSociety = () => {
-    setFormData(emptyForm);
-    setIsModalOpen(true);
-  };
+  const pageLoading =
+    loading || admin.status === "loading" || shared.status === "loading" || portal.status === "loading";
+  // Only the admin adds societies; whoever owns one keeps its list here.
+  const keepsBooks = admin.isAdmin || societies.length > 0;
+  // Everyone else goes straight in: to the one society they help run, or
+  // to their own flat's account.
+  const startAt: "society" | "flat" | null =
+    pageLoading || keepsBooks
+      ? null
+      : shared.list.length === 1
+        ? "society"
+        : shared.list.length === 0 && flats.length === 1
+          ? "flat"
+          : null;
+  const memberOnly = !pageLoading && !keepsBooks && shared.list.length === 0 && flats.length > 0;
+  const noAccess = !pageLoading && !keepsBooks && shared.list.length === 0 && flats.length === 0;
+
+  const flatHref = startAt === "flat" && flats[0] ? `/my/${flats[0].societyId}/${flats[0].memberId}` : "";
+  const startSociety = startAt === "society" ? shared.list[0] : undefined;
+  useEffect(() => {
+    if (flatHref) {
+      router.replace(flatHref);
+      return;
+    }
+    if (!startSociety) return;
+    let cancelled = false;
+    societyStart(startSociety).then((href) => {
+      if (!cancelled) router.replace(href);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [flatHref, startSociety, router]);
 
   return (
     <ProtectedRoute>
-      <AppShell crumbs={[{ label: memberOnly ? "Home" : "Your societies" }]}>
+      <AppShell crumbs={[{ label: keepsBooks ? "Your societies" : "Home" }]}>
         <div className="page">
-          {memberOnly ? (
+          {!keepsBooks && !memberOnly ? (
+            <PageHeader
+              title="Home"
+              description={
+                noAccess
+                  ? "Nothing is shared with this account yet."
+                  : "Open the society you help run, or your flat's account."
+              }
+            />
+          ) : memberOnly ? (
             <PageHeader
               title={flats.length === 1 ? "Your flat" : "Your flats"}
               description="Your maintenance account as your society published it: bills, payments and what is due."
@@ -354,6 +406,7 @@ export default function HomePage() {
             title="Your societies"
             description="Open a society to see its financial years, members and accounts."
             actions={
+              admin.isAdmin &&
               societies.length > 0 && (
                 <button
                   onClick={() => {
@@ -370,28 +423,21 @@ export default function HomePage() {
           )}
 
           {!pageLoading && societies.length === 0 && <VerifyEmailPrompt prominent />}
-          {!pageLoading && societies.length === 0 && portal.status === "ready" && flats.length === 0 && (
+          {noAccess && portal.status === "ready" && (
             <div className="mb-6">
-              <Alert tone="info" title="Here to see your flat's account?">
-                Nothing has been published for your e-mail yet. Ask your society office to publish it from the app&apos;s
-                Member portal page, for the e-mail you signed up with.
+              <Alert tone="info" title="Waiting for your society">
+                This account opens only what your society&apos;s admin shared with your e-mail. Office bearers and committee
+                members get the society&apos;s books; members see their own flat once the society publishes its account.
+                Make sure you signed in with the e-mail your invitation went to.
               </Alert>
             </div>
           )}
 
-          {pageLoading ? (
+          {pageLoading || startAt ? (
             <PageLoader />
           ) : memberOnly ? (
-            <>
-              <MemberFlats flats={flats} heading={false} />
-              <p className="mt-8 text-sm text-slate-500">
-                Keeping the books for a society?{" "}
-                <button type="button" className="link" onClick={openAddSociety}>
-                  Add a society
-                </button>
-              </p>
-            </>
-          ) : societies.length === 0 ? (
+            <MemberFlats flats={flats} heading={false} />
+          ) : !keepsBooks ? null : societies.length === 0 ? (
             <div className="card">
               <EmptyState
                 icon="building"
@@ -464,9 +510,18 @@ export default function HomePage() {
               ))}
             </div>
           )}
-          {!pageLoading && !memberOnly && <MemberFlats flats={flats} />}
-          {!pageLoading && <SharedSocieties />}
+          {!pageLoading && !startAt && !memberOnly && <MemberFlats flats={flats} />}
+          {!pageLoading && !startAt && (
+            <SharedSocieties list={shared.list} heading={keepsBooks ? "Shared with you" : "Your societies"} />
+          )}
           {!pageLoading && societies.length > 0 && <VerifyEmailPrompt />}
+          {!pageLoading && societies.length > 0 && !admin.isAdmin && user && (
+            <p className="mt-8 text-xs text-slate-500">
+              Only the app&apos;s admin adds societies. To make this account the admin, open the Firebase console →
+              Realtime Database → Data, and add <code>admins</code> → <code>{user.uid}</code> with the value{" "}
+              <code>true</code> (after publishing the database rules).
+            </p>
+          )}
         </div>
 
         {/* Add society */}

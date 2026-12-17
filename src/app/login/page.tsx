@@ -3,7 +3,7 @@
 import { useState, useEffect } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { signInWithEmailAndPassword } from "firebase/auth";
+import { sendPasswordResetEmail, signInWithEmailAndPassword } from "firebase/auth";
 import { auth } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
 import { friendlyAuthError } from "@/lib/authErrors";
@@ -15,6 +15,7 @@ export default function LoginPage() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const [notice, setNotice] = useState("");
   const router = useRouter();
   const { user, loading: authLoading } = useAuth();
 
@@ -40,15 +41,38 @@ export default function LoginPage() {
     }
   };
 
+  // A link to set a new password. Firebase sends it only if the account
+  // exists, and says the same either way (nobody learns who has one).
+  const handleForgot = async () => {
+    setError("");
+    setNotice("");
+    const address = email.trim();
+    if (!address) {
+      setError("Enter your e-mail above first.");
+      return;
+    }
+    try {
+      try {
+        await sendPasswordResetEmail(auth, address, { url: `${window.location.origin}/login` });
+      } catch (err) {
+        if (!/continue-uri/.test(String((err as { code?: string })?.code || ""))) throw err;
+        await sendPasswordResetEmail(auth, address);
+      }
+      setNotice(`If ${address} has an account, a link to set a new password is on its way. Check the inbox (and spam).`);
+    } catch (err) {
+      setError(friendlyAuthError(err, "Couldn't send the link. Please try again."));
+    }
+  };
+
   return (
     <AuthCard
       title="Sign in"
-      subtitle="Welcome back. Sign in to manage your society's accounts."
+      subtitle="Sign in with the e-mail your society invited."
       footer={
         <>
-          New here?{" "}
+          New here? Accounts are by invitation: your society&apos;s admin e-mails you a link to set your password.{" "}
           <Link href="/signup" className="link">
-            Create an account
+            More
           </Link>
         </>
       }
@@ -80,7 +104,14 @@ export default function LoginPage() {
           />
         </Field>
 
+        <div className="-mt-2 text-right">
+          <button type="button" className="link text-sm" onClick={handleForgot}>
+            Forgot password?
+          </button>
+        </div>
+
         {error && <Alert tone="danger">{error}</Alert>}
+        {notice && <Alert tone="success">{notice}</Alert>}
 
         <button
           type="submit"

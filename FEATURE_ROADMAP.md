@@ -164,6 +164,29 @@ reconciliation) · Ledger · Billing · **Members** (Members | Registers) ·
    sharing, statement links, member portal, deleted societies); it needs
    Java 11 or newer.
 
+### After the phases – invitations, posts and e-mailed receipts (December 2026)
+
+1. **Accounts by invitation only.** No sign-up page: the admin invites an
+   e-mail, the app makes the account and Firebase e-mails a link to set the
+   password (Firebase's free plan sends up to 150 a day; its sign-in-link
+   e-mail, 5 a day, was too few). An account nobody invited opens nothing,
+   and only the admin (`admins/{uid}`, set in the Firebase console) adds
+   societies. Turning sign-up off in Firebase itself would need a server
+   with the Admin SDK to make accounts; not needed while the rules give
+   uninvited accounts nothing.
+2. **Posts.** Each member can be Chairman, Secretary, Treasurer, Committee
+   member or Member. Chairman, Secretary and Treasurer keep the books,
+   committee members see them, members see their own flat. Only the admin
+   gives posts; access follows the post (and the member's e-mail) in the
+   same save, and Members shows when it no longer matches (a member left,
+   an e-mail changed).
+3. **Straight in.** People who help run one society open it at its newest
+   year; members with one flat open its account.
+4. **E-mail the receipt.** Recording income from a member with an e-mail
+   offers a tick box; once saved, the treasurer's e-mail app opens with the
+   receipt filled in. Sending without a person pressing Send would need an
+   e-mail provider and a server.
+
 ---
 
 ## 3. Review of the plan (what changed after re-thinking)

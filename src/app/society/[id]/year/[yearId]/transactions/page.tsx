@@ -32,16 +32,20 @@ import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
 import { expenseTypeOptions, incomeTypeOptions } from "@/lib/transactionHeads";
 import { isReceiptNumberUsed, suggestNextReceiptNumber } from "@/lib/reports";
 import {
+  formatMemberLocation,
   formatMemberOptionLabel,
   isChargeableMonth,
   orderMembersByFlat,
 } from "@/lib/memberDues";
+import { isEmail, mailtoLink } from "@/lib/send";
+import { receiptMessage, receiptSubject } from "@/lib/receiptMessage";
 
 interface Member {
   id: string;
   name: string;
   wing: string;
   flatNumber: string;
+  email?: string;
   joinDate?: number | null;
   exitDate?: number | null;
   previousMemberId?: string | null;
@@ -82,6 +86,7 @@ interface FinancialYear {
 
 interface Society {
   name: string;
+  signatory?: string;
 }
 
 const paymentMethodOptions = [
@@ -179,7 +184,14 @@ export default function TransactionsPage() {
   const params = useParams();
   const societyId = params.id as string;
   const yearId = params.yearId as string;
-  const [, setSociety] = useState<Society | null>(null);
+  const [society, setSociety] = useState<Society | null>(null);
+  // "E-mail the receipt" stays as the treasurer last left it, on this device.
+  const [emailReceipt, setEmailReceipt] = useState(
+    () => typeof window === "undefined" || window.localStorage.getItem("receiptEmail") !== "off",
+  );
+  const [receiptMail, setReceiptMail] = useState<{ href: string; email: string; receiptNumber: string } | null>(
+    null,
+  );
   const [year, setYear] = useState<FinancialYear | null>(null);
   const [members, setMembers] = useState<Member[]>([]);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
@@ -338,6 +350,7 @@ export default function TransactionsPage() {
         name: value.name || "",
         wing: value.wing || "",
         flatNumber: value.flatNumber || "",
+        email: value.email || "",
         joinDate: value.joinDate ?? null,
         exitDate: value.exitDate ?? null,
         previousMemberId: value.previousMemberId ?? null,
@@ -465,6 +478,33 @@ export default function TransactionsPage() {
         userId: ownerId || user.uid,
         createdAt: Date.now(),
       };
+      // The receipt by e-mail: the treasurer's e-mail app opens with it filled in.
+      const payer = members.find((m) => m.id === memberId);
+      const mail =
+        emailReceipt && record.type === "credit" && payer && isEmail(payer.email)
+          ? {
+              email: (payer.email || "").trim(),
+              href: mailtoLink(
+                (payer.email || "").trim(),
+                receiptSubject(society?.name, record.receiptNumber),
+                receiptMessage({
+                  societyName: society?.name,
+                  signatory: society?.signatory,
+                  receiptNumber: record.receiptNumber,
+                  from: payer.name,
+                  location: formatMemberLocation(payer),
+                  amount: record.amount,
+                  date: record.date,
+                  paymentMethod: record.paymentMethod,
+                  chequeNumber: record.chequeNumber,
+                  towards: record.incomeType,
+                }),
+              ),
+            }
+          : null;
+      if (mail) {
+        Object.assign(record, { receiptSent: { at: Date.now(), via: "email", byEmail: user.email || null } });
+      }
       await saveChanges(
         { [`transactions/${id}`]: record },
         {
@@ -489,6 +529,11 @@ export default function TransactionsPage() {
         amount: "",
       });
       setIsIncomeModalOpen(false);
+      if (mail) {
+        setReceiptMail({ ...mail, receiptNumber: record.receiptNumber });
+        // Still within the click on "Add income", so the browser lets it open.
+        window.location.href = mail.href;
+      }
       fetchData();
     } catch (error) {
       console.error("Error adding income:", error);
@@ -1073,6 +1118,7 @@ export default function TransactionsPage() {
   const incomeMemberRequired = headNeedsMember(incomeForm.incomeType);
   const editMemberRequired = headNeedsMember(editForm.incomeType);
   const incomeMemberHint = memberDateHint(incomeForm.memberId, incomeForm.date);
+  const incomePayer = incomeForm.memberId ? members.find((m) => m.id === incomeForm.memberId) : undefined;
   const editMemberHint = memberDateHint(editForm.memberId, editForm.date);
 
   const memberOptions = members.map((member) => ({
@@ -1138,6 +1184,24 @@ export default function TransactionsPage() {
       />
 
       <div className="space-y-6">
+        {receiptMail && (
+          <Alert
+            tone="success"
+            action={
+              <span className="flex gap-2">
+                <a className="btn btn-secondary btn-sm" href={receiptMail.href}>
+                  <Icon name="mail" /> Open e-mail
+                </a>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => setReceiptMail(null)}>
+                  Close
+                </button>
+              </span>
+            }
+          >
+            Receipt {receiptMail.receiptNumber} saved. Your e-mail app should have opened with it for{" "}
+            {receiptMail.email}: press Send there. Didn&apos;t open? Use Open e-mail.
+          </Alert>
+        )}
         {/* Filters */}
         <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
           <div className="w-full sm:w-60">
@@ -1563,6 +1627,34 @@ export default function TransactionsPage() {
               />
             </Field>
           </div>
+
+          {incomeForm.type === "credit" &&
+            incomePayer &&
+            (isEmail(incomePayer.email) ? (
+              <label className="flex cursor-pointer items-start gap-3 rounded-lg border border-slate-200 p-3">
+                <input
+                  type="checkbox"
+                  className="mt-1"
+                  checked={emailReceipt}
+                  onChange={(e) => {
+                    setEmailReceipt(e.target.checked);
+                    window.localStorage.setItem("receiptEmail", e.target.checked ? "on" : "off");
+                  }}
+                />
+                <span>
+                  <span className="block text-sm font-medium text-slate-900">
+                    E-mail the receipt to {incomePayer.email}
+                  </span>
+                  <span className="block text-xs text-slate-600">
+                    Your e-mail app opens with the receipt filled in once it is saved; press Send there.
+                  </span>
+                </span>
+              </label>
+            ) : (
+              <p className="text-xs text-slate-500">
+                No e-mail saved for {incomePayer.name}. Add one in Members to e-mail receipts.
+              </p>
+            ))}
 
           <div className={footerClass}>
             <button

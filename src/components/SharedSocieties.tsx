@@ -7,12 +7,16 @@ import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
 import { ROLE_LABELS, type SharedRole, emailKey } from "@/lib/access";
 import { Icon } from "@/components/Icon";
+import { postLabel } from "@/lib/posts";
 
-interface SharedSociety {
+export interface SharedSociety {
   id: string;
   name: string;
   address: string;
   role: SharedRole;
+  /** The society's records belong to this user id. */
+  ownerId: string;
+  post?: string | null;
 }
 
 async function loadShared(email: string): Promise<SharedSociety[]> {
@@ -20,15 +24,28 @@ async function loadShared(email: string): Promise<SharedSociety[]> {
     const snap = await get(ref(db, `userInvites/${emailKey(email)}`));
     const invites = (snap.exists() ? snap.val() : {}) as Record<string, { role?: SharedRole; societyName?: string }>;
     const found = await Promise.all(
-      Object.entries(invites).map(async ([id, invite]) => {
+      Object.entries(invites).map(async ([id, invite]): Promise<SharedSociety | null> => {
         try {
           const s = await get(ref(db, `societies/${id}`));
           if (!s.exists()) return null;
-          const v = s.val() as { name?: string; address?: string; invites?: Record<string, { role?: SharedRole }> };
+          const v = s.val() as {
+            name?: string;
+            address?: string;
+            userId?: string;
+            invites?: Record<string, { role?: SharedRole; post?: string | null }>;
+          };
           // Shared access is what the society itself says.
-          const role = v.invites?.[emailKey(email)]?.role;
+          const mine = v.invites?.[emailKey(email)];
+          const role = mine?.role;
           if (role !== "editor" && role !== "viewer") return null;
-          return { id, name: v.name || invite.societyName || "Society", address: v.address || "", role };
+          return {
+            id,
+            name: v.name || invite.societyName || "Society",
+            address: v.address || "",
+            role,
+            ownerId: v.userId || "",
+            post: mine?.post || null,
+          };
         } catch {
           return null;
         }
@@ -41,32 +58,35 @@ async function loadShared(email: string): Promise<SharedSociety[]> {
   }
 }
 
-/** Societies other people shared with the signed-in email (once it is verified, see VerifyEmailPrompt). */
-export function SharedSocieties() {
+/** Societies the signed-in e-mail was invited to (once it is verified, see VerifyEmailPrompt). */
+export function useSharedSocieties(): { status: "loading" | "ready"; list: SharedSociety[] } {
   const { user } = useAuth();
-  const [list, setList] = useState<SharedSociety[] | null>(null);
-  const verified = !!user?.email && !!user?.emailVerified;
+  const email = user?.email && user.emailVerified ? user.email : "";
+  const [found, setFound] = useState<{ email: string; list: SharedSociety[] } | null>(null);
 
   useEffect(() => {
-    if (!verified || !user?.email) return;
+    if (!email) return;
     let cancelled = false;
-    loadShared(user.email).then((found) => {
-      if (!cancelled) setList(found);
+    loadShared(email).then((list) => {
+      if (!cancelled) setFound({ email, list });
     });
     return () => {
       cancelled = true;
     };
-  }, [user, verified]);
+  }, [email]);
 
-  if (!user) return null;
+  if (!user) return { status: "loading", list: [] };
+  if (!email) return { status: "ready", list: [] };
+  return found?.email === email ? { status: "ready", list: found.list } : { status: "loading", list: [] };
+}
 
-  if (!verified) return null;
-
-  if (!list || list.length === 0) return null;
+/** Cards for the societies the person was invited to. */
+export function SharedSocieties({ list, heading = "Shared with you" }: { list: SharedSociety[]; heading?: string }) {
+  if (list.length === 0) return null;
 
   return (
     <section className="mt-8">
-      <h2 className="mb-3 text-base font-semibold text-slate-900">Shared with you</h2>
+      <h2 className="mb-3 text-base font-semibold text-slate-900">{heading}</h2>
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
         {list.map((s) => (
           <Link key={s.id} href={`/society/${s.id}`} className="card card-link flex items-start gap-3 p-5">
@@ -76,7 +96,10 @@ export function SharedSocieties() {
             <span className="min-w-0 flex-1">
               <span className="block text-base font-semibold text-slate-900">{s.name}</span>
               {s.address && <span className="mt-0.5 block text-sm text-slate-500">{s.address}</span>}
-              <span className="badge badge-blue mt-2">{ROLE_LABELS[s.role]}</span>
+              <span className="badge badge-blue mt-2">
+                {s.post ? `${postLabel(s.post)} · ` : ""}
+                {ROLE_LABELS[s.role]}
+              </span>
             </span>
             <Icon name="chevronRight" className="mt-2 h-5 w-5 text-slate-400" />
           </Link>

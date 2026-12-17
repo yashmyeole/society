@@ -22,7 +22,8 @@ export type AuditAction =
   | "unshare"
   | "clear"
   | "send"
-  | "publish";
+  | "publish"
+  | "invite";
 
 export type AuditEntity =
   | "society"
@@ -60,6 +61,7 @@ export const AUDIT_ACTION_LABELS: Record<AuditAction, string> = {
   clear: "Bank clearing",
   send: "Sent",
   publish: "Published",
+  invite: "Invited",
 };
 
 export const AUDIT_ENTITY_LABELS: Record<AuditEntity, string> = {

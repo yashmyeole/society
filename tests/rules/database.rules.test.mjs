@@ -56,6 +56,9 @@ const USERS = {
   // it with other capitals), and someone who signed up with that address
   // without owning the inbox.
   member: { uid: "member-uid", email: "asha.k@Example.com", email_verified: true },
+  // The app's admin (admins/{uid}), whose address isn't verified: the admin
+  // is known by uid.
+  admin: { uid: "admin-uid", email: "admin@example.com", email_verified: false },
   memberImpostor: { uid: "member-impostor-uid", email: "asha.k@example.com", email_verified: false },
 };
 
@@ -167,6 +170,7 @@ function seedData() {
       [TOKEN_OTHER]: statement(S2, Y_OTHER, M_OTHER),
       [SHORT_TOKEN]: statement(S1, Y_OPEN, M1),
     },
+    admins: { [USERS.admin.uid]: true },
     memberPortal: {
       [ASHA]: { [S1]: { [M1]: { [Y_OPEN]: statement(S1, Y_OPEN, M1) } } },
       [RAVI]: { [S2]: { [M_OTHER]: { [Y_OTHER]: statement(S2, Y_OTHER, M_OTHER) } } },
@@ -575,21 +579,36 @@ describe("editor", () => {
 describe("owner", () => {
   const owner = USERS.owner.uid;
 
-  it("creates a society, with its first log line in the same update", async () => {
+  it("the admin creates a society, with its first log line in the same update", async () => {
     await assertSucceeds(
-      save("stranger", "soc-new", { "societies/soc-new": { name: "New CHS", userId: USERS.stranger.uid, createdAt: 5 } }, {
+      save("admin", "soc-new", { "societies/soc-new": { name: "New CHS", userId: USERS.admin.uid, createdAt: 5 } }, {
         action: "create",
         entity: "society",
       }),
     );
-    const mine = await assertSucceeds(readWhere("stranger", "societies", "userId", USERS.stranger.uid));
+    const mine = await assertSucceeds(readWhere("admin", "societies", "userId", USERS.admin.uid));
     assert.deepEqual(keys(mine), ["soc-new"]);
+  });
+
+  it("nobody but the admin adds a society, the owner of one included", async () => {
+    const add = (who) => () =>
+      save(who, "soc-new", { "societies/soc-new": { name: "Mine", userId: USERS[who].uid, createdAt: 5 } }, {
+        action: "create",
+        entity: "society",
+      });
+    await allFail({
+      "someone who signed up": add("stranger"),
+      "a society's owner": add("owner"),
+      editor: add("editor"),
+      "a member": add("member"),
+      "without a log line": () => write("stranger", { "societies/soc-new": { name: "X", userId: USERS.stranger.uid } }),
+    });
   });
 
   it("can't create a society in someone else's name", async () => {
     await allFail({
-      "someone else's uid": () => write("stranger", { "societies/soc-new": { name: "X", userId: owner } }),
-      "no uid": () => write("stranger", { "societies/soc-new": { name: "X" } }),
+      "someone else's uid": () => write("admin", { "societies/soc-new": { name: "X", userId: owner } }),
+      "no uid": () => write("admin", { "societies/soc-new": { name: "X" } }),
       "signed out": () => write("anon", { "societies/soc-new": { name: "X", userId: owner } }),
     });
   });
@@ -655,12 +674,9 @@ describe("owner", () => {
   });
 
   it("doesn't move a year to another society or change its owner", async () => {
-    // Not even to a second society of the same owner.
-    await assertSucceeds(
-      save("owner", "soc-3", { "societies/soc-3": { name: "Third CHS", userId: owner, createdAt: 5 } }, {
-        action: "create",
-        entity: "society",
-      }),
+    // Not even to a second society of the same owner (the admin added it).
+    await env.withSecurityRulesDisabled((context) =>
+      set(ref(context.database(), "societies/soc-3"), { name: "Third CHS", userId: owner, createdAt: 5 }),
     );
     await allFail({
       "move year": () => write("owner", { [`financialYears/${Y_OPEN}/societyId`]: "soc-3" }),
@@ -966,6 +982,11 @@ describe("a deleted society", () => {
         }),
       "claim without a log line": () =>
         write("stranger", { [`societies/${S1}`]: { name: "Mine", userId: USERS.stranger.uid, createdAt: 5 } }),
+      "the admin claims it": () =>
+        save("admin", S1, { [`societies/${S1}`]: { name: "Mine", userId: USERS.admin.uid, createdAt: 5 } }, {
+          action: "create",
+          entity: "society",
+        }),
     });
     await allFail({
       years: () => readWhere("stranger", "financialYears", "societyId", S1),
@@ -1125,6 +1146,102 @@ describe("member portal (memberPortal)", () => {
     await allFail({
       stranger: () => read("stranger", `societies/${S1}/portal`),
       "the member": () => read("member", `societies/${S1}/portal`),
+    });
+  });
+});
+
+// ---- admins and posts ------------------------------------------------------------
+
+describe("admins", () => {
+  it("the admin reads their own entry; nobody reads anyone else's or the list", async () => {
+    assert.equal((await assertSucceeds(read("admin", `admins/${USERS.admin.uid}`))).val(), true);
+    await assertSucceeds(read("stranger", `admins/${USERS.stranger.uid}`));
+    await allFail({
+      "someone else's": () => read("stranger", `admins/${USERS.admin.uid}`),
+      "the list": () => read("admin", "admins"),
+      "signed out": () => read("anon", `admins/${USERS.admin.uid}`),
+    });
+  });
+
+  it("only the Firebase console makes admins: the app can't, not even an admin", async () => {
+    await allFail({
+      "make yourself admin": () => write("stranger", { [`admins/${USERS.stranger.uid}`]: true }),
+      "a society's owner": () => write("owner", { [`admins/${USERS.owner.uid}`]: true }),
+      "an admin adds another": () => write("admin", { [`admins/${USERS.owner.uid}`]: true }),
+      "an admin removes themselves": () => write("admin", { [`admins/${USERS.admin.uid}`]: null }),
+    });
+  });
+});
+
+describe("posts (members/{id}/post)", () => {
+  const owner = USERS.owner.uid;
+  const asha = (extra = {}) => ({
+    name: "Asha",
+    flatNumber: "A-101",
+    societyId: S1,
+    userId: owner,
+    email: ASHA_EMAIL,
+    ...extra,
+  });
+  /** The admin makes Asha treasurer: the post and the access it gives, in one save. */
+  const makeTreasurer = () =>
+    save(
+      "owner",
+      S1,
+      {
+        [`members/${M1}/post`]: "treasurer",
+        [`societies/${S1}/invites/${ASHA}`]: {
+          email: "asha.k@example.com",
+          role: "editor",
+          post: "treasurer",
+          memberId: M1,
+          invitedAt: 1,
+          invitedBy: owner,
+        },
+        [`userInvites/${ASHA}/${S1}`]: { role: "editor", societyName: "Shanti CHS", invitedAt: 1 },
+      },
+      { action: "share", entity: "access" },
+    );
+
+  it("the admin gives a post with its access; the new treasurer then keeps the books", async () => {
+    await assertSucceeds(makeTreasurer());
+    await assertSucceeds(read("member", `societies/${S1}`));
+    await assertSucceeds(save("member", S1, { [`societies/${S1}/vendors/v2`]: { name: "Plumber" } }, { entity: "vendor" }));
+    assert.deepEqual(keys(await assertSucceeds(read("member", `userInvites/${ASHA}`))), [S1]);
+  });
+
+  it("editors keep a post as it is: they don't give, change or take one away", async () => {
+    await assertSucceeds(makeTreasurer());
+    await assertSucceeds(
+      save("editor", S1, { [`members/${M1}`]: asha({ post: "treasurer", contactNumber: "98765 43210" }) }, { entity: "member" }),
+    );
+    await allFail({
+      change: () => write("editor", { [`members/${M1}/post`]: "chairman" }),
+      "change with the whole record": () => write("editor", { [`members/${M1}`]: asha({ post: "chairman" }) }),
+      "take away": () => write("editor", { [`members/${M1}/post`]: null }),
+      "take away with the whole record": () => write("editor", { [`members/${M1}`]: asha() }),
+      "give one to a new member": () =>
+        write("editor", { "members/m-new": { name: "New", societyId: S1, userId: owner, post: "secretary" } }),
+      "give themselves access": () =>
+        write("editor", {
+          [`societies/${S1}/invites/${ASHA}`]: { email: "asha.k@example.com", role: "editor", post: "treasurer" },
+        }),
+    });
+    // Deleting the member takes the post with it (editors delete members).
+    await assertSucceeds(write("editor", { [`members/${M1}`]: null }));
+  });
+
+  it("the admin changes and takes away posts; a post must be one the app knows", async () => {
+    await assertSucceeds(makeTreasurer());
+    await assertSucceeds(save("owner", S1, { [`members/${M1}/post`]: "committee" }, { entity: "member" }));
+    await assertSucceeds(save("owner", S1, { [`members/${M1}`]: asha() }, { entity: "member" }));
+    await allFail({
+      "unknown post": () => write("owner", { [`members/${M1}/post`]: "president" }),
+      "not text": () => write("owner", { [`members/${M1}/post`]: 1 }),
+      "access for an unknown post": () =>
+        write("owner", {
+          [`societies/${S1}/invites/${ASHA}`]: { email: "asha.k@example.com", role: "viewer", post: "president" },
+        }),
     });
   });
 });

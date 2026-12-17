@@ -26,6 +26,16 @@ import { formatMoney } from "@/lib/format";
 import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
 import { isEmail } from "@/lib/send";
 import {
+  POSTS,
+  POST_LABELS,
+  type StoredInvite,
+  accessChanges,
+  accessUpdates,
+  describeChange,
+  isPost,
+} from "@/lib/posts";
+import { type AccountInviteMark, InviteButton } from "@/components/InviteButton";
+import {
   type MemberDuesRecord,
   type TransferBalanceMode,
   buildYearStatements,
@@ -45,6 +55,7 @@ interface Member {
   flatNumber: string;
   contactNumber: string;
   email?: string;
+  post?: string | null;
   createdAt: number;
   joinDate?: number | null;
   exitDate?: number | null;
@@ -55,6 +66,8 @@ interface Member {
 
 interface Society {
   name: string;
+  invites?: Record<string, StoredInvite>;
+  portal?: Record<string, { accountInvite?: AccountInviteMark }>;
 }
 
 interface FinancialYearRecord {
@@ -70,6 +83,7 @@ interface MemberRecord {
   flatNumber?: string;
   contactNumber?: string;
   email?: string;
+  post?: string | null;
   societyId?: string;
   userId?: string;
   createdAt?: number;
@@ -92,6 +106,7 @@ const emptyForm = {
   name: "",
   contactNumber: "",
   email: "",
+  post: "",
   joinDate: "",
   exitDate: "",
 };
@@ -115,7 +130,7 @@ export default function MembersPage() {
   const societyId = params.id as string;
   const yearId = params.yearId as string;
   // The society name now shows in the breadcrumbs of the year layout.
-  const [, setSociety] = useState<Society | null>(null);
+  const [society, setSociety] = useState<Society | null>(null);
   const [year, setYear] = useState<FinancialYearRecord | null>(null);
   const [members, setMembers] = useState<Member[]>([]);
   const [receiptCounts, setReceiptCounts] = useState<Record<
@@ -139,7 +154,9 @@ export default function MembersPage() {
   const [search, setSearch] = useState("");
   const [showFormer, setShowFormer] = useState(false);
   const { user } = useAuth();
-  const { ownerId, canEditSociety: canEdit } = useYearAccess();
+  const { ownerId, canEditSociety: canEdit, canManage, societyName } = useYearAccess();
+  const [now] = useState(() => Date.now());
+  const [accessBusy, setAccessBusy] = useState(false);
 
   useEffect(() => {
     fetchData();
@@ -232,6 +249,55 @@ export default function MembersPage() {
     setIsDeleteModalOpen(true);
   };
 
+  /**
+   * The admin's saves give and take access by post, in the same save
+   * (database rules: only the admin writes who can open the society).
+   */
+  const postAccessUpdates = (after: Member[]): Record<string, unknown> => {
+    if (!canManage || !user) return {};
+    const at = Date.now();
+    return accessUpdates(societyId, societyName || society?.name || "", accessChanges(after, society?.invites, at), user, at);
+  };
+
+  /** Access that no longer matches the posts (e.g. an editor changed an e-mail, or a member left). */
+  const pendingAccess = canManage && society ? accessChanges(members, society.invites, now) : [];
+
+  const applyAccess = async () => {
+    if (!user || !canManage) return;
+    const at = Date.now();
+    const changes = accessChanges(members, society?.invites, at);
+    if (!changes.length) return;
+    setAccessBusy(true);
+    try {
+      const updates = accessUpdates(societyId, societyName || society?.name || "", changes, user, at);
+      await saveChanges(updates, {
+        societyId,
+        yearId,
+        action: "share",
+        entity: "access",
+        summary: `Access set from posts: ${changes.map(describeChange).join("; ")}`,
+        after: updates,
+      });
+      fetchData();
+    } catch (error) {
+      alert(saveErrorMessage(error));
+    } finally {
+      setAccessBusy(false);
+    }
+  };
+
+  const noteInvite = (memberId: string, updates: Record<string, unknown>) => {
+    const mark = Object.values(updates)[0] as AccountInviteMark;
+    setSociety((before) =>
+      before
+        ? {
+            ...before,
+            portal: { ...before.portal, [memberId]: { ...before.portal?.[memberId], accountInvite: mark } },
+          }
+        : before,
+    );
+  };
+
   const handleEditMember = (member: Member) => {
     setMemberToEdit(member);
     setFormData({
@@ -240,6 +306,7 @@ export default function MembersPage() {
       name: member.name || "",
       contactNumber: member.contactNumber || "",
       email: member.email || "",
+      post: isPost(member.post) ? member.post : "",
       joinDate: dateOrEmpty(member.joinDate),
       exitDate: dateOrEmpty(member.exitDate),
     });
@@ -311,13 +378,14 @@ export default function MembersPage() {
         name: formData.name,
         contactNumber: formData.contactNumber,
         email: formData.email.trim(),
+        post: canManage && isPost(formData.post) ? formData.post : null,
         joinDate,
         societyId,
         userId: ownerId || user.uid,
         createdAt: Date.now(),
       };
       await saveChanges(
-        { [`members/${id}`]: record },
+        { [`members/${id}`]: record, ...postAccessUpdates([...members, { ...record, id }]) },
         {
           societyId,
           yearId,
@@ -404,6 +472,8 @@ export default function MembersPage() {
           name: formData.name,
           contactNumber: formData.contactNumber,
           email: formData.email.trim(),
+          // Only the admin gives posts (they decide who can open the books).
+          post: canManage ? (isPost(formData.post) ? formData.post : null) : memberToEdit.post || null,
           joinDate,
           exitDate,
           previousMemberId: memberToEdit.previousMemberId || null,
@@ -421,6 +491,15 @@ export default function MembersPage() {
       if ((memberToEdit.email || "") !== formData.email.trim()) {
         Object.assign(updates, await removeCopiesForOldEmail(societyId, memberId, formData.email.trim()));
       }
+      // The post (or the e-mail it is for) may change who can open the books.
+      Object.assign(
+        updates,
+        postAccessUpdates(
+          members.map((m) =>
+            m.id === memberId ? { ...(updates[`members/${memberId}`] as Member), id: memberId } : m,
+          ),
+        ),
+      );
       await saveChanges(updates, {
         societyId,
         yearId,
@@ -620,6 +699,17 @@ export default function MembersPage() {
     if (!canEdit) return null;
     return (
       <>
+        {canManage && member.email && isEmail(member.email) && !isFormerMember(member) && (
+          <InviteButton
+            societyId={societyId}
+            yearId={yearId}
+            memberId={member.id}
+            memberLabel={[formatMemberLabel(member), member.name].filter(Boolean).join(" ")}
+            email={member.email}
+            mark={society?.portal?.[member.id]?.accountInvite}
+            onSent={(updates) => noteInvite(member.id, updates)}
+          />
+        )}
         <button
           type="button"
           onClick={() => handleEditMember(member)}
@@ -675,6 +765,11 @@ export default function MembersPage() {
                 </p>
                 <p className="mt-0.5 font-semibold text-slate-900">
                   {member.name}
+                  {isPost(member.post) && (
+                    <span className="ml-2 align-middle">
+                      <Badge tone="blue">{POST_LABELS[member.post]}</Badge>
+                    </span>
+                  )}
                 </p>
                 {hasContact(member.contactNumber) && (
                   <p className="text-sm text-slate-500">
@@ -755,7 +850,14 @@ export default function MembersPage() {
                   {formatMemberLabel(member) || "—"}
                 </td>
                 <td className="min-w-48">
-                  <p className="font-semibold text-slate-900">{member.name}</p>
+                  <p className="font-semibold text-slate-900">
+                    {member.name}
+                    {isPost(member.post) && (
+                      <span className="ml-2 align-middle">
+                        <Badge tone="blue">{POST_LABELS[member.post]}</Badge>
+                      </span>
+                    )}
+                  </p>
                   {hasContact(member.contactNumber) && (
                     <p className="text-xs text-slate-500">
                       {member.contactNumber}
@@ -895,6 +997,30 @@ export default function MembersPage() {
           placeholder="e.g. name@example.com"
         />
       </Field>
+      <Field
+        label="Post in the society"
+        htmlFor={`${prefix}-post`}
+        hint={
+          canManage
+            ? "Chairman, Secretary and Treasurer can keep the books; committee members can see them; members see only their own flat. Access goes to the e-mail above."
+            : "Only the society's admin changes posts."
+        }
+      >
+        <select
+          id={`${prefix}-post`}
+          className="input"
+          value={formData.post}
+          disabled={!canManage}
+          onChange={(e) => setFormData({ ...formData, post: e.target.value })}
+        >
+          <option value="">Member</option>
+          {POSTS.map((p) => (
+            <option key={p} value={p}>
+              {POST_LABELS[p]}
+            </option>
+          ))}
+        </select>
+      </Field>
     </>
   );
 
@@ -969,6 +1095,24 @@ export default function MembersPage() {
             >
               No demands are set for this year yet. Add them to see what each
               flat is charged.
+            </Alert>
+          )}
+
+          {pendingAccess.length > 0 && (
+            <Alert
+              tone="warning"
+              title="Access doesn't match the posts"
+              action={
+                <button type="button" className="btn btn-primary btn-sm" onClick={applyAccess} disabled={accessBusy}>
+                  {accessBusy ? "Saving…" : "Update access"}
+                </button>
+              }
+            >
+              <ul className="mt-1 list-disc space-y-0.5 pl-5">
+                {pendingAccess.map((c) => (
+                  <li key={c.key}>{describeChange(c)}</li>
+                ))}
+              </ul>
             </Alert>
           )}
 

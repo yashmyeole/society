@@ -29,12 +29,21 @@ export interface PortalYearMark {
 }
 
 /** societies/{societyId}/portal/{memberId} */
+/** An account invitation (src/lib/invitations.ts): counts only for the e-mail it went to. */
+export interface AccountInviteMark {
+  at: number;
+  email: string;
+  byEmail?: string | null;
+}
+
 export interface PortalEntry {
   /** The e-mail the years below are published under (trimmed, lower case). */
   email?: string;
   years?: Record<string, PortalYearMark>;
   /** The last invitation sent to the member. */
   invited?: SentMark | null;
+  /** When the e-mail with the link to set a password went out, and to which address. */
+  accountInvite?: AccountInviteMark | null;
 }
 
 const r2 = (n: unknown) => Math.round((Number(n) || 0) * 100) / 100;
@@ -385,26 +394,4 @@ export function portalFlats(raw: unknown): PortalFlat[] {
       a.years[0].location.localeCompare(b.years[0].location, undefined, { numeric: true }) ||
       a.years[0].memberName.localeCompare(b.years[0].memberName),
   );
-}
-
-/** The message that tells a member how to see their account online. */
-export function portalInviteMessage(input: {
-  societyName: string;
-  memberName: string;
-  location: string;
-  email: string;
-  signupUrl: string;
-}): string {
-  const where = input.location ? ` for ${input.location}` : "";
-  return [
-    `Dear ${input.memberName || "Member"},`,
-    "",
-    `You can now see your maintenance account${where} with ${input.societyName || "the society"} online: bills, payments, what is due, and a UPI link to pay.`,
-    "",
-    `1. Create an account at ${input.signupUrl} with this e-mail: ${input.email}`,
-    "2. Open the verification link that is e-mailed to you.",
-    "3. Sign in. Your statement is on the first page.",
-    "",
-    "Already have an account with that e-mail? Just sign in.",
-  ].join("\n");
 }

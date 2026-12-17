@@ -87,7 +87,7 @@ export default function RootPage() {
               Sign in
             </Link>
             <Link href="/signup" className="btn btn-primary">
-              Create account
+              How to join
             </Link>
           </nav>
         </div>
@@ -107,11 +107,11 @@ export default function RootPage() {
                 which member owes what – without spreadsheets.
               </p>
               <div className="mt-8 flex flex-col gap-3 sm:flex-row">
-                <Link href="/signup" className="btn btn-primary btn-lg">
-                  Create account <Icon name="arrowRight" />
+                <Link href="/login" className="btn btn-primary btn-lg">
+                  Sign in <Icon name="arrowRight" />
                 </Link>
-                <Link href="/login" className="btn btn-secondary btn-lg">
-                  Sign in
+                <Link href="/signup" className="btn btn-secondary btn-lg">
+                  How to join
                 </Link>
               </div>
             </div>
@@ -204,17 +204,17 @@ export default function RootPage() {
         {/* Final call to action */}
         <section className="mx-auto max-w-6xl px-4 py-14 text-center sm:px-6 sm:py-20">
           <h2 className="text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">
-            Ready to set up your society?
+            Already invited by your society?
           </h2>
           <p className="mx-auto mt-2 max-w-xl text-slate-600">
-            Create an account and add your society in a couple of minutes.
+            Accounts are by invitation: your society&apos;s admin e-mails you a link to set your password.
           </p>
           <div className="mt-8 flex flex-col justify-center gap-3 sm:flex-row">
-            <Link href="/signup" className="btn btn-primary btn-lg">
-              Create account
+            <Link href="/login" className="btn btn-primary btn-lg">
+              Sign in
             </Link>
-            <Link href="/login" className="btn btn-secondary btn-lg">
-              I already have an account
+            <Link href="/signup" className="btn btn-secondary btn-lg">
+              How to join
             </Link>
           </div>
         </section>
@@ -225,7 +225,7 @@ export default function RootPage() {
           <span>© {new Date().getFullYear()} {APP_NAME}</span>
           <span className="flex gap-4">
             <Link href="/login" className="hover:text-slate-900">Sign in</Link>
-            <Link href="/signup" className="hover:text-slate-900">Create account</Link>
+            <Link href="/signup" className="hover:text-slate-900">How to join</Link>
           </span>
         </div>
       </footer>
