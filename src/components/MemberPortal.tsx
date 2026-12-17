@@ -53,6 +53,38 @@ export function useMemberPortal(): MemberPortalState {
   return { status: "ready", flats: loaded.flats };
 }
 
+/**
+ * "Your flat" links for the account menu, so someone who helps run the
+ * society (and lands in its books) still reaches their own flat's account.
+ * Mounted only while the menu is open, so pages don't read it otherwise.
+ */
+export function MyFlatsMenuItems({ onPick }: { onPick: () => void }) {
+  const portal = useMemberPortal();
+  if (portal.status !== "ready" || portal.flats.length === 0) return null;
+  return (
+    <>
+      {portal.flats.map((flat) => {
+        const s = flat.years[0];
+        return (
+          <Link
+            key={`${flat.societyId}/${flat.memberId}`}
+            href={`/my/${flat.societyId}/${flat.memberId}`}
+            role="menuitem"
+            onClick={onPick}
+            className="flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100"
+          >
+            <Icon name="wallet" className="h-4 w-4 shrink-0 text-slate-500" />
+            <span className="min-w-0 truncate">
+              Your flat{s.location ? ` ${s.location}` : ""}
+              {portal.flats.length > 1 && s.societyName ? ` · ${s.societyName}` : ""}
+            </span>
+          </Link>
+        );
+      })}
+    </>
+  );
+}
+
 export const dueText = (due: number) =>
   Math.abs(due) < 0.005 ? "Nothing due" : due > 0 ? `${formatMoney(due)} due` : `${formatMoney(-due)} advance`;
 

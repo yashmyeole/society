@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { Icon } from "@/components/Icon";
@@ -12,6 +12,10 @@ import { formatMemberLocation, isIncomeFromMember } from "@/lib/memberDues";
 import { SendButtons } from "@/components/SendButtons";
 import { PAYMENT_METHOD_LABELS, receiptMessage, receiptSubject } from "@/lib/receiptMessage";
 import { useYearData } from "@/lib/useYearData";
+import { useAuth } from "@/context/AuthContext";
+import { useYearAccess } from "@/context/SocietyAccess";
+import { saveChanges } from "@/lib/audit";
+import { SEND_LABELS, type SendVia, type SentMark, sentLabel } from "@/lib/send";
 
 const METHOD = PAYMENT_METHOD_LABELS;
 
@@ -22,6 +26,9 @@ export default function ReceiptPage() {
   const txId = params.txId as string;
   const back = `/society/${societyId}/year/${yearId}/transactions`;
   const data = useYearData(societyId, yearId);
+  const { user } = useAuth();
+  const { canEdit } = useYearAccess();
+  const [sentNow, setSentNow] = useState<SentMark | null>(null);
 
   // Cancelled receipts are shown too, marked as cancelled.
   const t = data.yearEntries.find((x) => x.id === txId);
@@ -86,6 +93,31 @@ export default function ReceiptPage() {
   const contact = member ? data.members.find((m) => m.id === member.id) : undefined;
   const phone = contact?.contactNumber;
 
+  // When the receipt last went to the member (also "E-mail the receipt" when it was recorded).
+  const sent = sentNow || (t as { receiptSent?: SentMark | null }).receiptSent || null;
+  const noteSent = async (via: SendVia) => {
+    if (!canEdit || !user) return;
+    const mark: SentMark = { at: Date.now(), via, byEmail: user.email || null };
+    try {
+      await saveChanges(
+        { [`transactions/${t.id}/receiptSent`]: mark },
+        {
+          societyId,
+          yearId,
+          action: "send",
+          entity: "transaction",
+          entityId: t.id,
+          summary: `Sent receipt ${t.receiptNumber || ""} to ${from} by ${SEND_LABELS[via]}`.replace("  ", " "),
+          after: mark,
+        },
+      );
+      setSentNow(mark);
+    } catch (error) {
+      // Only the note of it; the message itself opened.
+      console.error("Couldn't note that the receipt was sent:", error);
+    }
+  };
+
   return (
     <div className="page">
       <div className="no-print">
@@ -102,6 +134,7 @@ export default function ReceiptPage() {
                   subject={receiptSubject(society.name, t.receiptNumber)}
                   phone={phone}
                   email={contact?.email}
+                  onSend={noteSent}
                 />
               )}
               <button type="button" className="btn btn-primary" onClick={() => window.print()}>
@@ -110,6 +143,9 @@ export default function ReceiptPage() {
             </>
           }
         />
+        {sent && !t.cancelled && (
+          <p className="mb-4 text-sm text-slate-500">Last sent to the member {sentLabel(sent, formatDate)}.</p>
+        )}
         {!t.receiptNumber && (
           <div className="mb-4">
             <Alert tone="warning">This entry has no receipt number. Edit it to add one before issuing.</Alert>

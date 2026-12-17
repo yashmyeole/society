@@ -7,6 +7,7 @@ import { signOut } from "firebase/auth";
 import { auth } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
 import { Icon } from "@/components/Icon";
+import { MyFlatsMenuItems } from "@/components/MemberPortal";
 
 export interface Crumb {
   label: string;
@@ -155,6 +156,7 @@ function AccountMenu() {
               <Icon name="home" className="h-4 w-4 text-slate-500" />
               Home
             </Link>
+            <MyFlatsMenuItems onPick={() => setOpen(false)} />
             <button
               type="button"
               role="menuitem"

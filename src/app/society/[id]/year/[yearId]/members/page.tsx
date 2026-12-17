@@ -333,6 +333,8 @@ export default function MembersPage() {
       }
       // The member's statement links and member-portal copies go too.
       Object.assign(updates, await removePublicCopies({ kind: "member", societyId, memberId: memberToDelete.id }));
+      // And the access their post gave (the admin's save).
+      Object.assign(updates, postAccessUpdates(members.filter((m) => m.id !== memberToDelete.id)));
       const { id: _deletedId, ...deletedRecord } = memberToDelete;
       void _deletedId;
       await saveChanges(updates, {
@@ -577,6 +579,12 @@ export default function MembersPage() {
           [`members/${memberToTransfer.id}/exitDate`]: transferDateValue,
           [`members/${memberToTransfer.id}/nextMemberId`]: buyerId,
           [`members/${buyerId}`]: buyerRecord,
+          // An office bearer who sold the flat loses the access the post gave
+          // (from the transfer date; a later date is caught on Members then).
+          ...postAccessUpdates([
+            ...members.map((m) => (m.id === memberToTransfer.id ? { ...m, exitDate: transferDateValue } : m)),
+            { ...buyerRecord, id: buyerId },
+          ]),
         },
         {
           societyId,
@@ -611,6 +619,15 @@ export default function MembersPage() {
         updates[`members/${seller.id}/exitDate`] = null;
         updates[`members/${seller.id}/nextMemberId`] = null;
       }
+      // The seller is a member again: so is the access of their post.
+      Object.assign(
+        updates,
+        postAccessUpdates(
+          members
+            .filter((m) => m.id !== memberToUndo.id)
+            .map((m) => (seller && m.id === seller.id ? { ...m, exitDate: null } : m)),
+        ),
+      );
       await saveChanges(updates, {
         societyId,
         yearId,
