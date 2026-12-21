@@ -285,10 +285,10 @@ export default function SocietyPage() {
   );
 
   const quickLinks: Array<{ path: string; label: string; icon: IconName }> = [
-    { path: "/transactions", label: "Transactions", icon: "transactions" },
-    { path: "/cashbook", label: "Cashbook", icon: "book" },
-    { path: "/ledger", label: "Ledger", icon: "ledger" },
-    { path: "/members", label: "Members", icon: "users" },
+    { path: "/transactions", label: "Money in & out", icon: "transactions" },
+    { path: "/bills", label: "Bills", icon: "receipt" },
+    { path: "/ledger", label: "Member dues", icon: "ledger" },
+    { path: "/reports", label: "Reports", icon: "chart" },
   ];
 
   return (
@@ -321,55 +321,24 @@ export default function SocietyPage() {
           />
 
           {!loading && society && (
-            <section className="card mb-6 p-4 sm:p-5">
-              <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                <div className="min-w-0">
-                  <h2 className="text-base font-semibold text-slate-900">Society details</h2>
-                  <p className="mt-0.5 text-sm text-slate-500">
-                    Printed on bills and receipts.
-                  </p>
-                </div>
-                {access.canManage ? (
-                  <button type="button" onClick={openDetails} className="btn btn-secondary btn-sm self-start">
-                    <Icon name="edit" /> Edit details
-                  </button>
-                ) : (
-                  access.role && <span className="badge badge-blue self-start">{ROLE_LABELS[access.role]}</span>
-                )}
-              </div>
-              <dl className="mt-4 grid grid-cols-1 gap-x-6 gap-y-2 text-sm sm:grid-cols-2 lg:grid-cols-4">
-                {[
-                  ["Registration no.", society.registrationNo],
-                  ["State", society.state],
-                  ["Bank account", society.bankAccountNumber ? `${society.bankAccountNumber}${society.ifsc ? ` · ${society.ifsc}` : ""}` : ""],
-                  ["UPI ID", society.upiId],
-                ].map(([label, value]) => (
-                  <div key={label} className="flex justify-between gap-3 sm:block">
-                    <dt className="text-slate-500">{label}</dt>
-                    <dd className={`truncate font-medium ${value ? "text-slate-900" : "text-slate-400"}`}>
-                      {value || "Not added"}
-                    </dd>
-                  </div>
-                ))}
-              </dl>
-              {(!hasPaymentDetails(society) || !society.registrationNo) && (
-                <div className="mt-4">
-                  <Alert tone="info">
-                    Add the registration number and bank or UPI details so members know where to pay.
-                  </Alert>
-                </div>
-              )}
-            </section>
-          )}
-
-          {!loading && society && (
-            <SharingCard
-              societyId={societyId}
-              societyName={society.name}
-              society={access.society as never}
-              role={access.role}
-              onChanged={access.reload}
-            />
+            <Link
+              href={`/society/${societyId}/members`}
+              className="card card-link mb-6 flex items-center gap-4 p-4 sm:p-5"
+            >
+              <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700">
+                <Icon name="users" className="h-6 w-6" />
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block text-lg font-bold text-slate-900">Members</span>
+                <span className="block text-sm text-slate-500">
+                  Flats and owners, their posts and phone numbers. The same list for every financial year.
+                </span>
+              </span>
+              <span className="btn btn-secondary hidden shrink-0 sm:inline-flex">
+                Open members <Icon name="arrowRight" />
+              </span>
+              <Icon name="chevronRight" className="h-5 w-5 shrink-0 text-slate-400 sm:hidden" />
+            </Link>
           )}
 
           <h2 className="mb-3 text-base font-semibold text-slate-900">
@@ -458,6 +427,60 @@ export default function SocietyPage() {
               })}
             </div>
           )}
+
+          <div className="mt-8">
+            {!loading && society && (
+              <section className="card mb-6 p-4 sm:p-5">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                  <div className="min-w-0">
+                    <h2 className="text-base font-semibold text-slate-900">Society details</h2>
+                    <p className="mt-0.5 text-sm text-slate-500">
+                      Printed on bills and receipts.
+                    </p>
+                  </div>
+                  {access.canManage ? (
+                    <button type="button" onClick={openDetails} className="btn btn-secondary btn-sm self-start">
+                      <Icon name="edit" /> Edit details
+                    </button>
+                  ) : (
+                    access.role && <span className="badge badge-blue self-start">{ROLE_LABELS[access.role]}</span>
+                  )}
+                </div>
+                <dl className="mt-4 grid grid-cols-1 gap-x-6 gap-y-2 text-sm sm:grid-cols-2 lg:grid-cols-4">
+                  {[
+                    ["Registration no.", society.registrationNo],
+                    ["State", society.state],
+                    ["Bank account", society.bankAccountNumber ? `${society.bankAccountNumber}${society.ifsc ? ` · ${society.ifsc}` : ""}` : ""],
+                    ["UPI ID", society.upiId],
+                  ].map(([label, value]) => (
+                    <div key={label} className="flex justify-between gap-3 sm:block">
+                      <dt className="text-slate-500">{label}</dt>
+                      <dd className={`truncate font-medium ${value ? "text-slate-900" : "text-slate-400"}`}>
+                        {value || "Not added"}
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+                {(!hasPaymentDetails(society) || !society.registrationNo) && (
+                  <div className="mt-4">
+                    <Alert tone="info">
+                      Add the registration number and bank or UPI details so members know where to pay.
+                    </Alert>
+                  </div>
+                )}
+              </section>
+            )}
+  
+            {!loading && society && (
+              <SharingCard
+                societyId={societyId}
+                societyName={society.name}
+                society={access.society as never}
+                role={access.role}
+                onChanged={access.reload}
+              />
+            )}
+          </div>
         </div>
 
         {/* Add financial year */}

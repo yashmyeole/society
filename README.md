@@ -207,16 +207,22 @@ To hand the super admin to another account, put its uid (Firebase console → Au
 
 ### 4. Manage Finances
 
-- Click on a financial year to view transactions
+- Click on a financial year. Its tabs are in the order they're used: **Summary**, **Money in & out**, **Bills**, **Member dues**, **Cash & bank**, **Reports**, **Year-end & setup**
 - **Add Income**: Click "+ Add Income", enter date, receipt number, member name, transaction type, payment method, and amount. For a member with an e-mail, tick **E-mail the receipt**: once saved, your e-mail app opens with the receipt filled in; press Send.
 - **Add Expense**: Click "+ Add Expense", enter date, reason (from dropdown), payment method, and amount
 - View real-time balance calculations
 
 ### 5. Manage Members
 
-- Click "Members" button in the transaction view
+- Members belong to the society, the same list for every financial year: open the society and click **Members**
 - Click "+ Add Member" to add a new member
-- Enter flat number, name, and contact number
+- Enter the flat number and name; wing, contact number and e-mail are optional
+
+### 6. Reports as Word files
+
+- **Reports → All reports** lists every report, grouped by when it's needed (every month, committee meetings, year-end and audit)
+- **Word file** opens the report and downloads it as a .docx (Microsoft Word, Google Docs, WPS Office); each report page also has Word and Excel buttons with the same figures
+- **Sample Word file** shows what the reports look like with made-up figures; the same sample is in `docs/sample-reports/`
 
 ## Key Features Explained
 

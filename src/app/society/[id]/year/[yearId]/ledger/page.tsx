@@ -67,6 +67,9 @@ import {
   downloadWorkbook,
   uniqueSheetName,
 } from "@/lib/ledgerExcel";
+import { downloadWord } from "@/lib/docx";
+import { duesSummaryTable, flatStatementTable, flatSummaryTable, memberStatementTable } from "@/lib/ledgerWord";
+import { AutoDownload } from "@/components/AutoDownload";
 
 interface LedgerTransaction extends DuesTransaction {
   memberName: string;
@@ -841,6 +844,42 @@ export default function LedgerPage() {
     }
   };
 
+  const wordName = (...parts: string[]) => parts.filter(Boolean).join(" - ").replace(/[\\/:*?"<>|]/g, "-");
+
+  /** Every member's (or flat's) account for the year in one Word file, a summary first. */
+  const downloadAllWord = () => {
+    const name = society?.name || "Society";
+    if (view === "flat") {
+      if (flatStatements.length === 0) {
+        alert("No flats to download");
+        return;
+      }
+      downloadWord(
+        [flatSummaryTable(flatStatements, name, yearLabel), ...flatStatements.map((f) => flatStatementTable(f, name, yearLabel))],
+        wordName(name, "Flats' accounts", yearLabel),
+      );
+      return;
+    }
+    if (summaryStatements.length === 0) {
+      alert("No members to download");
+      return;
+    }
+    downloadWord(
+      [duesSummaryTable(summaryStatements, name, yearLabel), ...summaryStatements.map((st) => memberStatementTable(st, name, yearLabel))],
+      wordName(name, "Members' accounts", yearLabel),
+    );
+  };
+
+  /** The account on screen as a Word file. */
+  const downloadOneWord = () => {
+    const name = society?.name || "Society";
+    if (selectedFlat) {
+      downloadWord([flatStatementTable(selectedFlat, name, yearLabel)], wordName(name, `Flat ${selectedFlat.location}`, yearLabel));
+    } else if (selectedStatement) {
+      downloadWord([memberStatementTable(selectedStatement, name, yearLabel)], wordName(name, selectedStatement.member.name, yearLabel));
+    }
+  };
+
   const downloadExcel = async () => {
     try {
       const workbook = new ExcelJS.Workbook();
@@ -920,7 +959,7 @@ export default function LedgerPage() {
   ];
 
   const demandsPath = `/society/${societyId}/year/${yearId}/demands`;
-  const membersPath = `/society/${societyId}/year/${yearId}/members`;
+  const membersPath = `/society/${societyId}/members`;
   const anyDemand = hasAnyDemand(demands);
   const yearDemandTotal = Array.from(demandHeadTotals.values()).reduce(
     (sum, t) => sum + t.total,
@@ -935,14 +974,22 @@ export default function LedgerPage() {
   const dash = <span className="text-slate-300">—</span>;
 
   const downloadButton = (
-    <button
-      type="button"
-      onClick={downloadExcel}
-      className="btn btn-secondary btn-sm"
-    >
-      <Icon name="download" />
-      Download Excel
-    </button>
+    <>
+      {(selectedFlat || selectedStatement) && (
+        <button type="button" onClick={downloadOneWord} className="btn btn-secondary btn-sm">
+          <Icon name="file" />
+          Word
+        </button>
+      )}
+      <button
+        type="button"
+        onClick={downloadExcel}
+        className="btn btn-secondary btn-sm"
+      >
+        <Icon name="download" />
+        Excel
+      </button>
+    </>
   );
 
   /** Per-head lines under the "Demand" stat card. */
@@ -1791,6 +1838,16 @@ export default function LedgerPage() {
             </div>
             <button
               type="button"
+              onClick={downloadAllWord}
+              className="btn btn-secondary"
+              title={view === "flat" ? "Word file with a summary and every flat's account" : "Word file with a summary and every member's account"}
+            >
+              <Icon name="file" />
+              {view === "flat" ? "All flats (Word)" : "All members (Word)"}
+            </button>
+            <AutoDownload run={downloadAllWord} />
+            <button
+              type="button"
               onClick={
                 view === "flat" ? downloadAllFlatsExcel : downloadAllMembersExcel
               }
@@ -1802,7 +1859,7 @@ export default function LedgerPage() {
               }
             >
               <Icon name="download" />
-              {view === "flat" ? "Download all flats" : "Download all members"}
+              {view === "flat" ? "All flats (Excel)" : "All members (Excel)"}
             </button>
           </>
         }

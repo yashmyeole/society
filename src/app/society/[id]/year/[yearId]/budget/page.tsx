@@ -13,7 +13,9 @@ import { type BudgetRow, budgetKey, budgetRows, fromLastYear, monthsGone } from 
 import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
 import { formatMoney } from "@/lib/format";
 import { countedIncomeHeads, getFinancialYearRange } from "@/lib/memberDues";
-import { downloadTables, fileName } from "@/lib/tableExcel";
+import { fileName } from "@/lib/tableExcel";
+import { type FileKind, saveTables } from "@/lib/reportFiles";
+import { AutoDownload } from "@/components/AutoDownload";
 import { expenseTypeOptions, incomeTypeOptions } from "@/lib/transactionHeads";
 import { chartFor, useAccounts, usePreviousAccounts } from "@/lib/useAccounts";
 import { useYearData } from "@/lib/useYearData";
@@ -134,9 +136,9 @@ export default function BudgetPage() {
     }
   };
 
-  const exportExcel = () => {
+  const exportExcel = (kind: FileKind = "excel") => {
     const line = (r: BudgetRow) => [r.name, r.lastYear || null, r.budget, r.actual || null, r.budget === null ? null : r.actual - r.budget];
-    downloadTables(
+    saveTables(kind, 
       [
         {
           sheet: "Budget",
@@ -252,7 +254,11 @@ export default function BudgetPage() {
               </>
             ) : (
               <>
-                <button type="button" className="btn btn-secondary" onClick={exportExcel}>
+                <button type="button" className="btn btn-secondary" onClick={() => exportExcel("word")} title="Download as a Word file">
+                  <Icon name="file" /> Word
+                </button>
+                <AutoDownload run={() => exportExcel("word")} />
+                <button type="button" className="btn btn-secondary" onClick={() => exportExcel("excel")}>
                   <Icon name="download" /> Excel
                 </button>
                 <button type="button" className="btn btn-secondary" onClick={() => window.print()}>

@@ -29,7 +29,9 @@ import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
 import { formatMoney, monthName } from "@/lib/format";
 import { getFinancialYearRange } from "@/lib/memberDues";
 import { monthKey, yearMonths } from "@/lib/reports";
-import { downloadTables, fileName } from "@/lib/tableExcel";
+import { fileName } from "@/lib/tableExcel";
+import { type FileKind, saveTables } from "@/lib/reportFiles";
+import { AutoDownload } from "@/components/AutoDownload";
 import { useYearData } from "@/lib/useYearData";
 
 const footerClass = "flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end";
@@ -438,14 +440,14 @@ export default function BankReconciliationPage() {
     });
 
   // ---- export --------------------------------------------------------------
-  const exportExcel = () => {
+  const exportExcel = (kind: FileKind = "excel") => {
     const row = (i: ReconItem): Array<string | number | null> => [
       formatDate(i.date),
       i.particulars,
       i.chequeNumber || "",
       Math.abs(i.effect),
     ];
-    downloadTables(
+    saveTables(kind, 
       [
         {
           sheet: "BRS",
@@ -525,7 +527,11 @@ export default function BankReconciliationPage() {
                   </button>
                 </>
               )}
-              <button type="button" className="btn btn-secondary" onClick={exportExcel}>
+              <button type="button" className="btn btn-secondary" onClick={() => exportExcel("word")} title="Download as a Word file">
+                <Icon name="file" /> Word
+              </button>
+              <AutoDownload run={() => exportExcel("word")} />
+              <button type="button" className="btn btn-secondary" onClick={() => exportExcel("excel")}>
                 <Icon name="download" /> Excel
               </button>
               <button type="button" className="btn btn-primary" onClick={() => window.print()}>

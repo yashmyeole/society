@@ -24,7 +24,9 @@ import {
   tdsMonths,
   vendorYear,
 } from "@/lib/tds";
-import { downloadTables, fileName } from "@/lib/tableExcel";
+import { fileName } from "@/lib/tableExcel";
+import { type FileKind, saveTables } from "@/lib/reportFiles";
+import { AutoDownload } from "@/components/AutoDownload";
 import { useYearData } from "@/lib/useYearData";
 
 const footerClass = "flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end";
@@ -180,8 +182,8 @@ export default function VendorsPage() {
     }
   };
 
-  const exportExcel = () =>
-    downloadTables(
+  const exportExcel = (kind: FileKind = "excel") =>
+    saveTables(kind, 
       [
         {
           sheet: "Vendors",
@@ -240,7 +242,11 @@ export default function VendorsPage() {
         description="Contractors, professionals and landlords the society pays, the TDS to hold back from their bills, and paying it to the government on time."
         actions={
           <>
-            <button type="button" className="btn btn-secondary" onClick={exportExcel}>
+            <button type="button" className="btn btn-secondary" onClick={() => exportExcel("word")} title="Download as a Word file">
+              <Icon name="file" /> Word
+            </button>
+            <AutoDownload run={() => exportExcel("word")} />
+            <button type="button" className="btn btn-secondary" onClick={() => exportExcel("excel")}>
               <Icon name="download" /> Excel
             </button>
             {canEditSociety && (

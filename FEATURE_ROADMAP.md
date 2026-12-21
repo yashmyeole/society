@@ -187,6 +187,17 @@ reconciliation) · Ledger · Billing · **Members** (Members | Registers) ·
    receipt filled in. Sending without a person pressing Send would need an
    e-mail provider and a server.
 
+### Simpler for everyday users (December 2026)
+
+1. **Tabs in the order they're used**, in plain words: Summary, Money in &
+   out, Bills, Member dues, Cash & bank, Reports, Year-end & setup.
+2. **Members on the society's page**, one list for every year (the old
+   address forwards there). Wing and contact number are optional.
+3. **Word reports in one place.** Reports → All reports lists every report
+   by when it's needed; each downloads as a Word file (made in the browser,
+   no extra package) with the same figures as its Excel file, and a sample
+   with made-up figures shows what they look like.
+
 ---
 
 ## 3. Review of the plan (what changed after re-thinking)

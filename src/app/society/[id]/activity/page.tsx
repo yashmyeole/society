@@ -19,7 +19,9 @@ import {
   changedFields,
 } from "@/lib/audit";
 import { formatDate } from "@/lib/dateFormat";
-import { downloadTables, fileName } from "@/lib/tableExcel";
+import { fileName } from "@/lib/tableExcel";
+import { type FileKind, saveTables } from "@/lib/reportFiles";
+import { AutoDownload } from "@/components/AutoDownload";
 
 const PAGE = 300;
 
@@ -97,8 +99,8 @@ export default function ActivityPage() {
     [entries],
   );
 
-  const exportExcel = () =>
-    downloadTables(
+  const exportExcel = (kind: FileKind = "excel") =>
+    saveTables(kind, 
       [
         {
           sheet: "Activity",
@@ -144,9 +146,15 @@ export default function ActivityPage() {
             back={{ href: `/society/${societyId}`, label: "Back to society" }}
             actions={
               entries && entries.length > 0 ? (
-                <button type="button" className="btn btn-secondary" onClick={exportExcel}>
+                <>
+                <button type="button" className="btn btn-secondary" onClick={() => exportExcel("word")} title="Download as a Word file">
+                  <Icon name="file" /> Word
+                </button>
+                <AutoDownload run={() => exportExcel("word")} />
+                <button type="button" className="btn btn-secondary" onClick={() => exportExcel("excel")}>
                   <Icon name="download" /> Excel
                 </button>
+                </>
               ) : undefined
             }
           />

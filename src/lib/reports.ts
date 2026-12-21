@@ -954,7 +954,7 @@ export function buildChecks({
       tone: "warning",
       title: `${duesControl.unallocated.length} receipt${duesControl.unallocated.length === 1 ? "" : "s"} not linked to any member`,
       detail: "These member-contribution receipts are in the cash book but in no member's ledger. Edit them and pick the member.",
-      link: { label: "See list", path: "/reports?tab=dues" },
+      link: { label: "See list", path: "/statements?tab=dues" },
     });
   }
 
@@ -969,7 +969,7 @@ export function buildChecks({
       tone: "warning",
       title: "Receipt numbers need a look",
       detail: `${parts.join(" and ")}. Auditors ask about duplicate and missing receipt numbers (e.g. cancelled receipts).`,
-      link: { label: "See receipts", path: "/reports?tab=receipts" },
+      link: { label: "See receipts", path: "/statements?tab=receipts" },
     });
   }
 

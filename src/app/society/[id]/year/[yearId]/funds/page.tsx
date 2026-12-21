@@ -14,7 +14,9 @@ import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
 import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
 import { formatMoney } from "@/lib/format";
 import { getFinancialYearRange } from "@/lib/memberDues";
-import { downloadTables, fileName } from "@/lib/tableExcel";
+import { fileName } from "@/lib/tableExcel";
+import { type FileKind, saveTables } from "@/lib/reportFiles";
+import { AutoDownload } from "@/components/AutoDownload";
 import { chartFor, useAccounts } from "@/lib/useAccounts";
 import { useYearData } from "@/lib/useYearData";
 
@@ -240,8 +242,8 @@ export default function FundsPage() {
     }
   };
 
-  const exportExcel = () =>
-    downloadTables(
+  const exportExcel = (kind: FileKind = "excel") =>
+    saveTables(kind, 
       [
         {
           sheet: "Funds",
@@ -306,7 +308,11 @@ export default function FundsPage() {
         description="What each fund received and spent this year, and the register of the society's fixed deposits."
         actions={
           <>
-            <button type="button" className="btn btn-secondary" onClick={exportExcel}>
+            <button type="button" className="btn btn-secondary" onClick={() => exportExcel("word")} title="Download as a Word file">
+              <Icon name="file" /> Word
+            </button>
+            <AutoDownload run={() => exportExcel("word")} />
+            <button type="button" className="btn btn-secondary" onClick={() => exportExcel("excel")}>
               <Icon name="download" /> Excel
             </button>
             {canEditSociety && (

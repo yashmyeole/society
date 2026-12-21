@@ -20,7 +20,9 @@ import { useAuth } from "@/context/AuthContext";
 import { useYearAccess } from "@/context/SocietyAccess";
 import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
 import { SEND_LABELS, type SendVia, type SentMark, sentLabel } from "@/lib/send";
-import { downloadTables, fileName } from "@/lib/tableExcel";
+import { fileName } from "@/lib/tableExcel";
+import { type FileKind, saveTables } from "@/lib/reportFiles";
+import { AutoDownload } from "@/components/AutoDownload";
 import { useYearData } from "@/lib/useYearData";
 
 type Filter = "all" | "old";
@@ -113,10 +115,10 @@ export default function DefaultersPage() {
   const hasBroughtForward = ageing.some((a) => a.buckets.broughtForward > 0);
   const buckets = AGE_BUCKETS.filter((b) => b.key !== "broughtForward" || hasBroughtForward);
 
-  const exportExcel = async () => {
+  const exportExcel = async (kind: FileKind = "excel") => {
     setExporting(true);
     try {
-      await downloadTables(
+      await saveTables(kind, 
         [
           {
             sheet: "Defaulters",
@@ -190,7 +192,11 @@ export default function DefaultersPage() {
                 <button type="button" className="btn btn-secondary" onClick={() => window.print()}>
                   <Icon name="printer" /> Print
                 </button>
-                <button type="button" className="btn btn-secondary" onClick={exportExcel} disabled={exporting}>
+                <button type="button" className="btn btn-secondary" onClick={() => exportExcel("word")} disabled={exporting} title="Download as a Word file">
+                  <Icon name="file" /> {exporting ? "Preparing…" : "Word"}
+                </button>
+                <AutoDownload run={() => exportExcel("word")} />
+                <button type="button" className="btn btn-secondary" onClick={() => exportExcel("excel")} disabled={exporting}>
                   <Icon name="download" /> {exporting ? "Preparing…" : "Excel"}
                 </button>
               </>

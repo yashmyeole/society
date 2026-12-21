@@ -18,6 +18,9 @@ import html2canvas from "html2canvas";
 import ExcelJS, { Alignment, Style, Borders } from "exceljs";
 import { saveAs } from "file-saver";
 import { formatDate } from "@/lib/dateFormat";
+import { downloadWord } from "@/lib/docx";
+import type { ExcelCell, ExcelTable } from "@/lib/tableExcel";
+import { AutoDownload } from "@/components/AutoDownload";
 import { cashBalances, cashEffect } from "@/lib/cash";
 import { findPreviousYear } from "@/lib/memberDues";
 
@@ -681,6 +684,76 @@ export default function CashbookPage() {
     return { income, expense };
   };
 
+  /** The bank book, the cash book and a summary for the chosen month, as a Word file. */
+  const handleDownloadWord = () => {
+    const period = selectedMonth === "all" ? "All months" : monthLabel(selectedMonth);
+    const fy = year?.year || "";
+    const societyName = society?.name || "Society";
+    const totals = { bank: { open: 0, in: 0, out: 0, close: 0 }, cash: { open: 0, in: 0, out: 0, close: 0 } };
+    const book = (key: "bank" | "cash", name: string, opening: number, list: ReturnType<typeof getBankTransactions>): ExcelTable => {
+      let balance = opening;
+      let received = 0;
+      let paid = 0;
+      const rows: ExcelCell[][] = [["", "", "", "Opening balance", null, null, opening]];
+      list.forEach((t) => {
+        balance += cashEffect(t);
+        const out = isMoneyOut(t);
+        if (out) paid += t.amount;
+        else received += t.amount;
+        const details =
+          t.transactionType === "income"
+            ? `${t.memberName || ""}${t.type === "debit" ? " (receipt reversed)" : ""}`
+            : t.reason || "";
+        rows.push([formatDate(t.date), t.receiptNumber || "", t.chequeNumber || "", details, out ? null : t.amount, out ? t.amount : null, balance]);
+      });
+      totals[key] = { open: opening, in: received, out: paid, close: balance };
+      return {
+        sheet: name,
+        title: [societyName, `${name} – ${period}`, `Financial year ${fy}`],
+        columns: [
+          { header: "Date", width: 11 },
+          { header: "Receipt no.", width: 10 },
+          { header: "Cheque no.", width: 10 },
+          { header: "Details", width: 34 },
+          { header: "Received (₹)", money: true, width: 13 },
+          { header: "Paid (₹)", money: true, width: 13 },
+          { header: "Balance (₹)", money: true, width: 14 },
+        ],
+        rows,
+        footer: [
+          ["", "", "", "Total", received, paid, null],
+          ["", "", "", "Closing balance", null, null, balance],
+        ],
+      };
+    };
+    const tables = [
+      book("bank", "Bank book", getOpeningBalancesForMonth.bank, getBankTransactions()),
+      book("cash", "Cash book", getOpeningBalancesForMonth.cash, getCashTransactions()),
+    ];
+    const line = (label: string, t: { open: number; in: number; out: number; close: number }): ExcelCell[] => [label, t.open, t.in, t.out, t.close];
+    tables.unshift({
+      sheet: "Summary",
+      title: [societyName, `Cash and bank summary – ${period}`, `Financial year ${fy}`],
+      columns: [
+        { header: "", width: 18 },
+        { header: "Opening (₹)", money: true },
+        { header: "Received (₹)", money: true },
+        { header: "Paid (₹)", money: true },
+        { header: "Closing (₹)", money: true },
+      ],
+      rows: [line("Bank", totals.bank), line("Cash", totals.cash)],
+      footer: [
+        line("Total", {
+          open: totals.bank.open + totals.cash.open,
+          in: totals.bank.in + totals.cash.in,
+          out: totals.bank.out + totals.cash.out,
+          close: totals.bank.close + totals.cash.close,
+        }),
+      ],
+    });
+    downloadWord(tables, `${societyName} - Cash book - ${fy} - ${period}`.replace(/[\\/:*?"<>|]/g, "-"));
+  };
+
   const handleDownloadXLSX = async () => {
     try {
       const bankTrans = getBankTransactions();
@@ -1082,6 +1155,18 @@ export default function CashbookPage() {
         description="Bank and cash book with running balances. Choose a month to see or export just that month."
         actions={
           <>
+            <button
+              type="button"
+              onClick={handleDownloadWord}
+              className="btn btn-secondary"
+              title={`Download a Word file for ${periodLabel}`}
+            >
+              <Icon name="file" />
+              <span>
+                <span className="sr-only">Download </span>Word ({periodLabel})
+              </span>
+            </button>
+            <AutoDownload run={handleDownloadWord} />
             <button
               type="button"
               onClick={handleDownloadXLSX}

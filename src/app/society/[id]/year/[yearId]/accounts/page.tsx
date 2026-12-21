@@ -11,7 +11,9 @@ import { type StatementLineOut, accountInfo, accountLedger, isDebitNature } from
 import { formatDate } from "@/lib/dateFormat";
 import { formatMoney } from "@/lib/format";
 import { getFinancialYearRange } from "@/lib/memberDues";
-import { type ExcelTable, downloadTables, fileName } from "@/lib/tableExcel";
+import { type ExcelTable, fileName } from "@/lib/tableExcel";
+import { type FileKind, saveTables } from "@/lib/reportFiles";
+import { AutoDownload } from "@/components/AutoDownload";
 import { chartFor, useAccounts } from "@/lib/useAccounts";
 import { useYearData } from "@/lib/useYearData";
 
@@ -88,7 +90,7 @@ export default function FinalAccountsPage() {
   const tbDebit = accounts.trial.reduce((s, t) => s + t.debit, 0);
   const tbCredit = accounts.trial.reduce((s, t) => s + t.credit, 0);
 
-  const exportExcel = () => {
+  const exportExcel = (kind: FileKind = "excel") => {
     const tables: ExcelTable[] = [
       {
         sheet: "Income & Expenditure",
@@ -138,7 +140,7 @@ export default function FinalAccountsPage() {
         footer: [["Total", "", Math.round(tbDebit * 100) / 100, Math.round(tbCredit * 100) / 100]],
       },
     ];
-    downloadTables(tables, fileName("Final accounts", data.society.name || "society", data.year?.year || ""));
+    saveTables(kind, tables, fileName("Final accounts", data.society.name || "society", data.year?.year || ""));
   };
 
   const amountRow = (l: StatementLineOut, indent = true) => (
@@ -196,7 +198,11 @@ export default function FinalAccountsPage() {
               <Link href={`${base}/setup`} className="btn btn-secondary">
                 <Icon name="settings" /> Setup
               </Link>
-              <button type="button" className="btn btn-secondary" onClick={exportExcel}>
+              <button type="button" className="btn btn-secondary" onClick={() => exportExcel("word")} title="Download as a Word file">
+                <Icon name="file" /> Word
+              </button>
+              <AutoDownload run={() => exportExcel("word")} />
+              <button type="button" className="btn btn-secondary" onClick={() => exportExcel("excel")}>
                 <Icon name="download" /> Excel
               </button>
               <TallyExport

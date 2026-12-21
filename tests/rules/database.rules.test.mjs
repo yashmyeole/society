@@ -1212,6 +1212,27 @@ describe("posts (members/{id}/post)", () => {
     assert.deepEqual(keys(await assertSucceeds(read("member", `userInvites/${ASHA}`))), [S1]);
   });
 
+  it("the admin deletes an office bearer: the member, their copies and their post's access go in one save", async () => {
+    await assertSucceeds(makeTreasurer());
+    await assertSucceeds(
+      save(
+        "owner",
+        S1,
+        {
+          [`members/${M1}`]: null,
+          [`publicStatements/${TOKEN}`]: null,
+          [`financialYears/${Y_OPEN}/statementLinks/${M1}`]: null,
+          [`memberPortal/${ASHA}/${S1}/${M1}`]: null,
+          [`societies/${S1}/portal/${M1}`]: null,
+          [`societies/${S1}/invites/${ASHA}`]: null,
+          [`userInvites/${ASHA}/${S1}`]: null,
+        },
+        { action: "delete", entity: "member" },
+      ),
+    );
+    assert.equal((await assertSucceeds(read("owner", `societies/${S1}/invites/${ASHA}`))).val(), null);
+  });
+
   it("editors keep a post as it is: they don't give, change or take one away", async () => {
     await assertSucceeds(makeTreasurer());
     await assertSucceeds(

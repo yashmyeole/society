@@ -320,7 +320,7 @@ export default function MemberPortalPage() {
             <ol className="mt-2 list-decimal space-y-1 pl-5">
               <li>
                 Save each member&apos;s e-mail in{" "}
-                <Link href={`${base}/members`} className="link">
+                <Link href={`/society/${societyId}/members`} className="link">
                   Members
                 </Link>
                 .
@@ -392,7 +392,7 @@ export default function MemberPortalPage() {
                             {r.member.email ? (
                               <span className="break-all">{r.member.email}</span>
                             ) : (
-                              <Link href={`${base}/members`} className="link">
+                              <Link href={`/society/${societyId}/members`} className="link">
                                 Add in Members
                               </Link>
                             )}

@@ -22,7 +22,9 @@ import {
   isCurrent,
   overlappingShares,
 } from "@/lib/registers";
-import { type ExcelTable, downloadTables, fileName } from "@/lib/tableExcel";
+import { type ExcelTable, fileName } from "@/lib/tableExcel";
+import { type FileKind, saveTables } from "@/lib/reportFiles";
+import { AutoDownload } from "@/components/AutoDownload";
 import { type YearMember, useYearData } from "@/lib/useYearData";
 
 type View = "i" | "j" | "shares" | "nominations";
@@ -260,7 +262,7 @@ export default function RegistersPage() {
     },
   };
 
-  const exportExcel = () => {
+  const exportExcel = (kind: FileKind = "excel") => {
     const tables: ExcelTable[] = VIEWS.map((v) => ({
       sheet: v.label,
       title: [data.society.name || "Society", v.title, v.id === "j" ? `As on ${formatDate(asOn)}` : `FY ${data.year?.year || ""}`],
@@ -271,7 +273,7 @@ export default function RegistersPage() {
       })),
       rows: TABLES[v.id].rows,
     }));
-    downloadTables(tables, fileName("Registers", data.society.name || "Society", data.year?.year || ""));
+    saveTables(kind, tables, fileName("Registers", data.society.name || "Society", data.year?.year || ""));
   };
 
   if (data.loading) return <div className="page"><PageLoader /></div>;
@@ -296,7 +298,11 @@ export default function RegistersPage() {
           description="The statutory registers the society keeps: members (I and J), shares and nominations. Fill in each member's details once; the registers follow."
           actions={
             <>
-              <button type="button" className="btn btn-secondary" onClick={exportExcel}>
+              <button type="button" className="btn btn-secondary" onClick={() => exportExcel("word")} title="Download as a Word file">
+                <Icon name="file" /> Word
+              </button>
+              <AutoDownload run={() => exportExcel("word")} />
+              <button type="button" className="btn btn-secondary" onClick={() => exportExcel("excel")}>
                 <Icon name="download" /> Excel
               </button>
               <button type="button" className="btn btn-primary" onClick={() => window.print()}>

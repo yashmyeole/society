@@ -27,6 +27,9 @@ interface YearRecord {
   lock?: YearLock | null;
 }
 
+// In the order they're used: the summary, then daily work (money in and
+// out), monthly work (bills, dues, cash and bank), then reports and the
+// year-end. Members are on the society's page (the same for every year).
 const SECTIONS: Array<{
   path: string;
   label: string;
@@ -34,48 +37,49 @@ const SECTIONS: Array<{
   /** Pages shown under this tab (first = where the tab goes). */
   pages?: Array<{ path: string; label: string }>;
 }> = [
-  { path: "", label: "Overview", icon: "overview" },
-  { path: "/transactions", label: "Transactions", icon: "transactions" },
+  { path: "", label: "Summary", icon: "overview" },
+  { path: "/transactions", label: "Money in & out", icon: "transactions" },
   {
-    path: "/cashbook",
-    label: "Cashbook",
-    icon: "book",
+    path: "/bills",
+    label: "Bills",
+    icon: "receipt",
     pages: [
-      { path: "/cashbook", label: "Cash book" },
-      { path: "/bank", label: "Bank reconciliation" },
+      { path: "/bills", label: "Bills" },
+      { path: "/demands", label: "Charges & interest" },
     ],
   },
   {
     path: "/ledger",
-    label: "Ledger",
+    label: "Member dues",
     icon: "ledger",
     pages: [
-      { path: "/ledger", label: "Member ledgers" },
-      { path: "/defaulters", label: "Defaulters" },
-    ],
-  },
-  {
-    path: "/bills",
-    label: "Billing",
-    icon: "receipt",
-    pages: [
-      { path: "/bills", label: "Bills" },
-      { path: "/demands", label: "Demands & interest" },
-    ],
-  },
-  {
-    path: "/members",
-    label: "Members",
-    icon: "users",
-    pages: [
-      { path: "/members", label: "Members" },
+      { path: "/ledger", label: "Each member's account" },
+      { path: "/defaulters", label: "Pending dues" },
       { path: "/portal", label: "Member portal" },
+    ],
+  },
+  {
+    path: "/cashbook",
+    label: "Cash & bank",
+    icon: "book",
+    pages: [
+      { path: "/cashbook", label: "Cash book" },
+      { path: "/bank", label: "Bank check" },
+    ],
+  },
+  {
+    path: "/reports",
+    label: "Reports",
+    icon: "chart",
+    pages: [
+      { path: "/reports", label: "All reports" },
+      { path: "/statements", label: "Statements & checks" },
       { path: "/registers", label: "Registers" },
     ],
   },
   {
     path: "/accounts",
-    label: "Accounts",
+    label: "Year-end & setup",
     icon: "wallet",
     pages: [
       { path: "/accounts", label: "Final accounts" },
@@ -86,10 +90,9 @@ const SECTIONS: Array<{
       { path: "/setup", label: "Setup" },
     ],
   },
-  { path: "/reports", label: "Reports", icon: "chart" },
 ];
 
-/** Tab of a section path ("/demands" -> Billing). */
+/** Tab of a section path ("/demands" -> Bills). */
 const sectionOf = (path: string) =>
   SECTIONS.find((s) =>
     s.pages ? s.pages.some((p) => path.startsWith(p.path)) : s.path === path || (s.path !== "" && path.startsWith(s.path)),

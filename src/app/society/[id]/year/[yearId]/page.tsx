@@ -60,6 +60,8 @@ interface OverviewTransaction extends DuesTransaction {
   userId?: string;
 }
 
+// Shortcuts, in the order they're used. "society:" paths are the society's
+// own pages (members are the same for every year).
 const SECTIONS: Array<{
   path: string;
   title: string;
@@ -68,8 +70,8 @@ const SECTIONS: Array<{
 }> = [
   {
     path: "/transactions",
-    title: "Transactions",
-    description: "Record money received and paid out. Print a receipt for any payment.",
+    title: "Money in & out",
+    description: "Write down money received and money paid. Print or send a receipt.",
     icon: "transactions",
   },
   {
@@ -80,39 +82,39 @@ const SECTIONS: Array<{
   },
   {
     path: "/defaulters",
-    title: "Defaulters",
-    description: "Who owes what and for how long, with ready-made reminders.",
+    title: "Pending dues",
+    description: "Who still has to pay, how much and since when, with ready reminders.",
     icon: "clock",
   },
   {
     path: "/ledger",
-    title: "Ledger",
-    description: "Each member's dues – demand vs paid – by member or by flat.",
+    title: "Each member's account",
+    description: "What each flat was charged and what it paid.",
     icon: "ledger",
   },
   {
     path: "/cashbook",
-    title: "Cashbook",
-    description: "Bank and cash book with running balances. Export to Excel or PDF.",
+    title: "Cash & bank",
+    description: "Cash book and bank book with balances.",
     icon: "book",
   },
   {
     path: "/reports",
     title: "Reports",
-    description: "Receipts & payments account, dues control, demand register and checks for the audit.",
+    description: "Every report in one place, as a Word file, Excel or print.",
     icon: "chart",
   },
   {
-    path: "/demands",
-    title: "Demands & interest",
-    description: "What each flat is charged, and interest on late payment.",
-    icon: "receipt",
+    path: "society:/members",
+    title: "Members",
+    description: "Flats and owners – the same list for every year.",
+    icon: "users",
   },
   {
-    path: "/members",
-    title: "Members",
-    description: "Flats and owners. Record a flat sale with Transfer flat.",
-    icon: "users",
+    path: "/demands",
+    title: "Charges & interest",
+    description: "What each flat is charged, and interest on late payment.",
+    icon: "receipt",
   },
 ];
 
@@ -262,7 +264,7 @@ export default function YearOverviewPage() {
       done: activeMembers > 0,
       title: "Add members",
       description: "Add every flat and its owner.",
-      href: `${base}/members`,
+      href: `/society/${societyId}/members`,
       cta: "Add members",
     },
     {
@@ -512,7 +514,7 @@ export default function YearOverviewPage() {
             {SECTIONS.map((s) => (
               <Link
                 key={s.path}
-                href={`${base}${s.path}`}
+                href={s.path.startsWith("society:") ? `/society/${societyId}${s.path.slice(8)}` : `${base}${s.path}`}
                 className="card card-link flex items-start gap-3 p-4"
               >
                 <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-blue-50 text-blue-600">
