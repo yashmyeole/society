@@ -36,6 +36,7 @@ import {
   formatMemberLocation,
   frequencyLabel,
   frequencyPer,
+  paidViaForPurpose,
   getFinancialYearRange,
   getFinancialYearStart,
   isMemberActiveInYear,
@@ -83,6 +84,8 @@ interface DemandForm {
   amount: string;
   dueDate: string;
   incomeHead: string;
+  // The income head was chosen by hand; otherwise it follows the purpose.
+  customPaidVia: boolean;
   memberAmounts: Record<string, string>;
 }
 
@@ -232,6 +235,7 @@ export default function DemandsPage() {
             amount: head.amount ? String(head.amount) : "",
             dueDate: head.dueDate ? formatDate(head.dueDate) : "",
             incomeHead: head.incomeHead,
+            customPaidVia: head.incomeHead !== paidViaForPurpose(head.name),
             memberAmounts: Object.fromEntries(
               Object.entries(head.memberAmounts).map(([id, v]) => [
                 id,
@@ -246,7 +250,8 @@ export default function DemandsPage() {
             mode: "same",
             amount: "",
             dueDate: fyStart ? formatDate(fyStart) : "",
-            incomeHead: DEFAULT_PAID_VIA,
+            incomeHead: paidViaForPurpose(heads.length === 0 ? "Maintenance" : ""),
+            customPaidVia: false,
             memberAmounts: {},
           },
     );
@@ -755,13 +760,39 @@ export default function DemandsPage() {
             >
               <div className="space-y-5">
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                  <Field label="Purpose" htmlFor="demand-name" required>
+                  <Field
+                    label="Purpose"
+                    htmlFor="demand-name"
+                    required
+                    hint={
+                      form.customPaidVia ? undefined : (
+                        <>
+                          Receipts under <span className="font-medium text-slate-700">{form.incomeHead}</span> reduce
+                          this due.{" "}
+                          <button
+                            type="button"
+                            className="link"
+                            onClick={() => setForm({ ...form, customPaidVia: true })}
+                          >
+                            Change
+                          </button>
+                        </>
+                      )
+                    }
+                  >
                     <input
                       id="demand-name"
                       type="text"
                       list="demand-name-suggestions"
                       value={form.name}
-                      onChange={(e) => setForm({ ...form, name: e.target.value })}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          name: e.target.value,
+                          // The income head follows the purpose until it's changed by hand.
+                          incomeHead: form.customPaidVia ? form.incomeHead : paidViaForPurpose(e.target.value),
+                        })
+                      }
                       className="input"
                       placeholder="e.g. Sinking Fund"
                     />
@@ -803,6 +834,7 @@ export default function DemandsPage() {
                       />
                     </Field>
                   )}
+                  {form.customPaidVia && (
                   <Field
                     label="Paid via (income head)"
                     htmlFor="demand-income-head"
@@ -823,6 +855,7 @@ export default function DemandsPage() {
                       ))}
                     </select>
                   </Field>
+                  )}
                 </div>
 
                 <fieldset>

@@ -784,21 +784,38 @@ export function checkReceiptNumbers(transactions: DuesTransaction[]): ReceiptChe
   return { duplicates, withoutNumber, cancelled, gaps, gapCount, series: info };
 }
 
-/** Next receipt number after the highest one used in the year ("" if none are numbered). */
-export function suggestNextReceiptNumber(transactions: DuesTransaction[]): string {
-  let best: { prefix: string; n: number; width: number } | null = null;
+/**
+ * The highest receipt number used in the year for income (receipts) or
+ * expenses (payment vouchers, a series of their own), and the one after
+ * it: shown under the number box so the next one is easy to enter. With
+ * no number ending in digits, the last one entered and no next.
+ */
+export function lastReceiptNumber(
+  transactions: Array<Pick<DuesTransaction, "transactionType" | "receiptNumber"> & { createdAt?: number }>,
+  kind: "income" | "expense" = "income",
+): { last: string; next: string } {
+  let best: { value: string; prefix: string; n: number; width: number } | null = null;
+  let latest: { value: string; at: number } | null = null;
   transactions.forEach((t) => {
-    if (t.transactionType !== "income") return;
-    const value = (t.receiptNumber || "").trim();
+    if (t.transactionType !== kind) return;
+    const value = String(t.receiptNumber ?? "").trim();
+    if (!value) return;
+    const at = t.createdAt || 0;
+    if (!latest || at >= latest.at) latest = { value, at };
     const m = value.match(/^(.*?)(\d+)$/);
     if (!m) return;
     const n = Number(m[2]);
-    if (!best || n > best.n) best = { prefix: m[1], n, width: m[2].length };
+    if (!best || n > best.n) best = { value, prefix: m[1], n, width: m[2].length };
   });
-  const b = best as { prefix: string; n: number; width: number } | null;
-  if (!b) return "";
+  const b = best as { value: string; prefix: string; n: number; width: number } | null;
+  if (!b) return { last: (latest as { value: string } | null)?.value || "", next: "" };
   const next = String(b.n + 1);
-  return `${b.prefix}${next.length < b.width ? next.padStart(b.width, "0") : next}`;
+  return { last: b.value, next: `${b.prefix}${next.length < b.width ? next.padStart(b.width, "0") : next}` };
+}
+
+/** Next receipt number after the highest one used in the year ("" if none are numbered). */
+export function suggestNextReceiptNumber(transactions: DuesTransaction[]): string {
+  return lastReceiptNumber(transactions, "income").next;
 }
 
 export function isReceiptNumberUsed(

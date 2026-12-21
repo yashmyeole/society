@@ -30,7 +30,7 @@ import {
 import { formatMoney } from "@/lib/format";
 import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
 import { expenseTypeOptions, incomeTypeOptions } from "@/lib/transactionHeads";
-import { isReceiptNumberUsed, suggestNextReceiptNumber } from "@/lib/reports";
+import { isReceiptNumberUsed, lastReceiptNumber } from "@/lib/reports";
 import {
   formatMemberLocation,
   formatMemberOptionLabel,
@@ -164,6 +164,31 @@ function EntryIcon({ income, size = "md" }: { income: boolean; size?: "sm" | "md
   );
 }
 
+/** Under a number box: the year's last number, and a button for the next one. */
+function LastNumberHint({
+  info,
+  value,
+  onUse,
+}: {
+  info: { last: string; next: string };
+  value: string;
+  onUse: (next: string) => void;
+}) {
+  return (
+    <span>
+      Last no. this year: <span className="font-medium text-slate-700">{info.last}</span>
+      {info.next && value.trim() !== info.next && (
+        <>
+          {" · "}
+          <button type="button" className="link" onClick={() => onUse(info.next)}>
+            Use {info.next}
+          </button>
+        </>
+      )}
+    </span>
+  );
+}
+
 function EntryAmount({ t }: { t: Transaction }) {
   // Reversals reduce income, so they read as money going out.
   const positive = t.transactionType === "income" && !isReversal(t);
@@ -211,6 +236,7 @@ export default function TransactionsPage() {
   });
   const [expenseForm, setExpenseForm] = useState({
     date: "",
+    receiptNumber: "",
     expenseType: "Repair & Maintenance",
     reason: "",
     amount: "",
@@ -585,6 +611,8 @@ export default function TransactionsPage() {
 
       const record = {
         date: parsedDate.getTime(),
+        // Payment voucher number (optional; its own series).
+        receiptNumber: expenseForm.receiptNumber.trim(),
         expenseType: expenseForm.expenseType,
         reason: expenseForm.reason,
         amount: parseFloat(expenseForm.amount),
@@ -618,6 +646,7 @@ export default function TransactionsPage() {
 
       setExpenseForm({
         date: "",
+        receiptNumber: "",
         expenseType: "Repair & Maintenance",
         reason: "",
         amount: "",
@@ -677,10 +706,10 @@ export default function TransactionsPage() {
   );
 
   const receiptBase = `/society/${societyId}/year/${yearId}/transactions/receipt`;
-  const nextReceiptNumber = useMemo(
-    () => suggestNextReceiptNumber(transactions),
-    [transactions],
-  );
+  // The year's last receipt (income) and voucher (expense) numbers.
+  const incomeNumbers = useMemo(() => lastReceiptNumber(transactions, "income"), [transactions]);
+  const expenseNumbers = useMemo(() => lastReceiptNumber(transactions, "expense"), [transactions]);
+  const nextReceiptNumber = incomeNumbers.next;
   const incomeReceiptTaken =
     incomeForm.type !== "debit" &&
     isReceiptNumberUsed(transactions, incomeForm.receiptNumber);
@@ -1486,17 +1515,12 @@ export default function TransactionsPage() {
               hint={
                 incomeForm.type === "debit" ? (
                   "Use the number of the receipt you are reversing."
-                ) : nextReceiptNumber &&
-                  incomeForm.receiptNumber.trim() !== nextReceiptNumber ? (
-                  <button
-                    type="button"
-                    className="link"
-                    onClick={() =>
-                      setIncomeForm({ ...incomeForm, receiptNumber: nextReceiptNumber })
-                    }
-                  >
-                    Use next number: {nextReceiptNumber}
-                  </button>
+                ) : incomeNumbers.last ? (
+                  <LastNumberHint
+                    info={incomeNumbers}
+                    value={incomeForm.receiptNumber}
+                    onUse={(next) => setIncomeForm({ ...incomeForm, receiptNumber: next })}
+                  />
                 ) : undefined
               }
             >
@@ -1691,6 +1715,30 @@ export default function TransactionsPage() {
                 onChange={(ddmmyyyy) =>
                   setExpenseForm({ ...expenseForm, date: ddmmyyyy })
                 }
+              />
+            </Field>
+            <Field
+              label="Receipt / voucher no. (optional)"
+              htmlFor="expense-receipt"
+              hint={
+                expenseNumbers.last ? (
+                  <LastNumberHint
+                    info={expenseNumbers}
+                    value={expenseForm.receiptNumber}
+                    onUse={(next) => setExpenseForm({ ...expenseForm, receiptNumber: next })}
+                  />
+                ) : (
+                  "The number on the payment voucher, if the society numbers them."
+                )
+              }
+            >
+              <input
+                id="expense-receipt"
+                type="text"
+                value={expenseForm.receiptNumber}
+                onChange={(e) => setExpenseForm({ ...expenseForm, receiptNumber: e.target.value })}
+                className="input"
+                placeholder={expenseNumbers.next ? `e.g. ${expenseNumbers.next}` : "e.g. 001"}
               />
             </Field>
             <Field label="Amount (₹)" htmlFor="expense-amount" required>

@@ -35,6 +35,7 @@
  */
 
 import { formatMoney } from "./format";
+import { incomeTypeOptions } from "./transactionHeads";
 
 export type BillingCycle = "monthly" | "quarterly" | "half-yearly" | "yearly";
 export type DemandFrequency = BillingCycle | "one-time";
@@ -244,6 +245,29 @@ export const LEGACY_MAINTENANCE_HEAD_ID = "maintenance";
 
 /** Default income head for paying demands. */
 export const DEFAULT_PAID_VIA = "Member Contribution A/C";
+
+const headWords = (text: string) =>
+  text
+    .toLowerCase()
+    .replace(/\ba\/c\b/g, " ")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+
+/**
+ * The income head a demand's receipts go under, from its purpose, so the
+ * head isn't asked for a second time: the head of that name ("Conveyance
+ * Deed Contribution", "Transfer Fee", also typed shorter: "Conveyance
+ * Deed"), otherwise members' contributions (maintenance, funds, charges).
+ */
+export function paidViaForPurpose(purpose: string): string {
+  const words = headWords(purpose);
+  if (!words) return DEFAULT_PAID_VIA;
+  const heads = incomeTypeOptions.map((o) => o.value).filter((v) => v !== "Contra");
+  const exact = heads.find((h) => headWords(h) === words);
+  if (exact) return exact;
+  const longer = words.length >= 6 ? heads.find((h) => headWords(h).startsWith(`${words} `)) : undefined;
+  return longer || DEFAULT_PAID_VIA;
+}
 
 /**
  * Income heads that always count as a member paying their dues.
