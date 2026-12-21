@@ -12,7 +12,12 @@ export default function MemberStatementPage() {
   const params = useParams();
   const token = String(params.token || "");
   const valid = isStatementToken(token);
-  const [state, setState] = useState<{ loading: boolean; data: PublicStatement | null }>({ loading: valid, data: null });
+  // failed: the database didn't answer or refused (until the society's
+  // database rules are published, it refuses anyone not signed in).
+  const [state, setState] = useState<{ loading: boolean; data: PublicStatement | null; failed?: boolean }>({
+    loading: valid,
+    data: null,
+  });
 
   useEffect(() => {
     if (!valid) return;
@@ -23,7 +28,7 @@ export default function MemberStatementPage() {
       })
       .catch((error) => {
         console.error("Error loading statement:", error);
-        if (!cancelled) setState({ loading: false, data: null });
+        if (!cancelled) setState({ loading: false, data: null, failed: true });
       });
     return () => {
       cancelled = true;
@@ -39,6 +44,18 @@ export default function MemberStatementPage() {
   }
 
   const s = state.data;
+  if (!s && state.failed) {
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-slate-50 p-6">
+        <div className="card max-w-sm p-6 text-center">
+          <h1 className="text-lg font-semibold text-slate-900">The statement can&apos;t be opened right now</h1>
+          <p className="mt-2 text-sm text-slate-600">
+            Please try again later. If it keeps happening, tell the society office: the link itself is fine.
+          </p>
+        </div>
+      </main>
+    );
+  }
   if (!s) {
     return (
       <main className="flex min-h-screen items-center justify-center bg-slate-50 p-6">

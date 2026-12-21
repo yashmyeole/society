@@ -3,14 +3,12 @@
 import { useState, useEffect } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { ref, get, query, orderByChild, equalTo } from "firebase/database";
-import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
-import { newKey, saveChanges, under } from "@/lib/audit";
+import { newKey, saveChanges, under, saveErrorMessage } from "@/lib/audit";
 import { removePublicCopies } from "@/lib/publicCopies";
 import { Modal } from "@/components/Modal";
 import { type SharedSociety, SharedSocieties, useSharedSocieties } from "@/components/SharedSocieties";
-import { loadSocietyRecords } from "@/lib/access";
+import { loadSocietyRecords, readWhere } from "@/lib/access";
 import { useAdmin } from "@/lib/useAdmin";
 import { MemberFlats, VerifyEmailPrompt, useMemberPortal } from "@/components/MemberPortal";
 import { ProtectedRoute } from "@/components/ProtectedRoute";
@@ -83,16 +81,11 @@ export default function HomePage() {
 
     try {
       setLoading(true);
-      const societiesRef = ref(db, "societies");
-      const userSocietiesQuery = query(
-        societiesRef,
-        orderByChild("userId"),
-        equalTo(user.uid),
-      );
-      const snapshot = await get(userSocietiesQuery);
+      // Through readWhere: it still works where the published database
+      // rules don't have the userId index.
+      const allSocieties = await readWhere("societies", "userId", user.uid);
 
-      if (snapshot.exists()) {
-        const allSocieties = snapshot.val();
+      if (Object.keys(allSocieties).length) {
         const userSocieties: Society[] = [];
 
         Object.entries(allSocieties).forEach(([key, value]) => {
@@ -214,7 +207,7 @@ export default function HomePage() {
       fetchSocieties();
     } catch (error) {
       console.error("Error updating society:", error);
-      setSubmitError("Failed to update society. Please try again.");
+      setSubmitError(saveErrorMessage(error));
     } finally {
       setSubmitting(false);
     }
@@ -257,7 +250,7 @@ export default function HomePage() {
       fetchSocieties();
     } catch (error) {
       console.error("Error deleting society:", error);
-      setSubmitError("Couldn't delete the society. Please try again.");
+      setSubmitError(saveErrorMessage(error));
     } finally {
       setSubmitting(false);
     }

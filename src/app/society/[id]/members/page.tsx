@@ -309,9 +309,7 @@ export default function MembersPage() {
       fetchData();
     } catch (error) {
       console.error("Error deleting member:", error);
-      // The database's own words too, so a failed delete can be traced.
-      const reason = String((error as Error)?.message || error || "");
-      alert(`${saveErrorMessage(error)}${reason ? `\n\n(${reason})` : ""}`);
+      alert(saveErrorMessage(error));
     } finally {
       setDeleting(false);
     }

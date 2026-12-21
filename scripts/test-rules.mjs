@@ -123,9 +123,24 @@ async function main() {
   try {
     await started;
     await waitForPort(port, emulator);
-    const code = await run(process.execPath, ["--test", "tests/rules/database.rules.test.mjs"], {
-      env: { ...process.env, FIREBASE_DATABASE_EMULATOR_HOST: `127.0.0.1:${port}` },
-    });
+    // database.rules.test.mjs: the rules in database.rules.json.
+    // live-database.test.mjs: the app's own lookups (src/lib, loaded with the
+    // unit tests' TypeScript loader) on a database like the live one before
+    // those rules are published: signed-in reads allowed, no indexes.
+    const code = await run(
+      process.execPath,
+      ["--import", "./tests/unit/register.mjs", "--test", "tests/rules/database.rules.test.mjs", "tests/rules/live-database.test.mjs"],
+      {
+        env: {
+          ...process.env,
+          FIREBASE_DATABASE_EMULATOR_HOST: `127.0.0.1:${port}`,
+          // For src/lib/firebase.ts: a demo project on the emulator.
+          NEXT_PUBLIC_FIREBASE_API_KEY: "demo-key",
+          NEXT_PUBLIC_FIREBASE_PROJECT_ID: "demo-housing-live",
+          NEXT_PUBLIC_FIREBASE_DATABASE_URL: "https://demo-housing-live.firebaseio.com",
+        },
+      },
+    );
     if (code !== 0 && process.env.SHOW_EMULATOR_LOG) {
       process.stderr.write(Buffer.concat(output));
     }

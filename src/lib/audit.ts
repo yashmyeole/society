@@ -1,5 +1,6 @@
 import { push, ref, serverTimestamp, update } from "firebase/database";
 import { auth, db } from "@/lib/firebase";
+import { logSafe, prepareUpdates, SaveDataError } from "@/lib/updatePaths";
 
 /**
  * Every change to a society's books goes through saveChanges(): the change
@@ -114,20 +115,16 @@ export interface AuditEntry {
 
 const MAX_SNAPSHOT = 20000;
 
-/** JSON-safe copy (Firebase rejects undefined); big snapshots are dropped. */
+/**
+ * JSON-safe copy (Firebase rejects undefined); big snapshots are dropped,
+ * and names used as keys (a person's name) can't stop the save.
+ */
 function snapshot(value: unknown): unknown {
   if (value === undefined || value === null) return null;
   const json = JSON.stringify(value);
   if (!json) return null;
   if (json.length > MAX_SNAPSHOT) return { note: "Too large to keep in the log" };
-  return JSON.parse(json);
-}
-
-/** Copy without undefined values, which Firebase refuses. */
-function clean(value: unknown): unknown {
-  if (value === undefined) return null;
-  if (value === null || typeof value !== "object") return value;
-  return JSON.parse(JSON.stringify(value));
+  return logSafe(JSON.parse(json));
 }
 
 /** A fresh key for a new record under `path`. */
@@ -144,11 +141,10 @@ export function newKey(path: string): string {
 export async function saveChanges(updates: Record<string, unknown>, log: AuditInput): Promise<void> {
   const user = auth.currentUser;
   if (!user) throw new Error("Please sign in again.");
+  if (!log.societyId) throw new SaveDataError("Couldn't save: the society is missing. Please reload the page and try again.");
+  // Checked and merged first: nothing is written if any of it can't be.
+  const payload = prepareUpdates(updates);
   const key = newKey(`auditLog/${log.societyId}`);
-  const payload: Record<string, unknown> = {};
-  Object.entries(updates).forEach(([path, value]) => {
-    payload[path] = clean(value);
-  });
   const entryPath = `auditLog/${log.societyId}/${key}`;
   payload[entryPath] = {
     at: serverTimestamp(),
@@ -204,9 +200,12 @@ export function changedFields(before: unknown, after: unknown): Array<{ field: s
 }
 
 export function saveErrorMessage(error: unknown): string {
-  const text = String((error as Error)?.message || error || "");
+  if (error instanceof SaveDataError) return error.message;
+  const text = String((error as Error)?.message || error || "").trim();
   if (/permission/i.test(text)) {
     return "You don't have permission to make this change (the year may be locked, or you have view-only access).";
   }
-  return "Couldn't save. Please check your connection and try again.";
+  // The database's own words too, so whoever looks after the app can tell
+  // what went wrong (a dropped connection says so itself).
+  return `Couldn't save. Please check your connection and try again.${text ? `\n\n(${text.slice(0, 300)})` : ""}`;
 }
