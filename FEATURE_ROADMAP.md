@@ -170,8 +170,8 @@ reconciliation) · Ledger · Billing · **Members** (Members | Registers) ·
    e-mail, the app makes the account and Firebase e-mails a link to set the
    password (Firebase's free plan sends up to 150 a day; its sign-in-link
    e-mail, 5 a day, was too few). An account nobody invited opens nothing,
-   and only the admin (`admins/{uid}`, set in the Firebase console) adds
-   societies. Turning sign-up off in Firebase itself would need a server
+   and only the one super admin (its uid in `src/lib/superAdmin.json`,
+   written into the database rules) adds societies. Turning sign-up off in Firebase itself would need a server
    with the Admin SDK to make accounts; not needed while the rules give
    uninvited accounts nothing.
 2. **Posts.** Each member can be Chairman, Secretary, Treasurer, Committee

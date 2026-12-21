@@ -177,25 +177,26 @@ src/
 
 ### 1. Accounts are by invitation
 
-Nobody can sign up on their own. The app's admin adds societies and invites people:
+Nobody can sign up on their own. The app has one **super admin**, the account whose Firebase uid is in `src/lib/superAdmin.json`. Only the super admin adds societies and invites people:
 
 - **Members → Edit member**: save the person's e-mail and their **Post** (Chairman, Secretary, Treasurer, Committee member, or Member). Chairman, Secretary and Treasurer can keep the books; committee members can see them; members see only their own flat's account (Member portal).
 - **Invite** (on the member, or on the Member portal page) creates the account and Firebase e-mails a link to set the password. People without a flat (the auditor) are added under **People with access** on the society page.
-- Signed in, the admin sees their societies. Everyone else goes straight into the society they help run, or to their own flat's account.
+- Signed in, the super admin sees their societies. Everyone else goes straight into the society they help run, or to their own flat's account.
 - **Forgot password?** on the sign-in page e-mails a link to set a new one.
 
 One-time setup in the [Firebase console](https://console.firebase.google.com) (after the app with this change is deployed):
 
-1. **Realtime Database → Rules**: publish `database.rules.json`.
-2. **Realtime Database → Data**: add `admins` → `<your uid>` with the value `true`. The home page shows your uid.
-3. **Authentication → Templates → Password reset**: this e-mail is the invitation too. Suggested subject: `Set your password for %APP_NAME%`; message: `Hello, follow this link to set your password for your %EMAIL% account on %APP_NAME%: %LINK% If you weren't expecting this e-mail, you can ignore it.`
-4. **Authentication → Settings → Authorized domains**: add the app's address, so the e-mail's Continue button leads back to it.
+1. **Realtime Database → Rules**: publish `database.rules.json` (they name the super admin too).
+2. **Authentication → Templates → Password reset**: this e-mail is the invitation too. Suggested subject: `Set your password for %APP_NAME%`; message: `Hello, follow this link to set your password for your %EMAIL% account on %APP_NAME%: %LINK% If you weren't expecting this e-mail, you can ignore it.`
+3. **Authentication → Settings → Authorized domains**: add the app's address, so the e-mail's Continue button leads back to it.
 
 Firebase's free plan sends up to 150 of these e-mails a day.
 
+To hand the super admin to another account, put its uid (Firebase console → Authentication → Users) in `src/lib/superAdmin.json`, run `node scripts/database-rules.mjs`, deploy, and publish the rules again.
+
 ### 2. Create a Society
 
-- The admin clicks "Add society"
+- The super admin clicks "Add society"
 - Fill in society details: name, address, owner name, and contact number
 
 ### 3. Add Financial Year

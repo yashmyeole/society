@@ -422,7 +422,7 @@ export default function HomePage() {
           />
           )}
 
-          {!pageLoading && societies.length === 0 && <VerifyEmailPrompt prominent />}
+          {!pageLoading && societies.length === 0 && !admin.isAdmin && <VerifyEmailPrompt prominent />}
           {noAccess && portal.status === "ready" && (
             <div className="mb-6">
               <Alert tone="info" title="Waiting for your society">
@@ -514,13 +514,10 @@ export default function HomePage() {
           {!pageLoading && !startAt && (
             <SharedSocieties list={shared.list} heading={keepsBooks ? "Shared with you" : "Your societies"} />
           )}
-          {!pageLoading && societies.length > 0 && <VerifyEmailPrompt />}
-          {!pageLoading && societies.length > 0 && !admin.isAdmin && user && (
-            <p className="mt-8 text-xs text-slate-500">
-              Only the app&apos;s admin adds societies. To make this account the admin, open the Firebase console →
-              Realtime Database → Data, and add <code>admins</code> → <code>{user.uid}</code> with the value{" "}
-              <code>true</code> (after publishing the database rules).
-            </p>
+          {/* The super admin owns their societies by account: no e-mail check needed. */}
+          {!pageLoading && societies.length > 0 && !admin.isAdmin && <VerifyEmailPrompt />}
+          {!pageLoading && societies.length > 0 && !admin.isAdmin && (
+            <p className="mt-8 text-xs text-slate-500">Only the super admin adds societies.</p>
           )}
         </div>
 

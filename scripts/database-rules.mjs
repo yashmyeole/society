@@ -6,7 +6,7 @@
 // with `firebase deploy --only database`.
 //
 // Who may do what (see src/lib/access.ts and src/lib/posts.ts):
-//   admin  – admins/{uid} (set in the Firebase console): adds societies.
+//   admin  – the one super admin, by uid (src/lib/superAdmin.json): adds societies.
 //            Accounts are made by invitation (src/lib/invitations.ts); an
 //            account nobody invited opens nothing here.
 //   owner  – societies/{id}/userId (the admin who added it): everything,
@@ -20,7 +20,7 @@
 // are readable by whoever signs in with the e-mail saved for that member,
 // once it is verified, and the society copies them only to that e-mail.
 
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const emailKey = "auth.token.email.toLowerCase().replace('.', ',')";
@@ -42,7 +42,12 @@ const signedIn = (expr) => `auth != null && ${expr}`;
 
 const member = (id) => `root.child('members').child(${id})`;
 
-const isAdmin = "root.child('admins').child(auth.uid).val() === true";
+// The super admin's account (uid), the same one the app reads.
+const SUPER_ADMIN_UID = JSON.parse(readFileSync(new URL("../src/lib/superAdmin.json", import.meta.url), "utf8")).uid;
+if (typeof SUPER_ADMIN_UID !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(SUPER_ADMIN_UID)) {
+  throw new Error("src/lib/superAdmin.json: uid must be a Firebase uid (letters, digits, - and _).");
+}
+const isAdmin = `auth.uid === '${SUPER_ADMIN_UID}'`;
 // Posts in the society (src/lib/posts.ts); no post: an ordinary member.
 const isPostValue = (v) =>
   `(${["chairman", "secretary", "treasurer", "committee"].map((p) => `${v} === '${p}'`).join(" || ")})`;
@@ -163,12 +168,6 @@ const rules = {
           ".validate": "newData.child('uid').val() === auth.uid && newData.child('at').val() === now",
         },
       },
-    },
-
-    // The app's admins: set in the Firebase console, never by the app. Each
-    // admin reads only their own entry.
-    admins: {
-      $uid: { ".read": "auth != null && auth.uid === $uid" },
     },
 
     // Societies shared with an email (read by that person, written by owners).

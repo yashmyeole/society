@@ -1,0 +1,4 @@
+{
+  "_about": "The app's one super admin, by the Firebase uid of its account (Firebase console → Authentication → Users). Only this account adds societies. scripts/database-rules.mjs writes it into database.rules.json; publish that again after changing it.",
+  "uid": "6S79uSJPXBTdO7enaj3C8VaylrG2"
+}

@@ -40,6 +40,8 @@ setLogLevel("error");
 
 // People. The editor's address has capitals and several dots: invites are
 // keyed by the lower-case address with every "." turned into ",".
+const SUPER_ADMIN_UID = JSON.parse(readFileSync(new URL("../../src/lib/superAdmin.json", import.meta.url), "utf8")).uid;
+
 const USERS = {
   owner: { uid: "owner-uid", email: "owner@example.com", email_verified: true },
   editor: { uid: "editor-uid", email: "Ed.Itor@Example.co.in", email_verified: true },
@@ -56,9 +58,9 @@ const USERS = {
   // it with other capitals), and someone who signed up with that address
   // without owning the inbox.
   member: { uid: "member-uid", email: "asha.k@Example.com", email_verified: true },
-  // The app's admin (admins/{uid}), whose address isn't verified: the admin
-  // is known by uid.
-  admin: { uid: "admin-uid", email: "admin@example.com", email_verified: false },
+  // The app's one super admin, known by uid (src/lib/superAdmin.json), whose
+  // address isn't verified.
+  admin: { uid: SUPER_ADMIN_UID, email: "admin@example.com", email_verified: false },
   memberImpostor: { uid: "member-impostor-uid", email: "asha.k@example.com", email_verified: false },
 };
 
@@ -170,7 +172,6 @@ function seedData() {
       [TOKEN_OTHER]: statement(S2, Y_OTHER, M_OTHER),
       [SHORT_TOKEN]: statement(S1, Y_OPEN, M1),
     },
-    admins: { [USERS.admin.uid]: true },
     memberPortal: {
       [ASHA]: { [S1]: { [M1]: { [Y_OPEN]: statement(S1, Y_OPEN, M1) } } },
       [RAVI]: { [S2]: { [M_OTHER]: { [Y_OTHER]: statement(S2, Y_OTHER, M_OTHER) } } },
@@ -1152,24 +1153,25 @@ describe("member portal (memberPortal)", () => {
 
 // ---- admins and posts ------------------------------------------------------------
 
-describe("admins", () => {
-  it("the admin reads their own entry; nobody reads anyone else's or the list", async () => {
-    assert.equal((await assertSucceeds(read("admin", `admins/${USERS.admin.uid}`))).val(), true);
-    await assertSucceeds(read("stranger", `admins/${USERS.stranger.uid}`));
+describe("the super admin", () => {
+  it("is the one account named in the rules: nothing in the database makes another", async () => {
+    // An old-style admins entry (or anything else written there) gives nothing.
+    await env.withSecurityRulesDisabled((context) =>
+      set(ref(context.database(), "admins"), { [USERS.stranger.uid]: true, [USERS.owner.uid]: true }),
+    );
+    const add = (who) => () =>
+      save(who, "soc-new", { "societies/soc-new": { name: "Mine", userId: USERS[who].uid, createdAt: 5 } }, {
+        action: "create",
+        entity: "society",
+      });
     await allFail({
-      "someone else's": () => read("stranger", `admins/${USERS.admin.uid}`),
-      "the list": () => read("admin", "admins"),
-      "signed out": () => read("anon", `admins/${USERS.admin.uid}`),
+      "listed under admins": add("stranger"),
+      "a society's owner listed under admins": add("owner"),
+      "make yourself admin": () => write("member", { [`admins/${USERS.member.uid}`]: true }),
+      "the super admin writes admins": () => write("admin", { [`admins/${USERS.editor.uid}`]: true }),
+      "read admins": () => read("stranger", `admins/${USERS.stranger.uid}`),
     });
-  });
-
-  it("only the Firebase console makes admins: the app can't, not even an admin", async () => {
-    await allFail({
-      "make yourself admin": () => write("stranger", { [`admins/${USERS.stranger.uid}`]: true }),
-      "a society's owner": () => write("owner", { [`admins/${USERS.owner.uid}`]: true }),
-      "an admin adds another": () => write("admin", { [`admins/${USERS.owner.uid}`]: true }),
-      "an admin removes themselves": () => write("admin", { [`admins/${USERS.admin.uid}`]: null }),
-    });
+    await assertSucceeds(add("admin")());
   });
 });
 
