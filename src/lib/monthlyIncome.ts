@@ -1,8 +1,9 @@
 /**
- * Income for several months in one go (Add income → "Several months"):
- * one entry per month, dated the same day of each month, with receipt
- * numbers that follow on from the first and the same or a different
- * amount for each month. Every month can be changed before it is saved.
+ * Income in bulk (Add income → "Several months at once" and/or "Several
+ * members at once"): one entry per month and member, dated the same day of
+ * each month, with receipt numbers that follow on from the first and the
+ * same or a different amount for each. Every entry can be changed before
+ * it is saved.
  */
 import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
 
@@ -47,53 +48,85 @@ export function receiptNumberAfter(first: string, n: number): string {
   return `${m[1]}${next.length < m[2].length ? next.padStart(m[2].length, "0") : next}`;
 }
 
-export interface MonthRow {
+/** One entry to add: a month (and a member, when several are chosen). */
+export interface EntryRow {
+  /** "2025-04|memberId" */
+  key: string;
   month: string;
+  /** "" when no member or one member is chosen in the form itself. */
+  memberId: string;
   /** dd/mm/yyyy */
   date: string;
   receiptNumber: string;
   amount: string;
+  chequeNumber: string;
 }
 
-export interface MonthPlanInput {
+export type EntryEdit = { receiptNumber?: string; amount?: string; chequeNumber?: string };
+
+export interface EntryPlanInput {
+  /** The months: one entry each (per member). */
   months: string[];
+  /** Several members: one entry each (per month), in this order; [""] for one. */
+  memberIds: string[];
   /** dd/mm/yyyy: its day is used in every month. */
   date: string;
-  /** The first month's receipt number; the others follow on. */
+  /** The first entry's receipt number; the others follow on. */
   receiptNumber: string;
-  /** The amount for every month, and where "different" starts from. */
+  /** The amount for every entry, and where "different" starts from. */
   amount: string;
   sameAmount: boolean;
-  /** Months changed by hand. */
-  edits: Record<string, { receiptNumber?: string; amount?: string }>;
+  /** The cheque no. for every entry (one member's cheque); "" for several members' own. */
+  chequeNumber: string;
+  /** Entries changed by hand, by key. */
+  edits: Record<string, EntryEdit>;
 }
 
-/** One row per month, with what was changed by hand. */
-export function planMonths(input: MonthPlanInput): MonthRow[] {
+export const entryKey = (month: string, memberId: string) => `${month}|${memberId}`;
+
+/**
+ * One row per month and member, month by month (receipts are written in
+ * date order), members in the order given, with what was changed by hand.
+ */
+export function planEntries(input: EntryPlanInput): EntryRow[] {
   const parsed = parseDDMMYYYY(input.date);
   const day = parsed ? new Date(parsed).getDate() : 1;
-  return input.months.map((month, i) => {
-    const edit = input.edits[month] || {};
-    return {
-      month,
-      date: dayInMonth(month, day),
-      receiptNumber: edit.receiptNumber ?? receiptNumberAfter(input.receiptNumber, i),
-      amount: input.sameAmount ? input.amount : (edit.amount ?? input.amount),
-    };
-  });
+  const memberIds = input.memberIds.length ? input.memberIds : [""];
+  let index = 0;
+  return input.months.flatMap((month) =>
+    memberIds.map((memberId) => {
+      const key = entryKey(month, memberId);
+      const edit = input.edits[key] || {};
+      const row: EntryRow = {
+        key,
+        month,
+        memberId,
+        date: dayInMonth(month, day),
+        receiptNumber: edit.receiptNumber ?? receiptNumberAfter(input.receiptNumber, index),
+        amount: input.sameAmount ? input.amount : (edit.amount ?? input.amount),
+        chequeNumber: edit.chequeNumber ?? input.chequeNumber,
+      };
+      index++;
+      return row;
+    }),
+  );
 }
 
-export const rowAmount = (row: MonthRow) => {
+export const rowAmount = (row: Pick<EntryRow, "amount">) => {
   const n = parseFloat(row.amount);
   return Number.isFinite(n) ? Math.round(n * 100) / 100 : NaN;
 };
 
 /**
- * What is wrong with each month, by month ("" months are fine):
- * an amount, a receipt number missing, a number used already this year
- * (`isUsed`) or twice among the months.
+ * What is wrong with each entry, by key (fine entries aren't listed): an
+ * amount, a receipt number or (paid by cheque) a cheque number missing, a
+ * receipt number used already this year (`isUsed`) or twice here.
  */
-export function rowProblems(rows: MonthRow[], isUsed: (receiptNumber: string) => boolean): Record<string, string> {
+export function rowProblems(
+  rows: EntryRow[],
+  isUsed: (receiptNumber: string) => boolean,
+  options: { needCheque?: boolean } = {},
+): Record<string, string> {
   const problems: Record<string, string> = {};
   const seen = new Map<string, number>();
   rows.forEach((r) => {
@@ -103,10 +136,11 @@ export function rowProblems(rows: MonthRow[], isUsed: (receiptNumber: string) =>
   rows.forEach((r) => {
     const amount = rowAmount(r);
     const key = r.receiptNumber.trim().toLowerCase();
-    if (!(amount > 0)) problems[r.month] = "Enter the amount.";
-    else if (!key) problems[r.month] = "Enter the receipt no.";
-    else if ((seen.get(key) || 0) > 1) problems[r.month] = `Receipt no. ${r.receiptNumber.trim()} is used twice here.`;
-    else if (isUsed(r.receiptNumber)) problems[r.month] = `Receipt no. ${r.receiptNumber.trim()} is already used this year.`;
+    if (!(amount > 0)) problems[r.key] = "Enter the amount.";
+    else if (!key) problems[r.key] = "Enter the receipt no.";
+    else if ((seen.get(key) || 0) > 1) problems[r.key] = `Receipt no. ${r.receiptNumber.trim()} is used twice here.`;
+    else if (isUsed(r.receiptNumber)) problems[r.key] = `Receipt no. ${r.receiptNumber.trim()} is already used this year.`;
+    else if (options.needCheque && !r.chequeNumber.trim()) problems[r.key] = "Enter the cheque no.";
   });
   return problems;
 }

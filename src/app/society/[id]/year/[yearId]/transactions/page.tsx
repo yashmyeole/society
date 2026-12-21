@@ -32,11 +32,12 @@ import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
 import { expenseTypeOptions, incomeTypeOptions } from "@/lib/transactionHeads";
 import { isReceiptNumberUsed, lastReceiptNumber, yearMonths } from "@/lib/reports";
 import {
-  type MonthRow,
+  type EntryEdit,
+  type EntryRow,
   monthKey,
   monthName,
   monthsFrom,
-  planMonths,
+  planEntries,
   rowAmount,
   rowProblems,
 } from "@/lib/monthlyIncome";
@@ -243,16 +244,19 @@ export default function TransactionsPage() {
     chequeNumber: "",
     amount: "",
   });
-  // Add income → "Several months": one entry per month.
-  const blankMonths = {
-    on: false,
+  // Add income in bulk: several months and/or several members, one entry each.
+  const blankBulk = {
+    months: false,
     from: "",
     to: "",
+    members: false,
+    memberIds: [] as string[],
     sameAmount: true,
-    edits: {} as Record<string, { receiptNumber?: string; amount?: string }>,
+    edits: {} as Record<string, EntryEdit>,
   };
-  const [months, setMonths] = useState(blankMonths);
-  const [confirmingMonths, setConfirmingMonths] = useState(false);
+  const [bulk, setBulk] = useState(blankBulk);
+  const [bulkSearch, setBulkSearch] = useState("");
+  const [confirmingBulk, setConfirmingBulk] = useState(false);
   const [expenseForm, setExpenseForm] = useState({
     date: "",
     receiptNumber: "",
@@ -445,7 +449,7 @@ export default function TransactionsPage() {
     if (!incomeForm.incomeType) missingFields.push("Income head");
     if (!incomeForm.paymentMethod) missingFields.push("Payment method");
     if (!incomeForm.amount) missingFields.push("Amount");
-    if (incomeForm.paymentMethod === "cheque" && !incomeForm.chequeNumber) {
+    if (incomeForm.paymentMethod === "cheque" && !incomeForm.chequeNumber && !membersOn) {
       missingFields.push("Cheque no.");
     }
 
@@ -468,8 +472,9 @@ export default function TransactionsPage() {
 
     // Only require member if income type is "Member Contribution A/C" or "Transfer Fee"
     if (
-      incomeForm.incomeType === "Member Contribution A/C" ||
-      incomeForm.incomeType === "Transfer Fee"
+      !membersOn &&
+      (incomeForm.incomeType === "Member Contribution A/C" ||
+      incomeForm.incomeType === "Transfer Fee")
     ) {
       const selectedMember = members.find((m) => m.id === incomeForm.memberId);
       if (!selectedMember) {
@@ -478,18 +483,22 @@ export default function TransactionsPage() {
       }
     }
 
-    // Several months: check every month, then show them all to confirm.
-    if (monthsOn) {
-      if (!monthRows.length) {
-        alert("Please choose the months: “To” can't be before “From”.");
+    // In bulk: check every entry, then show them all to confirm.
+    if (bulkOn) {
+      if (membersOn && !pickedIds.length) {
+        alert("Please tick the members who paid.");
         return;
       }
-      const issue = monthRows.find((r) => monthIssues[r.month]);
+      if (!bulkRows.length) {
+        alert(monthsOn ? "Please choose the months: “To” can't be before “From”." : "Please enter the date.");
+        return;
+      }
+      const issue = bulkRows.find((r) => bulkIssues[r.key]);
       if (issue) {
-        alert(`${monthName(issue.month)}: ${monthIssues[issue.month]}`);
+        alert(`${entryLabel(issue)}: ${bulkIssues[issue.key]}`);
         return;
       }
-      setConfirmingMonths(true);
+      setConfirmingBulk(true);
       return;
     }
 
@@ -626,35 +635,38 @@ export default function TransactionsPage() {
     return true;
   };
 
-  /** Several months, confirmed: one entry per month, all saved together. */
-  const handleAddMonths = async () => {
-    if (!user || !societyId || !yearId || !monthRows.length) return;
+  /** Income in bulk, confirmed: one entry per month and member, all saved together. */
+  const handleAddBulk = async () => {
+    if (!user || !societyId || !yearId || !bulkRows.length) return;
     setSubmitting(true);
     try {
-      const payer = members.find((m) => m.id === incomeForm.memberId);
-      const memberName = payer?.name || incomeForm.incomeType;
       const now = Date.now();
-      const records = monthRows.map((r, i) => ({
-        date: parseDDMMYYYY(r.date) as number,
-        receiptNumber: r.receiptNumber.trim(),
-        memberName,
-        memberId: payer ? payer.id : "",
-        incomeType: incomeForm.incomeType,
-        type: "credit",
-        paymentMethod: incomeForm.paymentMethod,
-        chequeNumber: incomeForm.paymentMethod === "cheque" ? incomeForm.chequeNumber : "",
-        amount: rowAmount(r),
-        transactionType: "income",
-        societyId,
-        yearId,
-        userId: ownerId || user.uid,
-        createdAt: now + i,
-      }));
+      const records = bulkRows.map((r, i) => {
+        const member = memberById(r.memberId || incomeForm.memberId);
+        return {
+          date: parseDDMMYYYY(r.date) as number,
+          receiptNumber: r.receiptNumber.trim(),
+          memberName: member?.name || incomeForm.incomeType,
+          memberId: member ? member.id : "",
+          incomeType: incomeForm.incomeType,
+          type: "credit",
+          paymentMethod: incomeForm.paymentMethod,
+          chequeNumber: incomeForm.paymentMethod === "cheque" ? r.chequeNumber.trim() : "",
+          amount: rowAmount(r),
+          transactionType: "income",
+          societyId,
+          yearId,
+          userId: ownerId || user.uid,
+          createdAt: now + i,
+        };
+      });
       const first = records[0];
       const last = records[records.length - 1];
       const numbers = records.length > 1 ? `${first.receiptNumber}–${last.receiptNumber}` : first.receiptNumber;
       const total = records.reduce((sum, r) => sum + r.amount, 0);
-      // One e-mail with every month's receipt in it.
+      const payers = new Set(records.map((r) => r.memberId)).size;
+      // One member: one e-mail with every month's receipt in it.
+      const payer = membersOn ? undefined : memberById(incomeForm.memberId);
       const mail =
         emailReceipt && payer && isEmail(payer.email)
           ? {
@@ -689,15 +701,24 @@ export default function TransactionsPage() {
       const updates: Record<string, unknown> = {};
       const ids = records.map(() => newKey("transactions"));
       ids.forEach((id, i) => (updates[`transactions/${id}`] = records[i]));
+      const firstMonth = monthName(monthKey(first.date));
+      const lastMonth = monthName(monthKey(last.date));
       await saveChanges(updates, {
         societyId,
         yearId,
         action: "create",
         entity: "transaction",
         entityId: ids[0],
-        summary: `Added ${records.length} receipts (${numbers}) from ${memberName}, ${monthName(monthKey(first.date))} to ${monthName(monthKey(last.date))}: ${formatMoney(total)}`,
+        summary: `Added ${records.length} receipts (${numbers}) from ${
+          payers > 1 ? `${payers} members` : first.memberName
+        }, ${firstMonth === lastMonth ? firstMonth : `${firstMonth} to ${lastMonth}`}: ${formatMoney(total)}`,
         after: {
-          receipts: records.map((r) => ({ receiptNumber: r.receiptNumber, date: formatDate(r.date), amount: r.amount })),
+          receipts: records.map((r) => ({
+            receiptNumber: r.receiptNumber,
+            member: r.memberName,
+            date: formatDate(r.date),
+            amount: r.amount,
+          })),
         },
       });
       setIncomeForm({
@@ -717,7 +738,7 @@ export default function TransactionsPage() {
       }
       fetchData();
     } catch (error) {
-      console.error("Error adding income for several months:", error);
+      console.error("Error adding income in bulk:", error);
       alert(saveErrorMessage(error));
     } finally {
       setSubmitting(false);
@@ -845,38 +866,67 @@ export default function TransactionsPage() {
 
   // Several months of income: the year's months, one row each, what's wrong.
   const fyMonths = useMemo(() => yearMonths(year?.year).map(monthKey), [year?.year]);
-  const monthsOn = months.on && incomeForm.type === "credit";
-  const monthRows: MonthRow[] = useMemo(
-    () =>
-      monthsOn
-        ? planMonths({
-            months: monthsFrom(months.from, months.to, fyMonths),
-            date: incomeForm.date,
-            receiptNumber: incomeForm.receiptNumber,
-            amount: incomeForm.amount,
-            sameAmount: months.sameAmount,
-            edits: months.edits,
-          })
-        : [],
-    [monthsOn, months, fyMonths, incomeForm.date, incomeForm.receiptNumber, incomeForm.amount],
+  const monthsOn = bulk.months && incomeForm.type === "credit";
+  const membersOn = bulk.members && incomeForm.type === "credit";
+  const bulkOn = monthsOn || membersOn;
+  // Several members by cheque: each brings their own cheque.
+  const bulkCheque = membersOn && incomeForm.paymentMethod === "cheque";
+  const memberById = (id: string) => (id ? members.find((m) => m.id === id) : undefined);
+  const pickedIds = useMemo(
+    () => members.filter((m) => bulk.memberIds.includes(m.id)).map((m) => m.id),
+    [members, bulk.memberIds],
   );
-  const monthIssues = useMemo(
-    () => rowProblems(monthRows, (n) => isReceiptNumberUsed(transactions, n)),
-    [monthRows, transactions],
+  const bulkRows: EntryRow[] = useMemo(() => {
+    if (!bulkOn) return [];
+    const date = parseDDMMYYYY(incomeForm.date);
+    const entryMonths = monthsOn
+      ? monthsFrom(bulk.from, bulk.to, fyMonths)
+      : date !== null
+        ? [monthKey(date)]
+        : [];
+    return planEntries({
+      months: entryMonths,
+      memberIds: membersOn ? pickedIds : [""],
+      date: incomeForm.date,
+      receiptNumber: incomeForm.receiptNumber,
+      amount: incomeForm.amount,
+      sameAmount: bulk.sameAmount,
+      chequeNumber: membersOn ? "" : incomeForm.chequeNumber,
+      edits: bulk.edits,
+    });
+  }, [bulkOn, monthsOn, membersOn, bulk, pickedIds, fyMonths, incomeForm.date, incomeForm.receiptNumber, incomeForm.amount, incomeForm.chequeNumber]);
+  const bulkIssues = useMemo(
+    () => rowProblems(bulkRows, (n) => isReceiptNumberUsed(transactions, n), { needCheque: bulkCheque }),
+    [bulkRows, transactions, bulkCheque],
   );
-  const monthsTotal = monthRows.reduce((sum, r) => sum + (rowAmount(r) > 0 ? rowAmount(r) : 0), 0);
+  const bulkTotal = bulkRows.reduce((sum, r) => sum + (rowAmount(r) > 0 ? rowAmount(r) : 0), 0);
+  const entryLabel = (r: EntryRow) =>
+    [monthsOn ? monthName(r.month) : "", memberById(r.memberId)?.name || ""].filter(Boolean).join(", ") || "This entry";
   const startMonths = () => {
     const d = parseDDMMYYYY(incomeForm.date);
     const from = d !== null && fyMonths.includes(monthKey(d)) ? monthKey(d) : fyMonths[0] || "";
     const i = Math.max(fyMonths.indexOf(from), 0);
-    setMonths({ ...blankMonths, on: true, from, to: fyMonths[Math.min(i + 2, fyMonths.length - 1)] || from });
+    setBulk((prev) => ({ ...prev, months: true, edits: {}, from, to: fyMonths[Math.min(i + 2, fyMonths.length - 1)] || from }));
   };
-  const editMonth = (month: string, change: { receiptNumber?: string; amount?: string }) =>
-    setMonths((prev) => ({ ...prev, edits: { ...prev.edits, [month]: { ...prev.edits[month], ...change } } }));
+  const startMembers = () =>
+    setBulk((prev) => ({
+      ...prev,
+      members: true,
+      edits: {},
+      memberIds: prev.memberIds.length ? prev.memberIds : incomeForm.memberId ? [incomeForm.memberId] : [],
+    }));
+  const toggleMember = (id: string) =>
+    setBulk((prev) => ({
+      ...prev,
+      memberIds: prev.memberIds.includes(id) ? prev.memberIds.filter((x) => x !== id) : [...prev.memberIds, id],
+    }));
+  const editEntry = (key: string, change: EntryEdit) =>
+    setBulk((prev) => ({ ...prev, edits: { ...prev.edits, [key]: { ...prev.edits[key], ...change } } }));
   const closeIncome = () => {
     setIsIncomeModalOpen(false);
-    setConfirmingMonths(false);
-    setMonths(blankMonths);
+    setConfirmingBulk(false);
+    setBulk(blankBulk);
+    setBulkSearch("");
   };
   const incomeReceiptTaken =
     incomeForm.type !== "debit" &&
@@ -1657,68 +1707,82 @@ export default function TransactionsPage() {
       <Modal
         isOpen={isIncomeModalOpen}
         onClose={closeIncome}
-        size={monthsOn ? "lg" : "md"}
-        title={confirmingMonths ? "Check before adding" : "Add income"}
+        size={bulkOn ? "lg" : "md"}
+        title={confirmingBulk ? "Check before adding" : "Add income"}
         description={
-          confirmingMonths
-            ? "One entry for each month. Nothing is saved until you confirm."
+          confirmingBulk
+            ? "Each line is one entry. Nothing is saved until you confirm."
             : "Money received, for example maintenance paid by a member."
         }
       >
-        {confirmingMonths ? (
+        {confirmingBulk ? (
           <div className="space-y-4">
             <p className="text-sm text-slate-700">
-              {monthRows.length} entries of <span className="font-medium">{incomeForm.incomeType}</span> from{" "}
-              <span className="font-medium">
-                {members.find((m) => m.id === incomeForm.memberId)?.name || incomeForm.incomeType}
-              </span>
+              {bulkRows.length} entries of <span className="font-medium">{incomeForm.incomeType}</span>
+              {membersOn ? (
+                <> from {new Set(bulkRows.map((r) => r.memberId)).size} members</>
+              ) : (
+                <>
+                  {" "}
+                  from <span className="font-medium">{memberById(incomeForm.memberId)?.name || incomeForm.incomeType}</span>
+                </>
+              )}
               , paid by {PAYMENT_METHOD_LABELS[incomeForm.paymentMethod] || incomeForm.paymentMethod}
-              {incomeForm.paymentMethod === "cheque" && incomeForm.chequeNumber
+              {!membersOn && incomeForm.paymentMethod === "cheque" && incomeForm.chequeNumber
                 ? ` no. ${incomeForm.chequeNumber}`
                 : ""}
               :
             </p>
-            <div className="overflow-x-auto rounded-lg border border-slate-200">
+            <div className="max-h-[50vh] overflow-auto rounded-lg border border-slate-200">
               <table className="w-full text-sm">
-                <thead className="bg-slate-50 text-left text-xs text-slate-500">
+                <thead className="sticky top-0 bg-slate-50 text-left text-xs text-slate-500">
                   <tr>
-                    <th className="px-3 py-2 font-medium">Month</th>
+                    {membersOn && <th className="px-3 py-2 font-medium">Member</th>}
                     <th className="px-3 py-2 font-medium">Date</th>
                     <th className="px-3 py-2 font-medium">Receipt no.</th>
+                    {bulkCheque && <th className="px-3 py-2 font-medium">Cheque no.</th>}
                     <th className="px-3 py-2 text-right font-medium">Amount</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {monthRows.map((r) => (
-                    <tr key={r.month}>
-                      <td className="px-3 py-2">{monthName(r.month)}</td>
+                  {bulkRows.map((r) => (
+                    <tr key={r.key}>
+                      {membersOn && (
+                        <td className="px-3 py-2">
+                          {(() => {
+                            const m = memberById(r.memberId);
+                            return m ? formatMemberLabel(m) : "";
+                          })()}
+                        </td>
+                      )}
                       <td className="px-3 py-2 tabular">{r.date}</td>
                       <td className="px-3 py-2">{r.receiptNumber.trim()}</td>
+                      {bulkCheque && <td className="px-3 py-2">{r.chequeNumber.trim()}</td>}
                       <td className="tabular px-3 py-2 text-right">{formatMoney(rowAmount(r))}</td>
                     </tr>
                   ))}
                 </tbody>
                 <tfoot>
                   <tr className="border-t border-slate-200 font-semibold">
-                    <td className="px-3 py-2" colSpan={3}>
-                      Total for {monthRows.length} months
+                    <td className="px-3 py-2" colSpan={2 + (membersOn ? 1 : 0) + (bulkCheque ? 1 : 0)}>
+                      Total of {bulkRows.length} entries
                     </td>
-                    <td className="tabular px-3 py-2 text-right">{formatMoney(monthsTotal)}</td>
+                    <td className="tabular px-3 py-2 text-right">{formatMoney(bulkTotal)}</td>
                   </tr>
                 </tfoot>
               </table>
             </div>
-            {emailReceipt && incomePayer && isEmail(incomePayer.email) && (
+            {!membersOn && emailReceipt && incomePayer && isEmail(incomePayer.email) && (
               <p className="text-xs text-slate-500">
                 Your e-mail app then opens with every month&apos;s receipt for {incomePayer.email}; press Send there.
               </p>
             )}
             <div className={footerClass}>
-              <button type="button" onClick={() => setConfirmingMonths(false)} className="btn btn-secondary">
+              <button type="button" onClick={() => setConfirmingBulk(false)} className="btn btn-secondary">
                 Back
               </button>
-              <button type="button" onClick={handleAddMonths} disabled={submitting} className="btn btn-primary">
-                {submitting ? "Saving…" : `Add ${monthRows.length} entries`}
+              <button type="button" onClick={handleAddBulk} disabled={submitting} className="btn btn-primary">
+                {submitting ? "Saving…" : `Add ${bulkRows.length} entries`}
               </button>
             </div>
           </div>
@@ -1735,7 +1799,7 @@ export default function TransactionsPage() {
               />
             </Field>
             <Field
-              label={monthsOn ? "First receipt no." : "Receipt no."}
+              label={bulkOn ? "First receipt no." : "Receipt no."}
               htmlFor="income-receipt"
               required
               error={
@@ -1794,22 +1858,93 @@ export default function TransactionsPage() {
           </Field>
 
           <Field
-            label="Paid by (member)"
-            required={incomeMemberRequired}
-            hint={incomeMemberRequired ? undefined : "Optional for this head."}
+            label={membersOn ? "Paid by (members)" : "Paid by (member)"}
+            required={incomeMemberRequired || membersOn}
+            hint={
+              membersOn
+                ? "Everyone ticked gets an entry with the same details and their own receipt no."
+                : incomeMemberRequired
+                  ? undefined
+                  : "Optional for this head."
+            }
           >
-            <SearchableSelect
-              value={incomeForm.memberId}
-              onChange={(value) =>
-                setIncomeForm({ ...incomeForm, memberId: value })
-              }
-              options={memberOptions}
-              placeholder="Select a member"
-              searchPlaceholder="Search members..."
-              emptyText="No members found"
-            />
+            {incomeForm.type === "credit" && members.length > 1 && (
+              <div className="mb-2 flex flex-wrap gap-x-6 gap-y-1 text-sm">
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input
+                    type="radio"
+                    name="income-members"
+                    checked={!bulk.members}
+                    onChange={() => setBulk((prev) => ({ ...prev, members: false, edits: {} }))}
+                  />
+                  One member
+                </label>
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input type="radio" name="income-members" checked={bulk.members} onChange={startMembers} />
+                  Several members at once
+                </label>
+              </div>
+            )}
+            {membersOn ? (
+              <div className="rounded-lg border border-slate-200">
+                <div className="flex flex-wrap items-center gap-2 border-b border-slate-100 p-2">
+                  <input
+                    type="search"
+                    className="input h-9 min-w-0 flex-1"
+                    placeholder="Search by name, wing or flat no."
+                    aria-label="Search members"
+                    value={bulkSearch}
+                    onChange={(e) => setBulkSearch(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="link text-sm"
+                    onClick={() =>
+                      setBulk((prev) => ({ ...prev, memberIds: members.filter((m) => !m.exitDate).map((m) => m.id) }))
+                    }
+                  >
+                    Select all
+                  </button>
+                  {pickedIds.length > 0 && (
+                    <button type="button" className="link text-sm" onClick={() => setBulk((prev) => ({ ...prev, memberIds: [] }))}>
+                      Clear
+                    </button>
+                  )}
+                </div>
+                <div className="max-h-56 overflow-y-auto p-1">
+                  {members
+                    .filter((m) => formatMemberLabel(m).toLowerCase().includes(bulkSearch.trim().toLowerCase()))
+                    .map((m) => (
+                      <label
+                        key={m.id}
+                        className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-sm hover:bg-slate-50"
+                      >
+                        <input type="checkbox" checked={bulk.memberIds.includes(m.id)} onChange={() => toggleMember(m.id)} />
+                        <span className="text-slate-900">{formatMemberLabel(m)}</span>
+                        {m.exitDate ? (
+                          <span className="text-xs text-slate-400">left {formatDate(m.exitDate)}</span>
+                        ) : null}
+                      </label>
+                    ))}
+                </div>
+                <div className="border-t border-slate-100 px-3 py-2 text-xs text-slate-600">
+                  {pickedIds.length} member{pickedIds.length === 1 ? "" : "s"} ticked
+                </div>
+              </div>
+            ) : (
+              <SearchableSelect
+                value={incomeForm.memberId}
+                onChange={(value) =>
+                  setIncomeForm({ ...incomeForm, memberId: value })
+                }
+                options={memberOptions}
+                placeholder="Select a member"
+                searchPlaceholder="Search members..."
+                emptyText="No members found"
+              />
+            )}
           </Field>
-          {incomeMemberHint && <Alert tone="warning">{incomeMemberHint}</Alert>}
+          {!membersOn && incomeMemberHint && <Alert tone="warning">{incomeMemberHint}</Alert>}
 
           <div className="grid gap-4 sm:grid-cols-2">
             <Field label="Payment method" required>
@@ -1827,7 +1962,7 @@ export default function TransactionsPage() {
                 emptyText="No payment methods found"
               />
             </Field>
-            {incomeForm.paymentMethod === "cheque" && (
+            {incomeForm.paymentMethod === "cheque" && !membersOn && (
               <Field label="Cheque no." htmlFor="income-cheque" required>
                 <input
                   id="income-cheque"
@@ -1848,7 +1983,15 @@ export default function TransactionsPage() {
 
           <div className="grid gap-4 sm:grid-cols-2">
             <Field
-              label={monthsOn ? "Amount for each month (₹)" : "Amount (₹)"}
+              label={
+                membersOn && monthsOn
+                  ? "Amount per member, each month (₹)"
+                  : membersOn
+                    ? "Amount for each member (₹)"
+                    : monthsOn
+                      ? "Amount for each month (₹)"
+                      : "Amount (₹)"
+              }
               htmlFor="income-amount"
               required
             >
@@ -1892,143 +2035,186 @@ export default function TransactionsPage() {
               <legend className="px-1 text-sm font-medium text-slate-900">Months</legend>
               <div className="flex flex-wrap gap-x-6 gap-y-2 text-sm">
                 <label className="flex cursor-pointer items-center gap-2">
-                  <input type="radio" name="income-months" checked={!months.on} onChange={() => setMonths(blankMonths)} />
-                  One entry
+                  <input
+                    type="radio"
+                    name="income-months"
+                    checked={!bulk.months}
+                    onChange={() => setBulk((prev) => ({ ...prev, months: false, edits: {} }))}
+                  />
+                  One month (the date above)
                 </label>
                 <label className="flex cursor-pointer items-center gap-2">
-                  <input type="radio" name="income-months" checked={months.on} onChange={startMonths} />
+                  <input type="radio" name="income-months" checked={bulk.months} onChange={startMonths} />
                   Several months at once
                 </label>
               </div>
-              {months.on && (
-                <div className="mt-3 space-y-3">
-                  <div className="grid grid-cols-2 gap-3">
-                    <Field label="From" htmlFor="months-from">
-                      <select
-                        id="months-from"
-                        className="input"
-                        value={months.from}
-                        onChange={(e) => {
-                          const from = e.target.value;
-                          setMonths((prev) => ({
-                            ...prev,
-                            from,
-                            to: fyMonths.indexOf(prev.to) < fyMonths.indexOf(from) ? from : prev.to,
-                          }));
-                        }}
-                      >
-                        {fyMonths.map((m) => (
+              {bulk.months && (
+                <div className="mt-3 grid grid-cols-2 gap-3">
+                  <Field label="From" htmlFor="months-from">
+                    <select
+                      id="months-from"
+                      className="input"
+                      value={bulk.from}
+                      onChange={(e) => {
+                        const from = e.target.value;
+                        setBulk((prev) => ({
+                          ...prev,
+                          from,
+                          to: fyMonths.indexOf(prev.to) < fyMonths.indexOf(from) ? from : prev.to,
+                        }));
+                      }}
+                    >
+                      {fyMonths.map((m) => (
+                        <option key={m} value={m}>
+                          {monthName(m)}
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                  <Field label="To" htmlFor="months-to">
+                    <select
+                      id="months-to"
+                      className="input"
+                      value={bulk.to}
+                      onChange={(e) => setBulk((prev) => ({ ...prev, to: e.target.value }))}
+                    >
+                      {fyMonths
+                        .filter((m) => fyMonths.indexOf(m) >= fyMonths.indexOf(bulk.from))
+                        .map((m) => (
                           <option key={m} value={m}>
                             {monthName(m)}
                           </option>
                         ))}
-                      </select>
-                    </Field>
-                    <Field label="To" htmlFor="months-to">
-                      <select
-                        id="months-to"
-                        className="input"
-                        value={months.to}
-                        onChange={(e) => setMonths((prev) => ({ ...prev, to: e.target.value }))}
-                      >
-                        {fyMonths
-                          .filter((m) => fyMonths.indexOf(m) >= fyMonths.indexOf(months.from))
-                          .map((m) => (
-                            <option key={m} value={m}>
-                              {monthName(m)}
-                            </option>
-                          ))}
-                      </select>
-                    </Field>
-                  </div>
-                  <div className="flex flex-wrap gap-x-6 gap-y-2 text-sm">
-                    <label className="flex cursor-pointer items-center gap-2">
-                      <input
-                        type="radio"
-                        name="income-amounts"
-                        checked={months.sameAmount}
-                        onChange={() => setMonths((prev) => ({ ...prev, sameAmount: true }))}
-                      />
-                      Same amount every month
-                    </label>
-                    <label className="flex cursor-pointer items-center gap-2">
-                      <input
-                        type="radio"
-                        name="income-amounts"
-                        checked={!months.sameAmount}
-                        onChange={() => setMonths((prev) => ({ ...prev, sameAmount: false }))}
-                      />
-                      Different amount each month
-                    </label>
-                  </div>
-                  {monthRows.length > 0 && (
-                    <div className="overflow-x-auto rounded-lg border border-slate-200">
-                      <table className="w-full text-sm">
-                        <thead className="bg-slate-50 text-left text-xs text-slate-500">
-                          <tr>
-                            <th className="px-3 py-2 font-medium">Month</th>
-                            <th className="px-3 py-2 font-medium">Receipt no.</th>
-                            <th className="px-3 py-2 text-right font-medium">Amount (₹)</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100">
-                          {monthRows.map((r) => (
-                            <tr key={r.month} className="align-top">
-                              <td className="px-3 py-2">
-                                <div className="font-medium text-slate-900">{monthName(r.month)}</div>
-                                <div className="tabular text-xs text-slate-500">{r.date}</div>
-                                {monthIssues[r.month] && (
-                                  <div className="mt-1 text-xs text-red-700">{monthIssues[r.month]}</div>
-                                )}
-                              </td>
-                              <td className="px-3 py-2">
-                                <input
-                                  type="text"
-                                  className="input w-28"
-                                  aria-label={`Receipt no. for ${monthName(r.month)}`}
-                                  value={r.receiptNumber}
-                                  onChange={(e) => editMonth(r.month, { receiptNumber: e.target.value })}
-                                />
-                              </td>
-                              <td className="px-3 py-2 text-right">
-                                {months.sameAmount ? (
-                                  <span className="tabular">{rowAmount(r) > 0 ? formatMoney(rowAmount(r)) : "–"}</span>
-                                ) : (
-                                  <input
-                                    type="number"
-                                    inputMode="decimal"
-                                    step="0.01"
-                                    className="input w-32 text-right"
-                                    aria-label={`Amount for ${monthName(r.month)}`}
-                                    value={r.amount}
-                                    onChange={(e) => editMonth(r.month, { amount: e.target.value })}
-                                  />
-                                )}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                        <tfoot>
-                          <tr className="border-t border-slate-200 font-semibold">
-                            <td className="px-3 py-2" colSpan={2}>
-                              Total for {monthRows.length} month{monthRows.length === 1 ? "" : "s"}
-                            </td>
-                            <td className="tabular px-3 py-2 text-right">{formatMoney(monthsTotal)}</td>
-                          </tr>
-                        </tfoot>
-                      </table>
-                    </div>
-                  )}
-                  <p className="text-xs text-slate-500">
-                    Each month gets its own entry, dated the same day of that month as the date above, and the
-                    receipt numbers after the first. Change any of them in the table.
-                  </p>
+                    </select>
+                  </Field>
                 </div>
               )}
             </fieldset>
           )}
 
+          {bulkOn && (
+            <div className="space-y-3">
+              <div className="flex flex-wrap gap-x-6 gap-y-2 text-sm">
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input
+                    type="radio"
+                    name="income-amounts"
+                    checked={bulk.sameAmount}
+                    onChange={() => setBulk((prev) => ({ ...prev, sameAmount: true }))}
+                  />
+                  Same amount for every entry
+                </label>
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input
+                    type="radio"
+                    name="income-amounts"
+                    checked={!bulk.sameAmount}
+                    onChange={() => setBulk((prev) => ({ ...prev, sameAmount: false }))}
+                  />
+                  {membersOn ? "Different amounts" : "Different amount each month"}
+                </label>
+              </div>
+              {bulkRows.length > 0 ? (
+                <div className="max-h-80 overflow-auto rounded-lg border border-slate-200">
+                  <table className="w-full text-sm">
+                    <thead className="sticky top-0 z-10 bg-slate-50 text-left text-xs text-slate-500">
+                      <tr>
+                        <th className="px-3 py-2 font-medium">{membersOn ? "Member" : "Month"}</th>
+                        <th className="px-3 py-2 font-medium">Receipt no.</th>
+                        {bulkCheque && <th className="px-3 py-2 font-medium">Cheque no.</th>}
+                        <th className="px-3 py-2 text-right font-medium">Amount (₹)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {bulkRows.map((r) => (
+                        <tr key={r.key} className="align-top">
+                          <td className="px-3 py-2">
+                            <div className="font-medium text-slate-900">
+                              {membersOn
+                                ? (() => {
+                                    const m = memberById(r.memberId);
+                                    return m ? formatMemberLabel(m) : "";
+                                  })()
+                                : monthName(r.month)}
+                            </div>
+                            <div className="tabular text-xs text-slate-500">
+                              {membersOn && monthsOn ? `${monthName(r.month)} · ` : ""}
+                              {r.date}
+                            </div>
+                            {bulkIssues[r.key] && <div className="mt-1 text-xs text-red-700">{bulkIssues[r.key]}</div>}
+                          </td>
+                          <td className="px-3 py-2">
+                            <input
+                              type="text"
+                              className="input w-28"
+                              aria-label={`Receipt no. for ${entryLabel(r)}`}
+                              value={r.receiptNumber}
+                              onChange={(e) => editEntry(r.key, { receiptNumber: e.target.value })}
+                            />
+                          </td>
+                          {bulkCheque && (
+                            <td className="px-3 py-2">
+                              <input
+                                type="text"
+                                className="input w-28"
+                                aria-label={`Cheque no. for ${entryLabel(r)}`}
+                                value={r.chequeNumber}
+                                onChange={(e) => editEntry(r.key, { chequeNumber: e.target.value })}
+                              />
+                            </td>
+                          )}
+                          <td className="px-3 py-2 text-right">
+                            {bulk.sameAmount ? (
+                              <span className="tabular">{rowAmount(r) > 0 ? formatMoney(rowAmount(r)) : "–"}</span>
+                            ) : (
+                              <input
+                                type="number"
+                                inputMode="decimal"
+                                step="0.01"
+                                className="input w-32 text-right"
+                                aria-label={`Amount for ${entryLabel(r)}`}
+                                value={r.amount}
+                                onChange={(e) => editEntry(r.key, { amount: e.target.value })}
+                              />
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                    <tfoot>
+                      <tr className="border-t border-slate-200 font-semibold">
+                        <td className="px-3 py-2" colSpan={bulkCheque ? 3 : 2}>
+                          Total of {bulkRows.length} entr{bulkRows.length === 1 ? "y" : "ies"}
+                        </td>
+                        <td className="tabular px-3 py-2 text-right">{formatMoney(bulkTotal)}</td>
+                      </tr>
+                    </tfoot>
+                  </table>
+                </div>
+              ) : (
+                <p className="rounded-lg border border-dashed border-slate-300 p-3 text-sm text-slate-500">
+                  {membersOn && !pickedIds.length
+                    ? "Tick the members who paid to see their entries."
+                    : "Enter the date above to see the entries."}
+                </p>
+              )}
+              <p className="text-xs text-slate-500">
+                {monthsOn
+                  ? "Each month gets its own entry, dated the same day of that month as the date above. "
+                  : ""}
+                Receipt numbers follow on from the first; change any of them in the table.
+                {bulkCheque ? " Enter each member's cheque no." : ""}
+              </p>
+            </div>
+          )}
+
+          {membersOn && (
+            <p className="text-xs text-slate-500">
+              Receipts for several members aren&apos;t e-mailed from here; send any of them from its receipt in the list.
+            </p>
+          )}
           {incomeForm.type === "credit" &&
+            !membersOn &&
             incomePayer &&
             (isEmail(incomePayer.email) ? (
               <label className="flex cursor-pointer items-start gap-3 rounded-lg border border-slate-200 p-3">
@@ -2071,8 +2257,8 @@ export default function TransactionsPage() {
             >
               {submitting
                 ? "Saving…"
-                : monthsOn
-                  ? `Next: check ${monthRows.length} month${monthRows.length === 1 ? "" : "s"}`
+                : bulkOn
+                  ? `Next: check ${bulkRows.length} entr${bulkRows.length === 1 ? "y" : "ies"}`
                   : "Add income"}
             </button>
           </div>
