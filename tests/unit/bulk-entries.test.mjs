@@ -158,6 +158,25 @@ describe("several months of an expense", () => {
     assert.deepEqual(Object.keys(rowProblems(rows, () => false, { needNumber: false })), ["2025-04|", "2025-06|"]);
   });
 
+  it("months paid together are all dated the day they were paid", () => {
+    const rows = planEntries({
+      months: ["2025-04", "2025-05", "2025-06"],
+      memberIds: [""],
+      date: "10/06/2025",
+      oneDate: true,
+      receiptNumber: "",
+      amount: "2000",
+      sameAmount: true,
+      chequeNumber: "100500",
+      edits: {},
+    });
+    assert.deepEqual(rows.map((r) => [r.month, r.date, r.chequeNumber]), [
+      ["2025-04", "10/06/2025", "100500"],
+      ["2025-05", "10/06/2025", "100500"],
+      ["2025-06", "10/06/2025", "100500"],
+    ]);
+  });
+
   it("adds the month to each entry's notes", () => {
     assert.equal(notesForMonth(" Watchman salary ", "2025-05"), "Watchman salary – May 2025");
     assert.equal(notesForMonth("", "2026-01"), "Jan 2026");

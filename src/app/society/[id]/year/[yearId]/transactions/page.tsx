@@ -260,7 +260,15 @@ export default function TransactionsPage() {
   const [bulkSearch, setBulkSearch] = useState("");
   const [confirmingBulk, setConfirmingBulk] = useState(false);
   // Add expense → "Several months at once": one payee and head, one entry a month.
-  const blankExpenseBulk = { months: false, from: "", to: "", sameAmount: true, edits: {} as Record<string, EntryEdit> };
+  const blankExpenseBulk = {
+    months: false,
+    from: "",
+    to: "",
+    /** Paid together on the date above, rather than on the same day each month. */
+    oneDate: false,
+    sameAmount: true,
+    edits: {} as Record<string, EntryEdit>,
+  };
   const [expenseBulk, setExpenseBulk] = useState(blankExpenseBulk);
   const [confirmingExpense, setConfirmingExpense] = useState(false);
   const [expenseForm, setExpenseForm] = useState({
@@ -1040,6 +1048,7 @@ export default function TransactionsPage() {
             months: monthsFrom(expenseBulk.from, expenseBulk.to, fyMonths),
             memberIds: [""],
             date: expenseForm.date,
+            oneDate: expenseBulk.oneDate,
             receiptNumber: expenseForm.receiptNumber,
             amount: expenseForm.amount,
             sameAmount: expenseBulk.sameAmount,
@@ -2796,6 +2805,26 @@ export default function TransactionsPage() {
                     <label className="flex cursor-pointer items-center gap-2">
                       <input
                         type="radio"
+                        name="expense-dates"
+                        checked={!expenseBulk.oneDate}
+                        onChange={() => setExpenseBulk((prev) => ({ ...prev, oneDate: false }))}
+                      />
+                      Paid every month (same day each month)
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-2">
+                      <input
+                        type="radio"
+                        name="expense-dates"
+                        checked={expenseBulk.oneDate}
+                        onChange={() => setExpenseBulk((prev) => ({ ...prev, oneDate: true }))}
+                      />
+                      Paid together on the date above
+                    </label>
+                  </div>
+                  <div className="flex flex-wrap gap-x-6 gap-y-2 text-sm">
+                    <label className="flex cursor-pointer items-center gap-2">
+                      <input
+                        type="radio"
                         name="expense-amounts"
                         checked={expenseBulk.sameAmount}
                         onChange={() => setExpenseBulk((prev) => ({ ...prev, sameAmount: true }))}
@@ -2937,8 +2966,11 @@ export default function TransactionsPage() {
                     </div>
                   )}
                   <p className="text-xs text-slate-500">
-                    Each month gets its own entry, dated the same day of that month as the date above
-                    {expenseForm.receiptNumber.trim() ? ", with voucher numbers following on from the first" : ""}.
+                    Each month gets its own entry,{" "}
+                    {expenseBulk.oneDate
+                      ? "all dated the date above, with the month each is for in its notes"
+                      : "dated the same day of that month as the date above"}
+                    {expenseForm.receiptNumber.trim() ? ", and voucher numbers following on from the first" : ""}.
                     Change any of them in the table.
                     {expenseWithTds
                       ? " TDS starts in the month the year's payments to this payee cross the limit, and covers the earlier months then."

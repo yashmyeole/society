@@ -74,6 +74,11 @@ export interface EntryPlanInput {
   memberIds: string[];
   /** dd/mm/yyyy: its day is used in every month. */
   date: string;
+  /**
+   * Paid together: every entry is dated `date` itself (the month it is for
+   * goes in its notes), not the same day of its own month.
+   */
+  oneDate?: boolean;
   /** The first entry's receipt number; the others follow on. */
   receiptNumber: string;
   /** The amount for every entry, and where "different" starts from. */
@@ -105,7 +110,7 @@ export function planEntries(input: EntryPlanInput): EntryRow[] {
         key,
         month,
         memberId,
-        date: dayInMonth(month, day),
+        date: input.oneDate && parsed ? formatDate(new Date(parsed)) : dayInMonth(month, day),
         receiptNumber: skipped ? "" : (edit.receiptNumber ?? receiptNumberAfter(input.receiptNumber, index)),
         amount: input.sameAmount ? input.amount : (edit.amount ?? input.amount),
         chequeNumber: edit.chequeNumber ?? input.chequeNumber,
