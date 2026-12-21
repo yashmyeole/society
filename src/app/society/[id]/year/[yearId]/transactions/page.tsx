@@ -30,7 +30,16 @@ import {
 import { formatMoney } from "@/lib/format";
 import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
 import { expenseTypeOptions, incomeTypeOptions } from "@/lib/transactionHeads";
-import { isReceiptNumberUsed, lastReceiptNumber } from "@/lib/reports";
+import { isReceiptNumberUsed, lastReceiptNumber, yearMonths } from "@/lib/reports";
+import {
+  type MonthRow,
+  monthKey,
+  monthName,
+  monthsFrom,
+  planMonths,
+  rowAmount,
+  rowProblems,
+} from "@/lib/monthlyIncome";
 import {
   formatMemberLocation,
   formatMemberOptionLabel,
@@ -38,7 +47,7 @@ import {
   orderMembersByFlat,
 } from "@/lib/memberDues";
 import { isEmail, mailtoLink } from "@/lib/send";
-import { receiptMessage, receiptSubject } from "@/lib/receiptMessage";
+import { PAYMENT_METHOD_LABELS, receiptMessage, receiptSubject } from "@/lib/receiptMessage";
 
 interface Member {
   id: string;
@@ -234,6 +243,16 @@ export default function TransactionsPage() {
     chequeNumber: "",
     amount: "",
   });
+  // Add income → "Several months": one entry per month.
+  const blankMonths = {
+    on: false,
+    from: "",
+    to: "",
+    sameAmount: true,
+    edits: {} as Record<string, { receiptNumber?: string; amount?: string }>,
+  };
+  const [months, setMonths] = useState(blankMonths);
+  const [confirmingMonths, setConfirmingMonths] = useState(false);
   const [expenseForm, setExpenseForm] = useState({
     date: "",
     receiptNumber: "",
@@ -459,6 +478,21 @@ export default function TransactionsPage() {
       }
     }
 
+    // Several months: check every month, then show them all to confirm.
+    if (monthsOn) {
+      if (!monthRows.length) {
+        alert("Please choose the months: “To” can't be before “From”.");
+        return;
+      }
+      const issue = monthRows.find((r) => monthIssues[r.month]);
+      if (issue) {
+        alert(`${monthName(issue.month)}: ${monthIssues[issue.month]}`);
+        return;
+      }
+      setConfirmingMonths(true);
+      return;
+    }
+
     setSubmitting(true);
     try {
       const id = newKey("transactions");
@@ -592,6 +626,104 @@ export default function TransactionsPage() {
     return true;
   };
 
+  /** Several months, confirmed: one entry per month, all saved together. */
+  const handleAddMonths = async () => {
+    if (!user || !societyId || !yearId || !monthRows.length) return;
+    setSubmitting(true);
+    try {
+      const payer = members.find((m) => m.id === incomeForm.memberId);
+      const memberName = payer?.name || incomeForm.incomeType;
+      const now = Date.now();
+      const records = monthRows.map((r, i) => ({
+        date: parseDDMMYYYY(r.date) as number,
+        receiptNumber: r.receiptNumber.trim(),
+        memberName,
+        memberId: payer ? payer.id : "",
+        incomeType: incomeForm.incomeType,
+        type: "credit",
+        paymentMethod: incomeForm.paymentMethod,
+        chequeNumber: incomeForm.paymentMethod === "cheque" ? incomeForm.chequeNumber : "",
+        amount: rowAmount(r),
+        transactionType: "income",
+        societyId,
+        yearId,
+        userId: ownerId || user.uid,
+        createdAt: now + i,
+      }));
+      const first = records[0];
+      const last = records[records.length - 1];
+      const numbers = records.length > 1 ? `${first.receiptNumber}–${last.receiptNumber}` : first.receiptNumber;
+      const total = records.reduce((sum, r) => sum + r.amount, 0);
+      // One e-mail with every month's receipt in it.
+      const mail =
+        emailReceipt && payer && isEmail(payer.email)
+          ? {
+              email: (payer.email || "").trim(),
+              href: mailtoLink(
+                (payer.email || "").trim(),
+                receiptSubject(society?.name, numbers),
+                records
+                  .map((r) =>
+                    receiptMessage({
+                      societyName: society?.name,
+                      signatory: society?.signatory,
+                      receiptNumber: r.receiptNumber,
+                      from: payer.name,
+                      location: formatMemberLocation(payer),
+                      amount: r.amount,
+                      date: r.date,
+                      paymentMethod: r.paymentMethod,
+                      chequeNumber: r.chequeNumber,
+                      towards: `${r.incomeType} – ${monthName(monthKey(r.date))}`,
+                    }),
+                  )
+                  .join("\n\n"),
+              ),
+            }
+          : null;
+      if (mail) {
+        records.forEach((r) =>
+          Object.assign(r, { receiptSent: { at: now, via: "email", byEmail: user.email || null } }),
+        );
+      }
+      const updates: Record<string, unknown> = {};
+      const ids = records.map(() => newKey("transactions"));
+      ids.forEach((id, i) => (updates[`transactions/${id}`] = records[i]));
+      await saveChanges(updates, {
+        societyId,
+        yearId,
+        action: "create",
+        entity: "transaction",
+        entityId: ids[0],
+        summary: `Added ${records.length} receipts (${numbers}) from ${memberName}, ${monthName(monthKey(first.date))} to ${monthName(monthKey(last.date))}: ${formatMoney(total)}`,
+        after: {
+          receipts: records.map((r) => ({ receiptNumber: r.receiptNumber, date: formatDate(r.date), amount: r.amount })),
+        },
+      });
+      setIncomeForm({
+        date: "",
+        receiptNumber: "",
+        incomeType: "Member Contribution A/C",
+        memberId: "",
+        type: "credit",
+        paymentMethod: "cash",
+        chequeNumber: "",
+        amount: "",
+      });
+      closeIncome();
+      if (mail) {
+        setReceiptMail({ ...mail, receiptNumber: numbers });
+        window.location.href = mail.href;
+      }
+      fetchData();
+    } catch (error) {
+      console.error("Error adding income for several months:", error);
+      alert(saveErrorMessage(error));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const handleAddExpense = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user || !societyId || !yearId) return;
@@ -710,6 +842,42 @@ export default function TransactionsPage() {
   const incomeNumbers = useMemo(() => lastReceiptNumber(transactions, "income"), [transactions]);
   const expenseNumbers = useMemo(() => lastReceiptNumber(transactions, "expense"), [transactions]);
   const nextReceiptNumber = incomeNumbers.next;
+
+  // Several months of income: the year's months, one row each, what's wrong.
+  const fyMonths = useMemo(() => yearMonths(year?.year).map(monthKey), [year?.year]);
+  const monthsOn = months.on && incomeForm.type === "credit";
+  const monthRows: MonthRow[] = useMemo(
+    () =>
+      monthsOn
+        ? planMonths({
+            months: monthsFrom(months.from, months.to, fyMonths),
+            date: incomeForm.date,
+            receiptNumber: incomeForm.receiptNumber,
+            amount: incomeForm.amount,
+            sameAmount: months.sameAmount,
+            edits: months.edits,
+          })
+        : [],
+    [monthsOn, months, fyMonths, incomeForm.date, incomeForm.receiptNumber, incomeForm.amount],
+  );
+  const monthIssues = useMemo(
+    () => rowProblems(monthRows, (n) => isReceiptNumberUsed(transactions, n)),
+    [monthRows, transactions],
+  );
+  const monthsTotal = monthRows.reduce((sum, r) => sum + (rowAmount(r) > 0 ? rowAmount(r) : 0), 0);
+  const startMonths = () => {
+    const d = parseDDMMYYYY(incomeForm.date);
+    const from = d !== null && fyMonths.includes(monthKey(d)) ? monthKey(d) : fyMonths[0] || "";
+    const i = Math.max(fyMonths.indexOf(from), 0);
+    setMonths({ ...blankMonths, on: true, from, to: fyMonths[Math.min(i + 2, fyMonths.length - 1)] || from });
+  };
+  const editMonth = (month: string, change: { receiptNumber?: string; amount?: string }) =>
+    setMonths((prev) => ({ ...prev, edits: { ...prev.edits, [month]: { ...prev.edits[month], ...change } } }));
+  const closeIncome = () => {
+    setIsIncomeModalOpen(false);
+    setConfirmingMonths(false);
+    setMonths(blankMonths);
+  };
   const incomeReceiptTaken =
     incomeForm.type !== "debit" &&
     isReceiptNumberUsed(transactions, incomeForm.receiptNumber);
@@ -1488,10 +1656,73 @@ export default function TransactionsPage() {
       {/* Add income */}
       <Modal
         isOpen={isIncomeModalOpen}
-        onClose={() => setIsIncomeModalOpen(false)}
-        title="Add income"
-        description="Money received, for example maintenance paid by a member."
+        onClose={closeIncome}
+        size={monthsOn ? "lg" : "md"}
+        title={confirmingMonths ? "Check before adding" : "Add income"}
+        description={
+          confirmingMonths
+            ? "One entry for each month. Nothing is saved until you confirm."
+            : "Money received, for example maintenance paid by a member."
+        }
       >
+        {confirmingMonths ? (
+          <div className="space-y-4">
+            <p className="text-sm text-slate-700">
+              {monthRows.length} entries of <span className="font-medium">{incomeForm.incomeType}</span> from{" "}
+              <span className="font-medium">
+                {members.find((m) => m.id === incomeForm.memberId)?.name || incomeForm.incomeType}
+              </span>
+              , paid by {PAYMENT_METHOD_LABELS[incomeForm.paymentMethod] || incomeForm.paymentMethod}
+              {incomeForm.paymentMethod === "cheque" && incomeForm.chequeNumber
+                ? ` no. ${incomeForm.chequeNumber}`
+                : ""}
+              :
+            </p>
+            <div className="overflow-x-auto rounded-lg border border-slate-200">
+              <table className="w-full text-sm">
+                <thead className="bg-slate-50 text-left text-xs text-slate-500">
+                  <tr>
+                    <th className="px-3 py-2 font-medium">Month</th>
+                    <th className="px-3 py-2 font-medium">Date</th>
+                    <th className="px-3 py-2 font-medium">Receipt no.</th>
+                    <th className="px-3 py-2 text-right font-medium">Amount</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {monthRows.map((r) => (
+                    <tr key={r.month}>
+                      <td className="px-3 py-2">{monthName(r.month)}</td>
+                      <td className="px-3 py-2 tabular">{r.date}</td>
+                      <td className="px-3 py-2">{r.receiptNumber.trim()}</td>
+                      <td className="tabular px-3 py-2 text-right">{formatMoney(rowAmount(r))}</td>
+                    </tr>
+                  ))}
+                </tbody>
+                <tfoot>
+                  <tr className="border-t border-slate-200 font-semibold">
+                    <td className="px-3 py-2" colSpan={3}>
+                      Total for {monthRows.length} months
+                    </td>
+                    <td className="tabular px-3 py-2 text-right">{formatMoney(monthsTotal)}</td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+            {emailReceipt && incomePayer && isEmail(incomePayer.email) && (
+              <p className="text-xs text-slate-500">
+                Your e-mail app then opens with every month&apos;s receipt for {incomePayer.email}; press Send there.
+              </p>
+            )}
+            <div className={footerClass}>
+              <button type="button" onClick={() => setConfirmingMonths(false)} className="btn btn-secondary">
+                Back
+              </button>
+              <button type="button" onClick={handleAddMonths} disabled={submitting} className="btn btn-primary">
+                {submitting ? "Saving…" : `Add ${monthRows.length} entries`}
+              </button>
+            </div>
+          </div>
+        ) : (
         <form onSubmit={handleAddIncome} className="space-y-4">
           <div className="grid gap-4 sm:grid-cols-2">
             <Field label="Date" required>
@@ -1504,7 +1735,7 @@ export default function TransactionsPage() {
               />
             </Field>
             <Field
-              label="Receipt no."
+              label={monthsOn ? "First receipt no." : "Receipt no."}
               htmlFor="income-receipt"
               required
               error={
@@ -1616,7 +1847,11 @@ export default function TransactionsPage() {
           </div>
 
           <div className="grid gap-4 sm:grid-cols-2">
-            <Field label="Amount (₹)" htmlFor="income-amount" required>
+            <Field
+              label={monthsOn ? "Amount for each month (₹)" : "Amount (₹)"}
+              htmlFor="income-amount"
+              required
+            >
               <input
                 id="income-amount"
                 type="number"
@@ -1652,6 +1887,147 @@ export default function TransactionsPage() {
             </Field>
           </div>
 
+          {incomeForm.type === "credit" && fyMonths.length > 0 && (
+            <fieldset className="rounded-lg border border-slate-200 p-3">
+              <legend className="px-1 text-sm font-medium text-slate-900">Months</legend>
+              <div className="flex flex-wrap gap-x-6 gap-y-2 text-sm">
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input type="radio" name="income-months" checked={!months.on} onChange={() => setMonths(blankMonths)} />
+                  One entry
+                </label>
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input type="radio" name="income-months" checked={months.on} onChange={startMonths} />
+                  Several months at once
+                </label>
+              </div>
+              {months.on && (
+                <div className="mt-3 space-y-3">
+                  <div className="grid grid-cols-2 gap-3">
+                    <Field label="From" htmlFor="months-from">
+                      <select
+                        id="months-from"
+                        className="input"
+                        value={months.from}
+                        onChange={(e) => {
+                          const from = e.target.value;
+                          setMonths((prev) => ({
+                            ...prev,
+                            from,
+                            to: fyMonths.indexOf(prev.to) < fyMonths.indexOf(from) ? from : prev.to,
+                          }));
+                        }}
+                      >
+                        {fyMonths.map((m) => (
+                          <option key={m} value={m}>
+                            {monthName(m)}
+                          </option>
+                        ))}
+                      </select>
+                    </Field>
+                    <Field label="To" htmlFor="months-to">
+                      <select
+                        id="months-to"
+                        className="input"
+                        value={months.to}
+                        onChange={(e) => setMonths((prev) => ({ ...prev, to: e.target.value }))}
+                      >
+                        {fyMonths
+                          .filter((m) => fyMonths.indexOf(m) >= fyMonths.indexOf(months.from))
+                          .map((m) => (
+                            <option key={m} value={m}>
+                              {monthName(m)}
+                            </option>
+                          ))}
+                      </select>
+                    </Field>
+                  </div>
+                  <div className="flex flex-wrap gap-x-6 gap-y-2 text-sm">
+                    <label className="flex cursor-pointer items-center gap-2">
+                      <input
+                        type="radio"
+                        name="income-amounts"
+                        checked={months.sameAmount}
+                        onChange={() => setMonths((prev) => ({ ...prev, sameAmount: true }))}
+                      />
+                      Same amount every month
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-2">
+                      <input
+                        type="radio"
+                        name="income-amounts"
+                        checked={!months.sameAmount}
+                        onChange={() => setMonths((prev) => ({ ...prev, sameAmount: false }))}
+                      />
+                      Different amount each month
+                    </label>
+                  </div>
+                  {monthRows.length > 0 && (
+                    <div className="overflow-x-auto rounded-lg border border-slate-200">
+                      <table className="w-full text-sm">
+                        <thead className="bg-slate-50 text-left text-xs text-slate-500">
+                          <tr>
+                            <th className="px-3 py-2 font-medium">Month</th>
+                            <th className="px-3 py-2 font-medium">Receipt no.</th>
+                            <th className="px-3 py-2 text-right font-medium">Amount (₹)</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {monthRows.map((r) => (
+                            <tr key={r.month} className="align-top">
+                              <td className="px-3 py-2">
+                                <div className="font-medium text-slate-900">{monthName(r.month)}</div>
+                                <div className="tabular text-xs text-slate-500">{r.date}</div>
+                                {monthIssues[r.month] && (
+                                  <div className="mt-1 text-xs text-red-700">{monthIssues[r.month]}</div>
+                                )}
+                              </td>
+                              <td className="px-3 py-2">
+                                <input
+                                  type="text"
+                                  className="input w-28"
+                                  aria-label={`Receipt no. for ${monthName(r.month)}`}
+                                  value={r.receiptNumber}
+                                  onChange={(e) => editMonth(r.month, { receiptNumber: e.target.value })}
+                                />
+                              </td>
+                              <td className="px-3 py-2 text-right">
+                                {months.sameAmount ? (
+                                  <span className="tabular">{rowAmount(r) > 0 ? formatMoney(rowAmount(r)) : "–"}</span>
+                                ) : (
+                                  <input
+                                    type="number"
+                                    inputMode="decimal"
+                                    step="0.01"
+                                    className="input w-32 text-right"
+                                    aria-label={`Amount for ${monthName(r.month)}`}
+                                    value={r.amount}
+                                    onChange={(e) => editMonth(r.month, { amount: e.target.value })}
+                                  />
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                        <tfoot>
+                          <tr className="border-t border-slate-200 font-semibold">
+                            <td className="px-3 py-2" colSpan={2}>
+                              Total for {monthRows.length} month{monthRows.length === 1 ? "" : "s"}
+                            </td>
+                            <td className="tabular px-3 py-2 text-right">{formatMoney(monthsTotal)}</td>
+                          </tr>
+                        </tfoot>
+                      </table>
+                    </div>
+                  )}
+                  <p className="text-xs text-slate-500">
+                    Each month gets its own entry, dated the same day of that month as the date above, and the
+                    receipt numbers after the first. Change any of them in the table.
+                  </p>
+                </div>
+              )}
+            </fieldset>
+          )}
+
           {incomeForm.type === "credit" &&
             incomePayer &&
             (isEmail(incomePayer.email) ? (
@@ -1683,7 +2059,7 @@ export default function TransactionsPage() {
           <div className={footerClass}>
             <button
               type="button"
-              onClick={() => setIsIncomeModalOpen(false)}
+              onClick={closeIncome}
               className="btn btn-secondary"
             >
               Cancel
@@ -1693,10 +2069,15 @@ export default function TransactionsPage() {
               disabled={submitting}
               className="btn btn-primary"
             >
-              {submitting ? "Saving…" : "Add income"}
+              {submitting
+                ? "Saving…"
+                : monthsOn
+                  ? `Next: check ${monthRows.length} month${monthRows.length === 1 ? "" : "s"}`
+                  : "Add income"}
             </button>
           </div>
         </form>
+        )}
       </Modal>
 
       {/* Add expense */}

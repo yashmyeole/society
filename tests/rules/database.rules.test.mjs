@@ -467,6 +467,18 @@ describe("editor", () => {
     await assertSucceeds(save("editor", S1, { [`transactions/${T_OPEN}`]: null }, { action: "delete" }));
   });
 
+  it("adds several months of a member's income in one save (Add income → Several months)", async () => {
+    const months = ["m-apr", "m-may", "m-jun"].map((id, i) => [
+      `transactions/${id}`,
+      entry(Y_OPEN, owner, { memberId: M1, receiptNumber: String(101 + i), date: 1 + i }),
+    ]);
+    await assertSucceeds(save("editor", S1, Object.fromEntries(months), { action: "create" }));
+    // One month in a locked year stops the lot.
+    await assertFails(
+      write("editor", { ...Object.fromEntries(months.map(([p, v]) => [`${p}-2`, v])), "transactions/m-old": entry(Y_LOCKED, owner) }),
+    );
+  });
+
   it("adds, changes and deletes members, including the share register", async () => {
     await assertSucceeds(
       save("editor", S1, { "members/new": { name: "Neha", flatNumber: "A-102", societyId: S1, userId: owner } }, { entity: "member" }),
