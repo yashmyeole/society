@@ -1,14 +1,17 @@
-// Add income in bulk: several months and/or members (src/lib/monthlyIncome.ts).
+// Income and expenses in bulk: several months (and members, for income) (src/lib/bulkEntries.ts).
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  alreadyEntered,
   dayInMonth,
   monthKey,
   monthsFrom,
+  notesForMonth,
   planEntries,
   receiptNumberAfter,
   rowProblems,
-} from "../../src/lib/monthlyIncome.ts";
+} from "../../src/lib/bulkEntries.ts";
+import { adviseTdsSeries } from "../../src/lib/tds.ts";
 
 const FY = ["2025-04", "2025-05", "2025-06", "2025-07", "2025-08", "2025-09", "2025-10", "2025-11", "2025-12", "2026-01", "2026-02", "2026-03"];
 
@@ -106,5 +109,76 @@ describe("several months of income", () => {
     assert.deepEqual(rowProblems([row("g", "60", "1")], () => false), {});
     assert.match(rowProblems([row("g", "60", "1")], () => false, { needCheque: true }).g, /cheque/);
     assert.deepEqual(rowProblems([row("g", "60", "1", "123")], () => false, { needCheque: true }), {});
+  });
+});
+
+describe("several months of an expense", () => {
+  const d = (s) => { const [dd, mm, yy] = s.split("/").map(Number); return new Date(yy, mm - 1, dd).getTime(); };
+  const row = (key, receiptNumber, amount) => ({ key, month: key, memberId: "", date: "", receiptNumber, amount, chequeNumber: "" });
+
+  it("voucher numbers are optional, but not twice or used before", () => {
+    const opts = { needNumber: false, numberLabel: "Voucher no." };
+    assert.deepEqual(rowProblems([row("a", "", "100"), row("b", " ", "100")], () => false, opts), {});
+    const p = rowProblems([row("a", "V-1", "100"), row("b", "v-1", "100"), row("c", "V-9", "100")], (n) => n === "V-9", opts);
+    assert.match(p.a, /^Voucher no\. V-1 is used twice/);
+    assert.match(p.c, /^Voucher no\. V-9 is already used/);
+  });
+
+  it("finds a month's salary or bill that is already entered", () => {
+    const entries = [
+      { id: "1", date: d("05/05/2025"), amount: 9000, transactionType: "expense", expenseType: "Salary", vendorId: "w1" },
+      { id: "2", date: d("05/06/2025"), amount: 9000, transactionType: "expense", expenseType: "Salary", vendorId: "w2" },
+      { id: "3", date: d("05/07/2025"), amount: 9000, transactionType: "expense", expenseType: "Salary", cancelled: { at: 1 } },
+      { id: "4", date: d("05/05/2025"), amount: 900, transactionType: "expense", expenseType: "Electricity" },
+      { id: "5", date: d("05/05/2025"), amount: 9000, transactionType: "income", expenseType: "Salary" },
+    ];
+    assert.deepEqual(alreadyEntered(entries, "2025-05", "Salary").map((t) => t.id), ["1"]);
+    assert.deepEqual(alreadyEntered(entries, "2025-06", "Salary", "w1"), []);
+    assert.deepEqual(alreadyEntered(entries, "2025-06", "Salary").map((t) => t.id), ["2"]);
+    assert.deepEqual(alreadyEntered(entries, "2025-07", "Salary"), [], "cancelled entries don't count");
+  });
+
+  it("a month left out is neither numbered nor checked", () => {
+    const rows = planEntries({
+      months: ["2025-04", "2025-05", "2025-06"],
+      memberIds: [""],
+      date: "07/04/2025",
+      receiptNumber: "V-10",
+      amount: "",
+      sameAmount: true,
+      chequeNumber: "",
+      edits: { "2025-05|": { skip: true } },
+    });
+    assert.deepEqual(rows.map((r) => [r.month, r.receiptNumber, r.skipped]), [
+      ["2025-04", "V-10", false],
+      ["2025-05", "", true],
+      ["2025-06", "V-11", false],
+    ]);
+    // Amounts are missing, but only the months kept are reported.
+    assert.deepEqual(Object.keys(rowProblems(rows, () => false, { needNumber: false })), ["2025-04|", "2025-06|"]);
+  });
+
+  it("adds the month to each entry's notes", () => {
+    assert.equal(notesForMonth(" Watchman salary ", "2025-05"), "Watchman salary – May 2025");
+    assert.equal(notesForMonth("", "2026-01"), "Jan 2026");
+  });
+
+  it("works out TDS month by month as the year's payments add up", () => {
+    const fy = d("01/04/2025");
+    const agency = { id: "s1", name: "Guard Services", pan: "ABCPG1234K", kind: "individual", nature: "contractor" };
+    const months = ["04", "05", "06", "07", "08", "09"];
+    const bills = months.map((m) => ({ key: m, date: d(`07/${m}/2025`), bill: 25000 }));
+    const plan = adviseTdsSeries(agency, bills, [], fy);
+    // ₹1,00,000 by July is within the limit; August crosses it: 1% on the
+    // whole ₹1,25,000; September 1% on its own bill.
+    assert.deepEqual(months.map((m) => plan[m].tds), [0, 0, 0, 0, 1250, 250]);
+    assert.equal(plan["08"].advice.applies, true);
+    // TDS changed by hand in August (none deducted): September catches up.
+    const byHand = adviseTdsSeries(agency, bills.map((b) => (b.key === "08" ? { ...b, tds: 0 } : b)), [], fy);
+    assert.deepEqual([byHand["08"].tds, byHand["09"].tds], [0, 1500]);
+    // Payments already entered count too.
+    const earlier = [{ id: "x", date: d("20/04/2025"), amount: 80000, transactionType: "expense", vendorId: "s1", tdsAmount: 0 }];
+    const withEarlier = adviseTdsSeries(agency, bills.slice(0, 2), earlier, fy);
+    assert.deepEqual([withEarlier["04"].tds, withEarlier["05"].tds], [0, 1300]);
   });
 });

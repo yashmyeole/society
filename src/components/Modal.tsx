@@ -10,7 +10,7 @@ interface ModalProps {
   /** Optional line under the title. */
   description?: ReactNode;
   /** "md" (default) for forms, "lg" for wider content. */
-  size?: "md" | "lg";
+  size?: "md" | "lg" | "xl";
   children: ReactNode;
 }
 
@@ -59,7 +59,7 @@ export function Modal({
       />
       <div
         className={`relative flex max-h-[92vh] w-full flex-col overflow-hidden rounded-t-2xl border border-slate-200 bg-white shadow-2xl sm:rounded-2xl ${
-          size === "lg" ? "sm:max-w-2xl" : "sm:max-w-lg"
+          size === "xl" ? "sm:max-w-4xl" : size === "lg" ? "sm:max-w-2xl" : "sm:max-w-lg"
         }`}
       >
         <div className="flex items-start justify-between gap-4 border-b border-slate-100 px-5 py-4">

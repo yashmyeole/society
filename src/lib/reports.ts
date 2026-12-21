@@ -834,6 +834,19 @@ export function isReceiptNumberUsed(
   );
 }
 
+/** A payment voucher number already on another expense of the year. */
+export function isVoucherNumberUsed(
+  transactions: Array<Pick<DuesTransaction, "transactionType" | "receiptNumber"> & { id?: string }>,
+  number: string,
+  exceptId?: string,
+): boolean {
+  const key = receiptKey(number);
+  if (!key) return false;
+  return transactions.some(
+    (t) => t.id !== exceptId && t.transactionType === "expense" && receiptKey(t.receiptNumber) === key,
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Checks
 // ---------------------------------------------------------------------------

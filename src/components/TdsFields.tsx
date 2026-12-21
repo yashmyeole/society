@@ -27,6 +27,7 @@ export function TdsFields({
   yearStart,
   excludeId,
   vendorsHref,
+  payeeOnly,
 }: {
   idPrefix: string;
   vendors: Vendor[];
@@ -39,6 +40,8 @@ export function TdsFields({
   yearStart: number;
   excludeId?: string;
   vendorsHref: string;
+  /** Only "Paid to": several months at once work out TDS month by month in their table. */
+  payeeOnly?: boolean;
 }) {
   const vendor = vendors.find((v) => v.id === value.vendorId);
   const withTds = !!vendor && vendor.nature !== "none";
@@ -96,7 +99,13 @@ export function TdsFields({
         </select>
       </Field>
 
-      {(withTds || tds > 0) && (
+      {payeeOnly && withTds && vendor && (
+        <p className="text-xs text-slate-600">
+          {NATURE_LABELS[vendor.nature]}
+          {!vendor.pan ? " · no PAN, so TDS is 20%" : ""}. TDS for each month is worked out in the table below.
+        </p>
+      )}
+      {!payeeOnly && (withTds || tds > 0) && (
         <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
           {vendor && withTds && (
             <p className="mb-2 text-xs text-slate-600">

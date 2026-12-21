@@ -178,6 +178,50 @@ export function adviseTds(
   };
 }
 
+/** One month's bill in an expense added for several months at once. */
+export interface SeriesBill {
+  key: string;
+  date: number;
+  /** Before TDS. */
+  bill: number;
+  /** TDS typed by hand for this bill, when it differs from the advice. */
+  tds?: number;
+}
+
+/**
+ * TDS on several bills to one vendor added at once, in date order: each
+ * bill is advised as if the ones before it were already entered, so the
+ * month the year's limit is crossed carries the catch-up on the earlier
+ * bills, and later months their own share.
+ */
+export function adviseTdsSeries(
+  vendor: Vendor,
+  bills: SeriesBill[],
+  others: TdsEntry[],
+  yearStart: number,
+): Record<string, { advice: TdsAdvice; tds: number }> {
+  const result: Record<string, { advice: TdsAdvice; tds: number }> = {};
+  const entered: TdsEntry[] = [...others];
+  [...bills]
+    .sort((a, b) => a.date - b.date)
+    .forEach((b) => {
+      const advice = adviseTds(vendor, b.bill, b.date, entered, yearStart);
+      const tds = b.tds !== undefined && Number.isFinite(b.tds) ? round2(b.tds) : advice.applies ? advice.amount : 0;
+      result[b.key] = { advice, tds };
+      if (b.bill > 0) {
+        entered.push({
+          id: `new:${b.key}`,
+          date: b.date,
+          amount: round2(b.bill - tds),
+          transactionType: "expense",
+          vendorId: vendor.id,
+          tdsAmount: tds,
+        });
+      }
+    });
+  return result;
+}
+
 /** TDS deducted on `date` must be paid by this date. */
 export function tdsDueDate(date: number): number {
   const d = new Date(date);

@@ -1,9 +1,10 @@
 /**
- * Income in bulk (Add income → "Several months at once" and/or "Several
- * members at once"): one entry per month and member, dated the same day of
- * each month, with receipt numbers that follow on from the first and the
- * same or a different amount for each. Every entry can be changed before
- * it is saved.
+ * Entries in bulk: Add income → "Several months at once" and/or "Several
+ * members at once", and Add expense → "Several months at once" (one payee,
+ * one head). One entry per month (and member), dated the same day of each
+ * month, with receipt or voucher numbers that follow on from the first and
+ * the same or a different amount for each. Every entry can be changed
+ * before it is saved.
  */
 import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
 
@@ -60,9 +61,11 @@ export interface EntryRow {
   receiptNumber: string;
   amount: string;
   chequeNumber: string;
+  /** Left out by hand (e.g. that month is already entered): not saved, not numbered. */
+  skipped: boolean;
 }
 
-export type EntryEdit = { receiptNumber?: string; amount?: string; chequeNumber?: string };
+export type EntryEdit = { receiptNumber?: string; amount?: string; chequeNumber?: string; tds?: string; skip?: boolean };
 
 export interface EntryPlanInput {
   /** The months: one entry each (per member). */
@@ -97,16 +100,19 @@ export function planEntries(input: EntryPlanInput): EntryRow[] {
     memberIds.map((memberId) => {
       const key = entryKey(month, memberId);
       const edit = input.edits[key] || {};
+      const skipped = !!edit.skip;
       const row: EntryRow = {
         key,
         month,
         memberId,
         date: dayInMonth(month, day),
-        receiptNumber: edit.receiptNumber ?? receiptNumberAfter(input.receiptNumber, index),
+        receiptNumber: skipped ? "" : (edit.receiptNumber ?? receiptNumberAfter(input.receiptNumber, index)),
         amount: input.sameAmount ? input.amount : (edit.amount ?? input.amount),
         chequeNumber: edit.chequeNumber ?? input.chequeNumber,
+        skipped,
       };
-      index++;
+      // A month left out takes no number: the next one follows on.
+      if (!skipped) index++;
       return row;
     }),
   );
@@ -121,26 +127,67 @@ export const rowAmount = (row: Pick<EntryRow, "amount">) => {
  * What is wrong with each entry, by key (fine entries aren't listed): an
  * amount, a receipt number or (paid by cheque) a cheque number missing, a
  * receipt number used already this year (`isUsed`) or twice here.
+ * Expenses: `numberLabel` "Voucher no.", and `needNumber` false (optional).
  */
 export function rowProblems(
   rows: EntryRow[],
   isUsed: (receiptNumber: string) => boolean,
-  options: { needCheque?: boolean } = {},
+  options: { needCheque?: boolean; needNumber?: boolean; numberLabel?: string } = {},
 ): Record<string, string> {
+  const label = options.numberLabel || "Receipt no.";
   const problems: Record<string, string> = {};
   const seen = new Map<string, number>();
-  rows.forEach((r) => {
+  const kept = rows.filter((r) => !r.skipped);
+  kept.forEach((r) => {
     const key = r.receiptNumber.trim().toLowerCase();
     if (key) seen.set(key, (seen.get(key) || 0) + 1);
   });
-  rows.forEach((r) => {
+  kept.forEach((r) => {
     const amount = rowAmount(r);
     const key = r.receiptNumber.trim().toLowerCase();
     if (!(amount > 0)) problems[r.key] = "Enter the amount.";
-    else if (!key) problems[r.key] = "Enter the receipt no.";
-    else if ((seen.get(key) || 0) > 1) problems[r.key] = `Receipt no. ${r.receiptNumber.trim()} is used twice here.`;
-    else if (isUsed(r.receiptNumber)) problems[r.key] = `Receipt no. ${r.receiptNumber.trim()} is already used this year.`;
+    else if (!key && options.needNumber !== false) problems[r.key] = `Enter the ${label.toLowerCase()}`;
+    else if (key && (seen.get(key) || 0) > 1) problems[r.key] = `${label} ${r.receiptNumber.trim()} is used twice here.`;
+    else if (key && isUsed(r.receiptNumber)) problems[r.key] = `${label} ${r.receiptNumber.trim()} is already used this year.`;
     else if (options.needCheque && !r.chequeNumber.trim()) problems[r.key] = "Enter the cheque no.";
   });
   return problems;
+}
+
+/** An entry already in the year, as far as `alreadyEntered` needs it. */
+export interface YearEntry {
+  id?: string;
+  date: number;
+  amount: number;
+  transactionType?: string;
+  expenseType?: string;
+  vendorId?: string | null;
+  cancelled?: unknown;
+}
+
+/**
+ * Expenses already entered in `month` under `head` (to `vendorId`, when one
+ * is chosen): a month's salary or bill entered twice is the likeliest
+ * mistake when adding several months at once.
+ */
+export function alreadyEntered<T extends YearEntry>(
+  entries: T[],
+  month: string,
+  head: string,
+  vendorId?: string | null,
+): T[] {
+  return entries.filter(
+    (t) =>
+      t.transactionType === "expense" &&
+      !t.cancelled &&
+      t.expenseType === head &&
+      (!vendorId || t.vendorId === vendorId) &&
+      monthKey(t.date) === month,
+  );
+}
+
+/** "Watchman salary – May 2025": the month each entry is for, added to its notes. */
+export function notesForMonth(notes: string, month: string): string {
+  const text = notes.trim();
+  return text ? `${text} – ${monthName(month)}` : monthName(month);
 }

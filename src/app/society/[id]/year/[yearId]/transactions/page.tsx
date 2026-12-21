@@ -15,7 +15,7 @@ import { Modal } from "@/components/Modal";
 import { DatePicker } from "@/components/DatePicker";
 import { SearchableSelect } from "@/components/SearchableSelect";
 import { TdsFields, type TdsValue } from "@/components/TdsFields";
-import { type Vendor, tdsRule, PAN_PATTERN } from "@/lib/tds";
+import { type Vendor, adviseTdsSeries, tdsRule, PAN_PATTERN } from "@/lib/tds";
 import { Icon } from "@/components/Icon";
 import {
   Alert,
@@ -30,17 +30,19 @@ import {
 import { formatMoney } from "@/lib/format";
 import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
 import { expenseTypeOptions, incomeTypeOptions } from "@/lib/transactionHeads";
-import { isReceiptNumberUsed, lastReceiptNumber, yearMonths } from "@/lib/reports";
+import { isReceiptNumberUsed, isVoucherNumberUsed, lastReceiptNumber, yearMonths } from "@/lib/reports";
 import {
   type EntryEdit,
   type EntryRow,
+  alreadyEntered,
   monthKey,
   monthName,
   monthsFrom,
+  notesForMonth,
   planEntries,
   rowAmount,
   rowProblems,
-} from "@/lib/monthlyIncome";
+} from "@/lib/bulkEntries";
 import {
   formatMemberLocation,
   formatMemberOptionLabel,
@@ -257,6 +259,10 @@ export default function TransactionsPage() {
   const [bulk, setBulk] = useState(blankBulk);
   const [bulkSearch, setBulkSearch] = useState("");
   const [confirmingBulk, setConfirmingBulk] = useState(false);
+  // Add expense → "Several months at once": one payee and head, one entry a month.
+  const blankExpenseBulk = { months: false, from: "", to: "", sameAmount: true, edits: {} as Record<string, EntryEdit> };
+  const [expenseBulk, setExpenseBulk] = useState(blankExpenseBulk);
+  const [confirmingExpense, setConfirmingExpense] = useState(false);
   const [expenseForm, setExpenseForm] = useState({
     date: "",
     receiptNumber: "",
@@ -619,7 +625,7 @@ export default function TransactionsPage() {
     if (!expenseForm.expenseType) missingFields.push("Expense head");
     if (!expenseForm.paymentMethod) missingFields.push("Payment method");
     if (!expenseForm.amount) missingFields.push("Amount");
-    if (expenseForm.paymentMethod === "cheque" && !expenseForm.chequeNumber) {
+    if (expenseForm.paymentMethod === "cheque" && !expenseForm.chequeNumber && !expenseBulk.months) {
       missingFields.push("Cheque no.");
     }
 
@@ -750,6 +756,25 @@ export default function TransactionsPage() {
     if (!user || !societyId || !yearId) return;
     if (!validateExpenseForm()) return;
 
+    // Several months: check every month, then show them all to confirm.
+    if (expenseBulk.months) {
+      if (!expenseRows.length) {
+        alert("Please choose the months: “To” can't be before “From”.");
+        return;
+      }
+      if (!expenseKept.length) {
+        alert("Every month is left out: tick at least one month to add.");
+        return;
+      }
+      const issue = expenseRows.find((r) => expenseIssues[r.key]);
+      if (issue) {
+        alert(`${monthName(issue.month)}: ${expenseIssues[issue.key]}`);
+        return;
+      }
+      setConfirmingExpense(true);
+      return;
+    }
+
     setSubmitting(true);
     try {
       const id = newKey("transactions");
@@ -811,6 +836,78 @@ export default function TransactionsPage() {
       fetchData();
     } catch (error) {
       console.error("Error adding expense:", error);
+      alert(saveErrorMessage(error));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  /** Several months of an expense, confirmed: one entry a month, all saved together. */
+  const handleAddExpenseBulk = async () => {
+    if (!user || !societyId || !yearId || !expenseKept.length) return;
+    setSubmitting(true);
+    try {
+      const now = Date.now();
+      const head = expenseForm.expenseType;
+      const records = expenseKept.map((r, i) => {
+        const line = expenseLine(r);
+        return {
+          date: parseDDMMYYYY(r.date) as number,
+          receiptNumber: r.receiptNumber.trim(),
+          expenseType: head,
+          reason: notesForMonth(expenseForm.reason, r.month),
+          amount: line.paid,
+          paymentMethod: expenseForm.paymentMethod,
+          chequeNumber: expenseForm.paymentMethod === "cheque" ? r.chequeNumber.trim() : "",
+          transactionType: "expense",
+          type: "debit",
+          memberName: head,
+          memberId: "",
+          ...tdsRecord({ vendorId: expenseTds.vendorId, billAmount: "", tdsAmount: String(line.tds) }, head),
+          societyId,
+          yearId,
+          userId: ownerId || user.uid,
+          createdAt: now + i,
+        };
+      });
+      const updates: Record<string, unknown> = {};
+      const ids = records.map(() => newKey("transactions"));
+      ids.forEach((id, i) => (updates[`transactions/${id}`] = records[i]));
+      const total = records.reduce((sum, r) => sum + r.amount, 0);
+      const first = monthName(expenseKept[0].month);
+      const last = monthName(expenseKept[expenseKept.length - 1].month);
+      await saveChanges(updates, {
+        societyId,
+        yearId,
+        action: "create",
+        entity: "transaction",
+        entityId: ids[0],
+        summary: `Added ${records.length} expenses – ${head}${expenseVendor ? ` to ${expenseVendor.name}` : ""}${
+          expenseForm.reason.trim() ? ` (${expenseForm.reason.trim()})` : ""
+        }, ${first === last ? first : `${first} to ${last}`}: ${formatMoney(total)}`,
+        after: {
+          expenses: records.map((r) => ({
+            date: formatDate(r.date),
+            voucher: r.receiptNumber || null,
+            amount: r.amount,
+            tds: r.tdsAmount,
+          })),
+        },
+      });
+      setExpenseForm({
+        date: "",
+        receiptNumber: "",
+        expenseType: "Repair & Maintenance",
+        reason: "",
+        amount: "",
+        paymentMethod: "cash",
+        chequeNumber: "",
+      });
+      setExpenseTds(blankTds);
+      closeExpense();
+      fetchData();
+    } catch (error) {
+      console.error("Error adding expenses in bulk:", error);
       alert(saveErrorMessage(error));
     } finally {
       setSubmitting(false);
@@ -927,6 +1024,114 @@ export default function TransactionsPage() {
     setConfirmingBulk(false);
     setBulk(blankBulk);
     setBulkSearch("");
+  };
+
+  // Add expense → several months.
+  const expenseVendor = vendors.find((v) => v.id === expenseTds.vendorId);
+  const expenseHeadHasTds = expenseForm.expenseType !== "TDS Paid" && expenseForm.expenseType !== "Contra";
+  /** Several months to a vendor whose payments carry TDS: bill, TDS and paid for each month. */
+  const expenseWithTds =
+    expenseBulk.months && expenseHeadHasTds && !!expenseVendor && expenseVendor.nature !== "none";
+  const expenseCheque = expenseBulk.months && expenseForm.paymentMethod === "cheque";
+  const expenseRows: EntryRow[] = useMemo(
+    () =>
+      expenseBulk.months
+        ? planEntries({
+            months: monthsFrom(expenseBulk.from, expenseBulk.to, fyMonths),
+            memberIds: [""],
+            date: expenseForm.date,
+            receiptNumber: expenseForm.receiptNumber,
+            amount: expenseForm.amount,
+            sameAmount: expenseBulk.sameAmount,
+            chequeNumber: expenseForm.paymentMethod === "cheque" ? expenseForm.chequeNumber : "",
+            edits: expenseBulk.edits,
+          })
+        : [],
+    [expenseBulk, fyMonths, expenseForm.date, expenseForm.receiptNumber, expenseForm.amount, expenseForm.paymentMethod, expenseForm.chequeNumber],
+  );
+  /** The months to add (not left out). */
+  const expenseKept = useMemo(() => expenseRows.filter((r) => !r.skipped), [expenseRows]);
+  const expenseTdsPlan = useMemo(() => {
+    if (!expenseWithTds || !expenseVendor) return {};
+    return adviseTdsSeries(
+      expenseVendor,
+      expenseKept.map((r) => {
+        const typed = expenseBulk.edits[r.key]?.tds;
+        return {
+          key: r.key,
+          date: parseDDMMYYYY(r.date) ?? 0,
+          bill: rowAmount(r) > 0 ? rowAmount(r) : 0,
+          tds: typed === undefined ? undefined : Number(typed) || 0,
+        };
+      }),
+      transactions,
+      getFinancialYearRange(year?.year)?.start ?? 0,
+    );
+  }, [expenseWithTds, expenseVendor, expenseKept, expenseBulk.edits, transactions, year?.year]);
+  /** Bill (before TDS), TDS and the amount paid for a month. */
+  const expenseLine = (r: EntryRow) => {
+    const bill = rowAmount(r);
+    const tds = expenseWithTds ? expenseTdsPlan[r.key]?.tds || 0 : 0;
+    return { bill, tds, paid: Math.round(((Number.isFinite(bill) ? bill : 0) - tds) * 100) / 100 };
+  };
+  const expenseIssues = useMemo(() => {
+    const problems = rowProblems(expenseRows, (n) => isVoucherNumberUsed(transactions, n), {
+      needCheque: expenseCheque,
+      needNumber: false,
+      numberLabel: "Voucher no.",
+    });
+    if (expenseWithTds) {
+      expenseKept.forEach((r) => {
+        const tds = expenseTdsPlan[r.key]?.tds || 0;
+        if (!problems[r.key] && (tds < 0 || tds >= rowAmount(r))) {
+          problems[r.key] = "TDS must be less than the bill.";
+        }
+      });
+    }
+    return problems;
+  }, [expenseRows, expenseKept, transactions, expenseCheque, expenseWithTds, expenseTdsPlan]);
+  /** The same head (to the same payee) already entered in a month: likely the same payment. */
+  const expenseRepeats = useMemo(() => {
+    const found: Record<string, string> = {};
+    // Every month, left out or not: the note says why it was left out.
+    expenseRows.forEach((r) => {
+      const same = alreadyEntered(
+        transactions,
+        r.month,
+        expenseForm.expenseType,
+        expenseVendor ? expenseVendor.id : null,
+      );
+      if (same.length) {
+        found[r.key] = `Already entered for ${monthName(r.month)}: ${same
+          .map((t) => `${formatMoney(t.amount)} on ${formatDate(t.date)}`)
+          .join(", ")}`;
+      }
+    });
+    return found;
+  }, [expenseRows, transactions, expenseForm.expenseType, expenseVendor]);
+  const expenseTotals = expenseKept.reduce(
+    (sum, r) => {
+      const line = expenseLine(r);
+      return {
+        bill: sum.bill + (line.bill > 0 ? line.bill : 0),
+        tds: sum.tds + line.tds,
+        paid: sum.paid + (line.bill > 0 ? line.paid : 0),
+      };
+    },
+    { bill: 0, tds: 0, paid: 0 },
+  );
+  const startExpenseMonths = () => {
+    const d = parseDDMMYYYY(expenseForm.date);
+    const from = d !== null && fyMonths.includes(monthKey(d)) ? monthKey(d) : fyMonths[0] || "";
+    const i = Math.max(fyMonths.indexOf(from), 0);
+    setExpenseBulk({ ...blankExpenseBulk, months: true, from, to: fyMonths[Math.min(i + 2, fyMonths.length - 1)] || from });
+  };
+  const editExpenseMonth = (key: string, change: EntryEdit) =>
+    setExpenseBulk((prev) => ({ ...prev, edits: { ...prev.edits, [key]: { ...prev.edits[key], ...change } } }));
+  const closeExpense = () => {
+    setIsExpenseModalOpen(false);
+    setConfirmingExpense(false);
+    setExpenseBulk(blankExpenseBulk);
   };
   const incomeReceiptTaken =
     incomeForm.type !== "debit" &&
@@ -2269,10 +2474,89 @@ export default function TransactionsPage() {
       {/* Add expense */}
       <Modal
         isOpen={isExpenseModalOpen}
-        onClose={() => setIsExpenseModalOpen(false)}
-        title="Add expense"
-        description="Money the society paid out, for example a salary or a bill."
+        onClose={closeExpense}
+        size={expenseBulk.months ? "xl" : "md"}
+        title={confirmingExpense ? "Check before adding" : "Add expense"}
+        description={
+          confirmingExpense
+            ? "One entry for each month. Nothing is saved until you confirm."
+            : "Money the society paid out, for example a salary or a bill."
+        }
       >
+        {confirmingExpense ? (
+          <div className="space-y-4">
+            <p className="text-sm text-slate-700">
+              {expenseKept.length} entries of <span className="font-medium">{expenseForm.expenseType}</span>
+              {expenseVendor ? (
+                <>
+                  {" "}
+                  to <span className="font-medium">{expenseVendor.name}</span>
+                </>
+              ) : null}
+              , paid by {PAYMENT_METHOD_LABELS[expenseForm.paymentMethod] || expenseForm.paymentMethod}:
+            </p>
+            <div className="max-h-[50vh] overflow-auto rounded-lg border border-slate-200">
+              <table className="w-full text-sm">
+                <thead className="sticky top-0 bg-slate-50 text-left text-xs text-slate-500">
+                  <tr>
+                    <th className="px-3 py-2 font-medium">Date</th>
+                    <th className="px-3 py-2 font-medium">Notes</th>
+                    <th className="px-3 py-2 font-medium">Voucher no.</th>
+                    {expenseCheque && <th className="px-3 py-2 font-medium">Cheque no.</th>}
+                    {expenseWithTds && <th className="px-3 py-2 text-right font-medium">Bill</th>}
+                    {expenseWithTds && <th className="px-3 py-2 text-right font-medium">TDS</th>}
+                    <th className="px-3 py-2 text-right font-medium">{expenseWithTds ? "Paid" : "Amount"}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {expenseKept.map((r) => {
+                    const line = expenseLine(r);
+                    return (
+                      <tr key={r.key}>
+                        <td className="tabular px-3 py-2">{r.date}</td>
+                        <td className="px-3 py-2">{notesForMonth(expenseForm.reason, r.month)}</td>
+                        <td className="px-3 py-2">{r.receiptNumber.trim() || "–"}</td>
+                        {expenseCheque && <td className="px-3 py-2">{r.chequeNumber.trim()}</td>}
+                        {expenseWithTds && <td className="tabular px-3 py-2 text-right">{formatMoney(line.bill)}</td>}
+                        {expenseWithTds && (
+                          <td className="tabular px-3 py-2 text-right">{line.tds ? formatMoney(line.tds) : "–"}</td>
+                        )}
+                        <td className="tabular px-3 py-2 text-right">{formatMoney(line.paid)}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+                <tfoot>
+                  <tr className="border-t border-slate-200 font-semibold">
+                    <td className="px-3 py-2" colSpan={3 + (expenseCheque ? 1 : 0)}>
+                      Total of {expenseKept.length} entries
+                    </td>
+                    {expenseWithTds && <td className="tabular px-3 py-2 text-right">{formatMoney(expenseTotals.bill)}</td>}
+                    {expenseWithTds && <td className="tabular px-3 py-2 text-right">{formatMoney(expenseTotals.tds)}</td>}
+                    <td className="tabular px-3 py-2 text-right">{formatMoney(expenseTotals.paid)}</td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+            {expenseKept.some((r) => expenseRepeats[r.key]) && (
+              <Alert tone="warning">
+                {expenseKept.filter((r) => expenseRepeats[r.key]).length === 1
+                  ? "One of these months already has"
+                  : `${expenseKept.filter((r) => expenseRepeats[r.key]).length} of these months already have`}{" "}
+                {expenseForm.expenseType} entered{expenseVendor ? ` to ${expenseVendor.name}` : ""}. Go back and check
+                it isn&apos;t the same payment, or tick “Leave out” for that month.
+              </Alert>
+            )}
+            <div className={footerClass}>
+              <button type="button" onClick={() => setConfirmingExpense(false)} className="btn btn-secondary">
+                Back
+              </button>
+              <button type="button" onClick={handleAddExpenseBulk} disabled={submitting} className="btn btn-primary">
+                {submitting ? "Saving…" : `Add ${expenseKept.length} entries`}
+              </button>
+            </div>
+          </div>
+        ) : (
         <form onSubmit={handleAddExpense} className="space-y-4">
           <div className="grid gap-4 sm:grid-cols-2">
             <Field label="Date" required>
@@ -2285,7 +2569,7 @@ export default function TransactionsPage() {
               />
             </Field>
             <Field
-              label="Receipt / voucher no. (optional)"
+              label={expenseBulk.months ? "First voucher no. (optional)" : "Receipt / voucher no. (optional)"}
               htmlFor="expense-receipt"
               hint={
                 expenseNumbers.last ? (
@@ -2308,7 +2592,17 @@ export default function TransactionsPage() {
                 placeholder={expenseNumbers.next ? `e.g. ${expenseNumbers.next}` : "e.g. 001"}
               />
             </Field>
-            <Field label="Amount (₹)" htmlFor="expense-amount" required>
+            <Field
+              label={
+                expenseWithTds
+                  ? "Bill for each month, before TDS (₹)"
+                  : expenseBulk.months
+                    ? "Amount for each month (₹)"
+                    : "Amount (₹)"
+              }
+              htmlFor="expense-amount"
+              required
+            >
               <input
                 id="expense-amount"
                 type="number"
@@ -2356,6 +2650,7 @@ export default function TransactionsPage() {
               entries={transactions}
               yearStart={getFinancialYearRange(year?.year)?.start ?? 0}
               vendorsHref={`/society/${societyId}/year/${yearId}/vendors`}
+              payeeOnly={expenseBulk.months}
             />
           )}
           {expenseForm.expenseType === "TDS Paid" && (
@@ -2368,7 +2663,11 @@ export default function TransactionsPage() {
           <Field
             label="Notes"
             htmlFor="expense-notes"
-            hint="What it was for or who was paid. Shown in the cashbook."
+            hint={
+              expenseBulk.months
+                ? "Who was paid and what for. Each entry adds its month, e.g. “Watchman salary – May 2025”."
+                : "What it was for or who was paid. Shown in the cashbook."
+            }
           >
             <input
               id="expense-notes"
@@ -2378,7 +2677,7 @@ export default function TransactionsPage() {
                 setExpenseForm({ ...expenseForm, reason: e.target.value })
               }
               className="input"
-              placeholder="e.g. Sweeper salary for April"
+              placeholder={expenseBulk.months ? "e.g. Watchman salary" : "e.g. Sweeper salary for April"}
             />
           </Field>
 
@@ -2399,11 +2698,16 @@ export default function TransactionsPage() {
               />
             </Field>
             {expenseForm.paymentMethod === "cheque" && (
-              <Field label="Cheque no." htmlFor="expense-cheque" required>
+              <Field
+                label="Cheque no."
+                htmlFor="expense-cheque"
+                required={!expenseBulk.months}
+                hint={expenseBulk.months ? "Filled in for every month; change it in the table where each month had its own cheque." : undefined}
+              >
                 <input
                   id="expense-cheque"
                   type="text"
-                  required
+                  required={!expenseBulk.months}
                   value={expenseForm.chequeNumber}
                   onChange={(e) =>
                     setExpenseForm({
@@ -2417,12 +2721,236 @@ export default function TransactionsPage() {
             )}
           </div>
 
+          {fyMonths.length > 0 && (
+            <fieldset className="rounded-lg border border-slate-200 p-3">
+              <legend className="px-1 text-sm font-medium text-slate-900">Months</legend>
+              <div className="flex flex-wrap gap-x-6 gap-y-2 text-sm">
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input
+                    type="radio"
+                    name="expense-months"
+                    checked={!expenseBulk.months}
+                    onChange={() => setExpenseBulk(blankExpenseBulk)}
+                  />
+                  One month (the date above)
+                </label>
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input type="radio" name="expense-months" checked={expenseBulk.months} onChange={startExpenseMonths} />
+                  Several months at once
+                </label>
+              </div>
+              {expenseBulk.months && (
+                <div className="mt-3 space-y-3">
+                  <div className="grid grid-cols-2 gap-3">
+                    <Field label="From" htmlFor="expense-months-from">
+                      <select
+                        id="expense-months-from"
+                        className="input"
+                        value={expenseBulk.from}
+                        onChange={(e) => {
+                          const from = e.target.value;
+                          setExpenseBulk((prev) => ({
+                            ...prev,
+                            from,
+                            to: fyMonths.indexOf(prev.to) < fyMonths.indexOf(from) ? from : prev.to,
+                          }));
+                        }}
+                      >
+                        {fyMonths.map((m) => (
+                          <option key={m} value={m}>
+                            {monthName(m)}
+                          </option>
+                        ))}
+                      </select>
+                    </Field>
+                    <Field label="To" htmlFor="expense-months-to">
+                      <select
+                        id="expense-months-to"
+                        className="input"
+                        value={expenseBulk.to}
+                        onChange={(e) => setExpenseBulk((prev) => ({ ...prev, to: e.target.value }))}
+                      >
+                        {fyMonths
+                          .filter((m) => fyMonths.indexOf(m) >= fyMonths.indexOf(expenseBulk.from))
+                          .map((m) => (
+                            <option key={m} value={m}>
+                              {monthName(m)}
+                            </option>
+                          ))}
+                      </select>
+                    </Field>
+                  </div>
+                  {expenseRows.length > 0 && (
+                    <p className="text-sm text-slate-700">
+                      {monthName(expenseRows[0].month)}
+                      {expenseRows.length > 1 ? ` to ${monthName(expenseRows[expenseRows.length - 1].month)}` : ""}:{" "}
+                      <span className="font-medium">
+                        {expenseKept.length} entr{expenseKept.length === 1 ? "y" : "ies"}
+                      </span>
+                      {expenseKept.length < expenseRows.length
+                        ? ` (${expenseRows.length - expenseKept.length} left out)`
+                        : ""}
+                    </p>
+                  )}
+                  <div className="flex flex-wrap gap-x-6 gap-y-2 text-sm">
+                    <label className="flex cursor-pointer items-center gap-2">
+                      <input
+                        type="radio"
+                        name="expense-amounts"
+                        checked={expenseBulk.sameAmount}
+                        onChange={() => setExpenseBulk((prev) => ({ ...prev, sameAmount: true }))}
+                      />
+                      Same amount every month
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-2">
+                      <input
+                        type="radio"
+                        name="expense-amounts"
+                        checked={!expenseBulk.sameAmount}
+                        onChange={() => setExpenseBulk((prev) => ({ ...prev, sameAmount: false }))}
+                      />
+                      Different amount each month
+                    </label>
+                  </div>
+                  {expenseRows.length > 0 && (
+                    <div className="max-h-80 overflow-auto rounded-lg border border-slate-200">
+                      <table className="w-full text-sm">
+                        <thead className="sticky top-0 z-10 bg-slate-50 text-left text-xs text-slate-500">
+                          <tr>
+                            <th className="px-3 py-2 font-medium">Month</th>
+                            <th className="px-3 py-2 font-medium">Voucher no.</th>
+                            {expenseCheque && <th className="px-3 py-2 font-medium">Cheque no.</th>}
+                            <th className="px-3 py-2 text-right font-medium">{expenseWithTds ? "Bill (₹)" : "Amount (₹)"}</th>
+                            {expenseWithTds && <th className="px-3 py-2 text-right font-medium">TDS (₹)</th>}
+                            {expenseWithTds && <th className="px-3 py-2 text-right font-medium">Paid</th>}
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {expenseRows.map((r) => {
+                            const line = expenseLine(r);
+                            const advice = expenseTdsPlan[r.key]?.advice;
+                            return (
+                              <tr key={r.key} className={`align-top ${r.skipped ? "bg-slate-50 text-slate-400" : ""}`}>
+                                <td className="px-3 py-2">
+                                  <div className={`font-medium ${r.skipped ? "text-slate-500 line-through" : "text-slate-900"}`}>
+                                    {monthName(r.month)}
+                                  </div>
+                                  <div className="tabular text-xs text-slate-500">{r.date}</div>
+                                  {expenseIssues[r.key] && (
+                                    <div className="mt-1 text-xs text-red-700">{expenseIssues[r.key]}</div>
+                                  )}
+                                  {expenseRepeats[r.key] && (
+                                    <div className="mt-1 text-xs text-amber-700">{expenseRepeats[r.key]}</div>
+                                  )}
+                                  {(expenseRepeats[r.key] || r.skipped) && (
+                                    <label className="mt-1 flex cursor-pointer items-center gap-2 text-xs text-slate-700">
+                                      <input
+                                        type="checkbox"
+                                        checked={r.skipped}
+                                        onChange={(e) => editExpenseMonth(r.key, { skip: e.target.checked })}
+                                      />
+                                      Leave out
+                                    </label>
+                                  )}
+                                </td>
+                                <td className="px-3 py-2">
+                                  <input
+                                    type="text"
+                                    className="input w-28"
+                                    aria-label={`Voucher no. for ${monthName(r.month)}`}
+                                    disabled={r.skipped}
+                                    value={r.receiptNumber}
+                                    onChange={(e) => editExpenseMonth(r.key, { receiptNumber: e.target.value })}
+                                  />
+                                </td>
+                                {expenseCheque && (
+                                  <td className="px-3 py-2">
+                                    <input
+                                      type="text"
+                                      className="input w-28"
+                                      aria-label={`Cheque no. for ${monthName(r.month)}`}
+                                      disabled={r.skipped}
+                                      value={r.chequeNumber}
+                                      onChange={(e) => editExpenseMonth(r.key, { chequeNumber: e.target.value })}
+                                    />
+                                  </td>
+                                )}
+                                <td className="px-3 py-2 text-right">
+                                  {expenseBulk.sameAmount || r.skipped ? (
+                                    <span className="tabular">{line.bill > 0 && !r.skipped ? formatMoney(line.bill) : "–"}</span>
+                                  ) : (
+                                    <input
+                                      type="number"
+                                      inputMode="decimal"
+                                      step="0.01"
+                                      className="input w-32 text-right"
+                                      aria-label={`${expenseWithTds ? "Bill" : "Amount"} for ${monthName(r.month)}`}
+                                      disabled={r.skipped}
+                                      value={r.amount}
+                                      onChange={(e) => editExpenseMonth(r.key, { amount: e.target.value })}
+                                    />
+                                  )}
+                                </td>
+                                {expenseWithTds && (
+                                  <td className="px-3 py-2 text-right">
+                                    {r.skipped ? (
+                                      "–"
+                                    ) : (
+                                      <input
+                                        type="number"
+                                        inputMode="decimal"
+                                        min="0"
+                                        step="1"
+                                        className="input w-24 text-right"
+                                        aria-label={`TDS for ${monthName(r.month)}`}
+                                        title={advice?.reason}
+                                        value={expenseBulk.edits[r.key]?.tds ?? String(line.tds)}
+                                        onChange={(e) => editExpenseMonth(r.key, { tds: e.target.value })}
+                                      />
+                                    )}
+                                  </td>
+                                )}
+                                {expenseWithTds && (
+                                  <td className="tabular px-3 py-2 text-right">
+                                    {line.bill > 0 && !r.skipped ? formatMoney(line.paid) : "–"}
+                                  </td>
+                                )}
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                        <tfoot>
+                          <tr className="border-t border-slate-200 font-semibold">
+                            <td className="px-3 py-2" colSpan={expenseCheque ? 3 : 2}>
+                              Total of {expenseKept.length} month{expenseKept.length === 1 ? "" : "s"}
+                            </td>
+                            <td className="tabular px-3 py-2 text-right">{formatMoney(expenseTotals.bill)}</td>
+                            {expenseWithTds && (
+                              <td className="tabular px-3 py-2 text-right">{formatMoney(expenseTotals.tds)}</td>
+                            )}
+                            {expenseWithTds && (
+                              <td className="tabular px-3 py-2 text-right">{formatMoney(expenseTotals.paid)}</td>
+                            )}
+                          </tr>
+                        </tfoot>
+                      </table>
+                    </div>
+                  )}
+                  <p className="text-xs text-slate-500">
+                    Each month gets its own entry, dated the same day of that month as the date above
+                    {expenseForm.receiptNumber.trim() ? ", with voucher numbers following on from the first" : ""}.
+                    Change any of them in the table.
+                    {expenseWithTds
+                      ? " TDS starts in the month the year's payments to this payee cross the limit, and covers the earlier months then."
+                      : ""}
+                  </p>
+                </div>
+              )}
+            </fieldset>
+          )}
+
           <div className={footerClass}>
-            <button
-              type="button"
-              onClick={() => setIsExpenseModalOpen(false)}
-              className="btn btn-secondary"
-            >
+            <button type="button" onClick={closeExpense} className="btn btn-secondary">
               Cancel
             </button>
             <button
@@ -2430,10 +2958,15 @@ export default function TransactionsPage() {
               disabled={submitting}
               className="btn btn-primary"
             >
-              {submitting ? "Saving…" : "Add expense"}
+              {submitting
+                ? "Saving…"
+                : expenseBulk.months
+                  ? `Next: check ${expenseKept.length} month${expenseKept.length === 1 ? "" : "s"}`
+                  : "Add expense"}
             </button>
           </div>
         </form>
+        )}
       </Modal>
 
       {/* Edit entry */}
