@@ -81,7 +81,12 @@ const noIndex = new Set<string>();
 
 const isIndexError = (error: unknown) => /index not defined/i.test(String((error as Error)?.message || error));
 
-async function readWhere(path: string, child: string, value: string) {
+/**
+ * Records whose `child` equals `value`. Without the index in the published
+ * database rules the query is refused ("Index not defined"): then the whole
+ * list is read and filtered here (older rules allow that).
+ */
+export async function readWhere(path: string, child: string, value: string) {
   if (!noIndex.has(`${path}:${child}`)) {
     try {
       const snap = await get(query(ref(db, path), orderByChild(child), equalTo(value)));

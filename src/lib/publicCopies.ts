@@ -3,8 +3,9 @@
  * portal – goes when what it was copied from is deleted. The changes are
  * saved in the same update as the deletion.
  */
-import { equalTo, get, orderByChild, query, ref } from "firebase/database";
+import { get, ref } from "firebase/database";
 import { db } from "@/lib/firebase";
+import { readWhere } from "@/lib/access";
 import type { StatementLink } from "@/lib/publicStatement";
 import { type CopiesScope, type PortalEntry, emailChangeUpdates, publicCopiesUpdates } from "@/lib/memberPortal";
 
@@ -27,8 +28,10 @@ export async function removePublicCopies(scope: CopiesScope): Promise<Record<str
       ? get(ref(db, `financialYears/${scope.yearId}/statementLinks`)).then((snap) => {
           links[scope.yearId] = snap.val();
         })
-      : get(query(ref(db, "financialYears"), orderByChild("societyId"), equalTo(scope.societyId))).then((snap) => {
-          Object.entries((snap.val() || {}) as Record<string, { statementLinks?: Record<string, StatementLink> }>).forEach(
+      : // The society's years: through readWhere, which still works where the
+        // published rules don't have the societyId index yet.
+        readWhere("financialYears", "societyId", scope.societyId).then((found) => {
+          Object.entries(found as Record<string, { statementLinks?: Record<string, StatementLink> }>).forEach(
             ([yearId, year]) => {
               links[yearId] = year?.statementLinks || null;
             },
