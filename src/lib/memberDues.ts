@@ -786,6 +786,18 @@ export function isIncomeFromMember(
   return normaliseName(t.memberName) === normaliseName(member.name);
 }
 
+/**
+ * "A - 101" for the member an income entry is from; "" for expenses, other
+ * income (bank interest …) and names found in more than one flat.
+ */
+export function entryLocation(t: DuesTransaction, members: DuesMember[]): string {
+  if (!t.memberId && !normaliseName(t.memberName)) return "";
+  const found = new Set(
+    members.filter((m) => isIncomeFromMember(t, m)).map(formatMemberLocation).filter(Boolean),
+  );
+  return found.size === 1 ? Array.from(found)[0] : "";
+}
+
 /** Expenses have no memberId; a refund names the member in its notes. */
 export function isExpenseToMember(
   t: DuesTransaction,

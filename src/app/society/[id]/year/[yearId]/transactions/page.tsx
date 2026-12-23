@@ -44,6 +44,7 @@ import {
   rowProblems,
 } from "@/lib/bulkEntries";
 import {
+  entryLocation,
   formatMemberLocation,
   formatMemberOptionLabel,
   isChargeableMonth,
@@ -1802,6 +1803,7 @@ export default function TransactionsPage() {
                 {visibleEntries.map((t) => {
                   const income = t.transactionType === "income";
                   const head = entryHead(t);
+                  const room = entryLocation(t, members);
                   return (
                     <li key={t.id} className="flex gap-3 px-4 py-3.5">
                       <EntryIcon income={income} />
@@ -1815,7 +1817,7 @@ export default function TransactionsPage() {
                           </span>
                         </div>
                         <p className="mt-0.5 text-xs text-slate-500">
-                          {formatDate(t.date)} ·{" "}
+                          {formatDate(t.date)} · {room ? `Room ${room} · ` : ""}
                           {head || (income ? "Income" : "Expense")}
                         </p>
                         <p className="text-xs text-slate-500">
@@ -1840,13 +1842,14 @@ export default function TransactionsPage() {
 
               {/* Tablets and up: table */}
               <div className="hidden overflow-x-auto md:block">
-                <table className="table">
+                <table className="table [&_td]:px-2.5 [&_th]:px-2.5">
                   <thead>
                     <tr>
                       <th>Date</th>
+                      <th>Room no.</th>
                       <th>Details</th>
                       <th>Head</th>
-                      <th>Receipt / Cheque no.</th>
+                      <th className="whitespace-normal">Receipt / Cheque no.</th>
                       <th>Method</th>
                       <th className="num">Amount</th>
                       <th>
@@ -1863,6 +1866,9 @@ export default function TransactionsPage() {
                         <tr key={t.id}>
                           <td className="whitespace-nowrap text-slate-600">
                             {formatDate(t.date)}
+                          </td>
+                          <td className="whitespace-nowrap text-slate-600">
+                            {entryLocation(t, members) || <span className="text-slate-400">—</span>}
                           </td>
                           <td>
                             <div className="flex items-start gap-2.5">

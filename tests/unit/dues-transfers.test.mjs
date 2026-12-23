@@ -55,3 +55,22 @@ test("member dues: flat sold during the year", () => {
   check('relevant: inactive seller with carried balance still listed', d.isStatementRelevant(st.get('p1'), '2026-2027'));
   check('flat order kept, owners together', d.orderMembersByFlat([other, p2, q1, p1]).map(m => m.id).join() === 'o,p1,p2,q1', d.orderMembersByFlat([other, p2, q1, p1]).map(m => m.id).join());
 });
+
+test("room number of an entry in the transactions table", () => {
+  const members = [
+    { id: "a", name: "Meena S.Kulkarni", wing: "A", flatNumber: "101" },
+    { id: "b", name: "Prakash L.More", wing: "", flatNumber: "G-002" },
+    { id: "c1", name: "Asha Joshi", wing: "A", flatNumber: "201" },
+    { id: "c2", name: "Asha Joshi", wing: "A", flatNumber: "202" },
+  ];
+  const income = (extra) => ({ id: "x", date: 0, amount: 1, transactionType: "income", ...extra });
+  const room = (t) => d.entryLocation(t, members);
+  assert.equal(room(income({ memberId: "a", memberName: "Old spelling" })), "A - 101", "by member");
+  assert.equal(room(income({ memberName: " prakash l.more " })), "G-002", "older entry, by name; no wing");
+  assert.equal(room(income({ memberId: "c2", memberName: "Asha Joshi" })), "A - 202", "one of two flats");
+  assert.equal(room(income({ memberName: "Asha Joshi" })), "", "name in two flats: not guessed");
+  assert.equal(room(income({ memberId: "gone", memberName: "Asha Joshi" })), "", "deleted member");
+  assert.equal(room(income({ memberName: "Bank Interest" })), "", "not from a member");
+  assert.equal(room(income({})), "", "no name");
+  assert.equal(room({ ...income({ memberId: "a" }), transactionType: "expense" }), "", "expense");
+});
