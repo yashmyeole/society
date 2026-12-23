@@ -25,6 +25,7 @@ import type { OpeningItem } from "@/lib/brs";
 import type { ChartConfig, FixedDeposit, Journal, OpeningBalanceItem } from "@/lib/accounts";
 import type { Vendor } from "@/lib/tds";
 import type { YearBudget } from "@/lib/budget";
+import type { LastYearFigures } from "@/lib/finalStatements";
 import type { MemberRegister } from "@/lib/registers";
 import type { SentMark } from "@/lib/send";
 
@@ -68,6 +69,8 @@ export interface YearData {
   journals?: Record<string, Omit<Journal, "id">>;
   /** Budget per income/expense account (see budget.ts). */
   budget?: YearBudget | null;
+  /** Income and expenditure of the year before, when it isn't in the app (see finalStatements.ts). */
+  lastYearFigures?: LastYearFigures | null;
   /** Heads setup frozen when the year was locked. */
   chartSnapshot?: ChartConfig | null;
   lock?: unknown;

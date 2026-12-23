@@ -437,6 +437,50 @@ input[type="date"]::-webkit-outer-spin-button {
     background: var(--surface-muted);
     font-weight: 700;
   }
+  /* Name of the account or book above its columns */
+  .table thead th.table-title {
+    color: var(--text);
+    font-size: 0.875rem;
+    letter-spacing: 0;
+    text-transform: none;
+    white-space: normal;
+  }
+
+  /*
+   * Year-end statements with two sides, ruled like the paper ones: lines
+   * between the columns, none between the rows.
+   */
+  .statement {
+    width: 100%;
+    border: 1px solid #64748b;
+    border-collapse: collapse;
+    font-size: 0.8125rem;
+    line-height: 1.4;
+  }
+  .statement th,
+  .statement td {
+    padding: 0.25rem 0.5rem;
+    border-right: 1px solid #64748b;
+    border-left: 1px solid #64748b;
+    vertical-align: top;
+  }
+  .statement th {
+    border-bottom: 1px solid #64748b;
+    font-weight: 700;
+    text-align: center;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+  .statement .indent {
+    padding-left: 1.5rem;
+  }
+  .statement tbody tr:first-child td {
+    padding-top: 0.625rem;
+  }
+  .statement .total td {
+    border-top: 1px solid #64748b;
+    font-weight: 700;
+  }
 
   /* ------------------------------------------------------------------ */
   /* Badges and alerts                                                   */
@@ -580,5 +624,113 @@ input[type="date"]::-webkit-outer-spin-button {
   .table td {
     padding-top: 0.3rem !important;
     padding-bottom: 0.3rem !important;
+  }
+
+  /* A part of the year-end accounts; it may run over several pages. */
+  .print-part {
+    margin: 0 !important;
+    padding: 0 !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+  }
+  /* Statements with last year's figures need the paper sideways. */
+  @page wide {
+    size: A4 landscape;
+    margin: 12mm;
+  }
+  .print-wide {
+    page: wide;
+  }
+  .statement {
+    /* A little narrower than the page, which would cut off the border. */
+    width: calc(100% - 2px);
+    margin-inline: 1px;
+    font-size: 9pt;
+    line-height: 1.25;
+  }
+  .statement th,
+  .statement td {
+    padding-top: 0.125rem;
+    padding-bottom: 0.125rem;
+  }
+  .signatures {
+    break-inside: avoid;
+    break-before: avoid;
+  }
+
+  /* The full report (Final accounts → Print all): numbered pages, each part on a new one. */
+  @page report {
+    size: A4;
+    margin: 12mm;
+    @bottom-right {
+      content: "Page " counter(page) " of " counter(pages);
+      font-family: sans-serif;
+      font-size: 8pt;
+    }
+  }
+  @page report-wide {
+    size: A4 landscape;
+    margin: 12mm;
+    @bottom-right {
+      content: "Page " counter(page) " of " counter(pages);
+      font-family: sans-serif;
+      font-size: 8pt;
+    }
+  }
+  .report > * {
+    page: report;
+  }
+  .report > .print-wide {
+    page: report-wide;
+  }
+  .report > * + * {
+    break-before: page;
+  }
+  .report .table {
+    font-size: 8.5pt;
+  }
+  .report .table th,
+  .report .table td {
+    padding: 0.125rem 0.375rem !important;
+  }
+  .report .table th {
+    font-size: 7.5pt;
+    letter-spacing: 0;
+  }
+  .report .table th.table-title {
+    font-size: 10pt;
+  }
+  .report .table tr {
+    break-inside: avoid;
+  }
+  .report .text-in,
+  .report .text-out {
+    color: inherit;
+  }
+  /* The same columns in every ledger and in every book. */
+  .report .book {
+    table-layout: fixed;
+  }
+  .report .book td {
+    overflow-wrap: anywhere;
+  }
+  .report .col-date,
+  .report .col-number {
+    width: 11%;
+  }
+  .report .col-money {
+    width: 12.5%;
+  }
+  .report .col-balance {
+    width: 15%;
+  }
+  /* Totals once at the end, not at the foot of every page. */
+  .report .table tfoot {
+    display: table-row-group;
+  }
+  /* Short ledgers and books stay in one piece. */
+  .print-keep {
+    break-inside: avoid;
   }
 }

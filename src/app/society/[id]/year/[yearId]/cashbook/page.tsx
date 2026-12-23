@@ -11,6 +11,7 @@ import { saveChanges, saveErrorMessage } from "@/lib/audit";
 import { activeEntries } from "@/lib/entries";
 import { SearchableSelect } from "@/components/SearchableSelect";
 import { BankAccountDialog } from "@/components/BankAccountDialog";
+import { BookTable } from "@/components/BookTable";
 import { Icon, type IconName } from "@/components/Icon";
 import { Alert, Field, PageHeader, PageLoader, StatCard } from "@/components/ui";
 import { formatMoney } from "@/lib/format";
@@ -35,12 +36,9 @@ import {
   bankOpenings,
   openingsFromLastYear,
 } from "@/lib/banks";
-import { cashBalances, cashEffect } from "@/lib/cash";
+import { type Book, bookOf, isMoneyOut, monthKey } from "@/lib/books";
+import { cashBalances } from "@/lib/cash";
 import { findPreviousYear } from "@/lib/memberDues";
-
-/** Money going out: an expense, or a reversed receipt (e.g. a bounced cheque). */
-const isMoneyOut = (t: { transactionType: string; type?: string }) =>
-  t.transactionType === "expense" || t.type === "debit";
 
 interface Transaction {
   id: string;
@@ -75,43 +73,12 @@ interface Society {
   accounts?: ChartConfig;
 }
 
-/** The bank book of one account, or the cash book, for the chosen period. */
-interface Book {
-  entries: Transaction[];
-  opening: number;
-  income: number;
-  expense: number;
-  closing: number;
-  /** Balance after each entry. */
-  balances: number[];
-}
-
-function bookOf(entries: Transaction[], opening: number): Book {
-  const book: Book = { entries, opening, income: 0, expense: 0, closing: opening, balances: [] };
-  entries.forEach((t) => {
-    if (isMoneyOut(t)) book.expense += t.amount;
-    else book.income += t.amount;
-    book.closing += cashEffect(t);
-    book.balances.push(book.closing);
-  });
-  return book;
-}
-
-const monthKeyFromDate = (date: number) => {
-  const d = new Date(date);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
-};
-
 /*
  * The bank and cash books are captured by html2canvas for the PDF export.
  * html2canvas cannot read Tailwind's oklch colours (it throws), so
  * everything inside #cashbook-content uses the design-system classes
  * (.card, .table, .text-in, .text-out), which are plain hex, or hex values.
  */
-
-function Dash() {
-  return <span className="text-[#94a3b8]">—</span>;
-}
 
 function BookSection({
   title,
@@ -130,99 +97,6 @@ function BookSection({
       </div>
       {children}
     </section>
-  );
-}
-
-function BookTable({ book, emptyText }: { book: Book; emptyText: string }) {
-  const { entries, opening, closing } = book;
-  return (
-    <div className="overflow-x-auto">
-      <table className="table min-w-[46rem]">
-        <thead>
-          <tr>
-            <th>Date</th>
-            <th>Receipt no.</th>
-            <th>Cheque no.</th>
-            <th>Details</th>
-            <th className="num">Debit</th>
-            <th className="num">Credit</th>
-            <th className="num">Balance</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td colSpan={6} className="font-semibold">
-              Opening balance
-            </td>
-            <td className="num font-bold">{formatMoney(opening)}</td>
-          </tr>
-          {entries.length === 0 ? (
-            <tr>
-              <td colSpan={7} className="py-6 text-center text-[#64748b]">
-                {emptyText}
-              </td>
-            </tr>
-          ) : (
-            entries.map((trans, index) => {
-              const balance = book.balances[index];
-              const details =
-                trans.transactionType === "income"
-                  ? `${trans.memberName || ""}${trans.type === "debit" ? " (receipt reversed)" : ""}`
-                  : trans.reason || trans.expenseType;
-              return (
-                <tr key={trans.id}>
-                  <td className="whitespace-nowrap">
-                    {formatDate(trans.date)}
-                  </td>
-                  <td>{trans.receiptNumber || <Dash />}</td>
-                  <td>{trans.chequeNumber || <Dash />}</td>
-                  <td>{details || <Dash />}</td>
-                  <td className="num">
-                    {isMoneyOut(trans) ? (
-                      <span className="text-out">
-                        {formatMoney(trans.amount)}
-                      </span>
-                    ) : (
-                      <Dash />
-                    )}
-                  </td>
-                  <td className="num">
-                    {!isMoneyOut(trans) ? (
-                      <span className="text-in">
-                        {formatMoney(trans.amount)}
-                      </span>
-                    ) : (
-                      <Dash />
-                    )}
-                  </td>
-                  <td
-                    className={`num font-bold ${balance < 0 ? "text-out" : ""}`}
-                  >
-                    {formatMoney(balance)}
-                  </td>
-                </tr>
-              );
-            })
-          )}
-        </tbody>
-        <tfoot>
-          {entries.length > 0 && (
-            <tr>
-              <td colSpan={4}>Total</td>
-              <td className="num text-out">{formatMoney(book.expense)}</td>
-              <td className="num text-in">{formatMoney(book.income)}</td>
-              <td className="num">{formatMoney(closing)}</td>
-            </tr>
-          )}
-          <tr>
-            <td colSpan={6}>Closing balance</td>
-            <td className={`num ${closing < 0 ? "text-out" : ""}`}>
-              {formatMoney(closing)}
-            </td>
-          </tr>
-        </tfoot>
-      </table>
-    </div>
   );
 }
 
@@ -391,7 +265,7 @@ export default function CashbookPage() {
   const availableMonths = useMemo(() => {
     const months = new Set<string>();
     transactions.forEach((transaction) => {
-      months.add(monthKeyFromDate(transaction.date));
+      months.add(monthKey(transaction.date));
     });
     return Array.from(months).sort((a, b) => b.localeCompare(a));
   }, [transactions]);
@@ -405,7 +279,7 @@ export default function CashbookPage() {
   const selectedTransactions = useMemo(() => {
     if (selectedMonth === "all") return transactions;
     return transactions.filter((transaction) => {
-      return monthKeyFromDate(transaction.date) === selectedMonth;
+      return monthKey(transaction.date) === selectedMonth;
     });
   }, [transactions, selectedMonth]);
 
@@ -416,7 +290,7 @@ export default function CashbookPage() {
     const prior =
       selectedMonth === "all"
         ? []
-        : transactions.filter((t) => monthKeyFromDate(t.date) < selectedMonth);
+        : transactions.filter((t) => monthKey(t.date) < selectedMonth);
     const bankOpen = bankBalances(prior, openings);
     return {
       banks: bankAccountsOf(chartOfYear(year, society?.accounts), transactions, openings, previousClosing?.banks).map(

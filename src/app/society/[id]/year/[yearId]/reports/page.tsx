@@ -94,7 +94,7 @@ const GROUPS: Array<{ title: string; description: string; reports: ReportLink[] 
     reports: [
       {
         title: "Final accounts",
-        description: "Income and expenditure account and balance sheet.",
+        description: "Receipt & payment, income & expenditure and balance sheet. “Print all” there prints them with every ledger and the monthly bank and cash books.",
         icon: "file",
         path: "/accounts",
         word: true,

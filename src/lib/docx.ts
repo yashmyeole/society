@@ -148,7 +148,7 @@ function sectionProps(landscape: boolean): string {
   return `<w:sectPr><w:pgSz w:w="${w}" w:h="${h}"${landscape ? ' w:orient="landscape"' : ""}/><w:pgMar w:top="${MARGIN}" w:right="${MARGIN}" w:bottom="${MARGIN}" w:left="${MARGIN}" w:header="425" w:footer="425" w:gutter="0"/></w:sectPr>`;
 }
 
-const isLandscape = (t: ExcelTable) => t.columns.length > 6;
+export const isLandscape = (t: ExcelTable) => t.landscape ?? t.columns.length > 6;
 
 function table(t: ExcelTable): string {
   const usable = (isLandscape(t) ? A4.h : A4.w) - 2 * MARGIN;

@@ -210,6 +210,23 @@ society already had (`banks.ts`), so no old record changes. Money moved from
 one account to another is entered twice under Contra, like cash put into the
 bank. An account can be removed only while nothing is recorded under it.
 
+### Year-end reports as the auditor sets them out (December 2026)
+
+**Year-end & setup → Final accounts** opens with the Receipt & Payment A/c,
+and shows it, the Income & Expenditure A/c and the Balance Sheet with two sides
+next to each other, last year's figures beside this year's, and places to sign.
+The layout is decided once, in `finalStatements.ts`, for the screen, the print,
+Word and Excel; the figures are those of `accounts.ts` as before.
+
+* Last year's column comes from that year's books. When that year isn't in the
+  app, its income and expenditure can be typed once from the printed account
+  (`financialYears/{id}/lastYearFigures`); the balance sheet uses the opening
+  balances from Setup.
+* **Print all** makes one document: the three statements, the trial balance,
+  the ledger of every account, and the bank and cash books month by month
+  (`books.ts`, shared with the Cash & bank page). Bank and cash ledgers show
+  the total of each month, as every entry is in the monthly books.
+
 ---
 
 ## 3. Review of the plan (what changed after re-thinking)

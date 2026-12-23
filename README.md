@@ -224,6 +224,12 @@ To hand the super admin to another account, put its uid (Firebase console → Au
 - **Word file** opens the report and downloads it as a .docx (Microsoft Word, Google Docs, WPS Office); each report page also has Word and Excel buttons with the same figures
 - **Sample Word file** shows what the reports look like with made-up figures; the same sample is in `docs/sample-reports/`
 
+### 7. Year-end Reports
+
+- **Year-end & setup → Final accounts** has the Receipt & Payment A/c, the Income & Expenditure A/c and the Balance Sheet, set out with two sides like the auditor's
+- **Print all** makes one document of them, with the trial balance, the ledger of every account, and the bank and cash books month by month (choose "Save as PDF" in the print window to keep it as a file)
+- If last year isn't in the app, its income and expenditure can be typed once on the Income & Expenditure tab; last year's balance sheet comes from the opening balances in **Setup**
+
 ## Key Features Explained
 
 ### Authentication

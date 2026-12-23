@@ -1,4 +1,5 @@
 import ExcelJS from "exceljs";
+import { isLandscape } from "@/lib/docx";
 import { downloadWorkbook } from "@/lib/ledgerExcel";
 
 export interface ExcelColumn {
@@ -20,6 +21,8 @@ export interface ExcelTable {
   footer?: ExcelCell[][];
   /** Notes below the table. */
   notes?: string[];
+  /** Print sideways (otherwise only tables with more than 6 columns are). */
+  landscape?: boolean;
 }
 
 const border = {
@@ -49,7 +52,7 @@ export async function downloadTables(tables: ExcelTable[], filename: string) {
   const used = new Set<string>();
   tables.forEach((t) => {
     const sheet = workbook.addWorksheet(sheetName(t.sheet, used), {
-      pageSetup: { paperSize: 9, orientation: t.columns.length > 6 ? "landscape" : "portrait", fitToPage: true, fitToWidth: 1, fitToHeight: 0 },
+      pageSetup: { paperSize: 9, orientation: isLandscape(t) ? "landscape" : "portrait", fitToPage: true, fitToWidth: 1, fitToHeight: 0 },
     });
     sheet.columns = t.columns.map((c) => ({ width: c.width ?? (c.money ? 15 : 20) }));
 
@@ -99,7 +102,7 @@ export async function downloadTables(tables: ExcelTable[], filename: string) {
   await downloadWorkbook(workbook, filename);
 }
 
-/** "Nav Riddhi Siddhi CHS – Defaulters – FY 2025-2026.xlsx" style names, safe for files. */
+/** "Sample Society - Defaulters - 2025-2026.xlsx" style names, safe for files. */
 export function fileName(...parts: string[]): string {
   return `${parts
     .filter(Boolean)
