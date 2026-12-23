@@ -198,6 +198,18 @@ reconciliation) · Ledger · Billing · **Members** (Members | Registers) ·
    no extra package) with the same figures as its Excel file, and a sample
    with made-up figures shows what they look like.
 
+### Several bank accounts (December 2026)
+
+**Cash & bank → Add bank account.** Until a second account is added,
+everything looks and works as with one. From then on, money received or paid
+by cheque, UPI or bank transfer asks which account it went through, and each
+account has its own opening balance, bank book, bank check (reconciliation)
+and line in the reports, balance sheet and Tally export; together they always
+come to the total bank balance. Entries made before belong to the account the
+society already had (`banks.ts`), so no old record changes. Money moved from
+one account to another is entered twice under Contra, like cash put into the
+bank. An account can be removed only while nothing is recorded under it.
+
 ---
 
 ## 3. Review of the plan (what changed after re-thinking)

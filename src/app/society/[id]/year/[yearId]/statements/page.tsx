@@ -8,6 +8,7 @@ import { DocumentHeader } from "@/components/DocumentHeader";
 import { Alert, Badge, EmptyState, PageHeader, PageLoader } from "@/components/ui";
 import { formatAmount, formatMoney, monthName } from "@/lib/format";
 import { formatDate } from "@/lib/dateFormat";
+import { bankAccountsOf, bankBalances, bankIdOf, bankOpenings, bankTotal, openingsFromLastYear } from "@/lib/banks";
 import { cashBalances } from "@/lib/cash";
 import {
   type MemberStatement,
@@ -29,6 +30,7 @@ import {
 import { type ExcelTable, fileName } from "@/lib/tableExcel";
 import { type FileKind, saveTables } from "@/lib/reportFiles";
 import { AutoDownload } from "@/components/AutoDownload";
+import { chartFor } from "@/lib/useAccounts";
 import { useYearData } from "@/lib/useYearData";
 
 type Tab = "checks" | "rp" | "dues" | "register" | "receipts";
@@ -63,7 +65,17 @@ export default function ReportsPage() {
 
   const report = useMemo(() => {
     const year = data.year;
-    const opening = { bank: Number(year?.bankOpeningBalance) || 0, cash: Number(year?.cashOpeningBalance) || 0 };
+    const openings = bankOpenings(year);
+    const opening = { bank: bankTotal(openings), cash: Number(year?.cashOpeningBalance) || 0 };
+    const closings = bankBalances(data.transactions, openings);
+    const banks = bankAccountsOf(chartFor(data), data.transactions, openings);
+    const severalBanks = banks.length > 1;
+    /** With several accounts: each one this year used, for the receipts and payments account. */
+    const rpBanks: RPBank[] = severalBanks
+      ? banks
+          .filter((b) => openings[b.id] || data.transactions.some((t) => bankIdOf(t) === b.id))
+          .map((b) => ({ name: b.name, opening: openings[b.id] || 0, closing: closings[b.id] || 0 }))
+      : [];
     const relevant: MemberStatement[] = orderMembersByFlat(data.members)
       .map((m) => data.statements.get(m.id))
       .filter((s): s is MemberStatement => !!s && isStatementRelevant(s, yearLabel));
@@ -79,15 +91,25 @@ export default function ReportsPage() {
     const receiptCheck = checkReceiptNumbers(data.yearEntries);
     const ageing = relevant.map((s) => ageDues(s, yearLabel, asOf)).filter((a): a is NonNullable<typeof a> => !!a);
     const lowestCash = lowestCashBalance(data.transactions, opening.cash);
-    let openingMismatch: { bank: number; cash: number } | null = null;
+    let openingMismatch: Parameters<typeof buildChecks>[0]["openingMismatch"] = null;
     if (data.previousYear) {
-      const prev = cashBalances(data.previousTransactions, {
-        bank: data.previousYear.bankOpeningBalance,
-        cash: data.previousYear.cashOpeningBalance,
-      });
-      const bank = Math.round((opening.bank - prev.bank) * 100) / 100;
-      const cash = Math.round((opening.cash - prev.cash) * 100) / 100;
-      if (Math.abs(bank) > 0.004 || Math.abs(cash) > 0.004) openingMismatch = { bank, cash };
+      const last = openingsFromLastYear(
+        openings,
+        bankBalances(data.previousTransactions, bankOpenings(data.previousYear)),
+      );
+      const differences = banks
+        .filter((b) => b.id in last)
+        .map((b) => ({ name: b.name, amount: Math.round(((openings[b.id] || 0) - last[b.id]) * 100) / 100 }))
+        .filter((d) => Math.abs(d.amount) > 0.004);
+      const prevCash = cashBalances(data.previousTransactions, { cash: data.previousYear.cashOpeningBalance }).cash;
+      const cash = Math.round((opening.cash - prevCash) * 100) / 100;
+      if (differences.length || Math.abs(cash) > 0.004) {
+        openingMismatch = {
+          bank: differences.reduce((sum, d) => sum + d.amount, 0),
+          cash,
+          ...(severalBanks ? { banks: differences } : {}),
+        };
+      }
     }
     const checks = buildChecks({
       society: data.society,
@@ -101,7 +123,7 @@ export default function ReportsPage() {
       formatMoney,
       formatDate,
     });
-    return { rp, dues, register, receiptCheck, checks };
+    return { rp, rpBanks, severalBanks, dues, register, receiptCheck, checks };
   }, [data, yearLabel, asOf]);
 
   const pickTab = (next: Tab) => {
@@ -113,7 +135,7 @@ export default function ReportsPage() {
     setExporting(true);
     try {
       const title = (name: string) => [data.society.name || "Society", `${name} – ${fy}`];
-      const { rp, dues, register, receiptCheck } = report;
+      const { rp, rpBanks, dues, register, receiptCheck } = report;
       const tables: ExcelTable[] = [
         {
           sheet: "Receipts & Payments",
@@ -124,7 +146,7 @@ export default function ReportsPage() {
             { header: "Payments", width: 36 },
             { header: "Amount", money: true },
           ],
-          rows: rpRows(rp).map(([r, ra, p, pa]) => [r, ra, p, pa]),
+          rows: rpRows(rp, rpBanks).map(([r, ra, p, pa]) => [r, ra, p, pa]),
         },
         {
           sheet: "Member dues",
@@ -262,14 +284,19 @@ export default function ReportsPage() {
           data={data}
           title="Receipts and payments account"
           subtitle={`For the year ${fy.replace("FY ", "")} (1 April – 31 March)`}
-          note="Money actually received and paid in the year, by head. Contra entries (cash deposited in or withdrawn from the bank) are left out as they are neither."
+          note={`Money actually received and paid in the year, by head. Contra entries (cash deposited in or withdrawn from the bank${
+            report.severalBanks ? ", or moved between bank accounts" : ""
+          }) are left out as they are neither.`}
         >
-          <RPTable rows={rpRows(report.rp)} />
+          <RPTable rows={rpRows(report.rp, report.rpBanks)} />
           {Math.abs(report.rp.contraNet) > 0.004 && (
             <div className="mt-3 no-print">
               <Alert tone="warning" title="Contra entries don't pair up">
-                Money moved into the bank and out of cash (or the other way) should be recorded as two
-                equal entries. They differ by {formatMoney(Math.abs(report.rp.contraNet))}.
+                {report.severalBanks
+                  ? "Money moved between cash and bank, or between two bank accounts,"
+                  : "Money moved into the bank and out of cash (or the other way)"}{" "}
+                should be recorded as two equal entries. They differ by{" "}
+                {formatMoney(Math.abs(report.rp.contraNet))}.
               </Alert>
             </div>
           )}
@@ -402,11 +429,22 @@ function ChecksView({
 
 type RPRow = [string, number | null, string, number | null, boolean?];
 
-function rpRows(rp: ReturnType<typeof buildReceiptsPayments>): RPRow[] {
+interface RPBank {
+  name: string;
+  opening: number;
+  closing: number;
+}
+
+function rpRows(rp: ReturnType<typeof buildReceiptsPayments>, banks: RPBank[]): RPRow[] {
+  // One line for the bank, or one for each account when there are several.
+  const atBank = (key: "opening" | "closing"): Array<[string, number]> =>
+    banks.length
+      ? banks.map((b) => [`   Cash at bank – ${b.name}`, b[key]])
+      : [["   Cash at bank", rp[key].bank]];
   const left: Array<[string, number | null, boolean?]> = [
     ["Opening balance", null, true],
     ["   Cash in hand", rp.opening.cash],
-    ["   Cash at bank", rp.opening.bank],
+    ...atBank("opening"),
     ...rp.receipts.map((r) => [r.head, r.amount] as [string, number]),
   ];
   if (rp.contraNet > 0.004) left.push(["Contra entries not matched", rp.contraNet]);
@@ -414,7 +452,7 @@ function rpRows(rp: ReturnType<typeof buildReceiptsPayments>): RPRow[] {
     ...rp.payments.map((p) => [p.head, p.amount] as [string, number]),
   ];
   if (rp.contraNet < -0.004) right.push(["Contra entries not matched", -rp.contraNet]);
-  right.push(["Closing balance", null, true], ["   Cash in hand", rp.closing.cash], ["   Cash at bank", rp.closing.bank]);
+  right.push(["Closing balance", null, true], ["   Cash in hand", rp.closing.cash], ...atBank("closing"));
   const rows: RPRow[] = [];
   for (let i = 0; i < Math.max(left.length, right.length); i++) {
     rows.push([left[i]?.[0] ?? "", left[i]?.[1] ?? null, right[i]?.[0] ?? "", right[i]?.[1] ?? null]);

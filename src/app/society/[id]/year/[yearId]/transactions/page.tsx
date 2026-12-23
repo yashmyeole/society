@@ -10,6 +10,9 @@ import { useYearAccess } from "@/context/SocietyAccess";
 import { loadSocietyRecords, loadYearTransactions } from "@/lib/access";
 import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
 import { activeEntries, describeEntry } from "@/lib/entries";
+import { type ChartConfig, chartOfYear } from "@/lib/accounts";
+import { type BankAccount, MAIN_BANK, bankAccounts, bankAccountsOf, bankIdOf } from "@/lib/banks";
+import { isBankMethod } from "@/lib/cash";
 import { getFinancialYearRange } from "@/lib/memberDues";
 import { Modal } from "@/components/Modal";
 import { DatePicker } from "@/components/DatePicker";
@@ -73,6 +76,8 @@ interface Transaction {
   memberId: string;
   type: "debit" | "credit";
   paymentMethod: "cash" | "cheque" | "upi";
+  /** Bank account of a cheque, UPI or transfer; none: the main one (see banks.ts). */
+  bankId?: string | null;
   amount: number;
   description?: string;
   reason?: string;
@@ -95,11 +100,14 @@ interface Transaction {
 
 interface FinancialYear {
   year: string;
+  lock?: unknown;
+  chartSnapshot?: ChartConfig | null;
 }
 
 interface Society {
   name: string;
   signatory?: string;
+  accounts?: ChartConfig;
 }
 
 const paymentMethodOptions = [
@@ -125,6 +133,8 @@ const viewOptions: Array<{ value: View; label: string }> = [
 ];
 
 const CONTRA_HINT = "Contra = moving money between cash and bank.";
+const CONTRA_HINT_BANKS =
+  "Contra = moving money between cash and bank, or between two bank accounts. Enter it twice: as an expense from where it went out, and as income where it came in.";
 
 /** Heads for which the form asks for a member (see handleAddIncome). */
 const headNeedsMember = (incomeType: string) =>
@@ -202,6 +212,42 @@ function LastNumberHint({
   );
 }
 
+/** Which bank account a cheque, UPI or bank transfer went through. */
+function BankField({
+  label,
+  banks,
+  value,
+  onChange,
+}: {
+  label: string;
+  banks: BankAccount[];
+  value: string;
+  onChange: (bankId: string) => void;
+}) {
+  return (
+    // min-w-0: a long bank name is cut short instead of widening the form on a phone.
+    <div className="min-w-0">
+      <Field label={label} required>
+        <SearchableSelect
+          value={value}
+          onChange={onChange}
+          options={banks.map((b) => ({ value: b.id, label: b.name }))}
+          placeholder="Choose the bank"
+          searchPlaceholder="Search bank accounts..."
+          emptyText="No bank account found"
+        />
+      </Field>
+    </div>
+  );
+}
+
+const bankFieldLabel = (t: { transactionType: string; type: string }) =>
+  t.transactionType === "expense"
+    ? "Paid from bank account"
+    : t.type === "debit"
+      ? "Bank account"
+      : "Received in bank account";
+
 function EntryAmount({ t }: { t: Transaction }) {
   // Reversals reduce income, so they read as money going out.
   const positive = t.transactionType === "income" && !isReversal(t);
@@ -244,6 +290,7 @@ export default function TransactionsPage() {
     memberId: "",
     type: "credit",
     paymentMethod: "cash",
+    bankId: "",
     chequeNumber: "",
     amount: "",
   });
@@ -279,6 +326,7 @@ export default function TransactionsPage() {
     reason: "",
     amount: "",
     paymentMethod: "cash",
+    bankId: "",
     chequeNumber: "",
   });
   const { user } = useAuth();
@@ -319,6 +367,7 @@ export default function TransactionsPage() {
     reason: "",
     amount: "",
     paymentMethod: "cash",
+    bankId: "",
     chequeNumber: "",
     type: "credit",
     transactionType: "income",
@@ -439,6 +488,23 @@ export default function TransactionsPage() {
     }
   };
 
+  // With more than one bank account, every bank entry says which it is.
+  const banks = bankAccounts(society?.accounts);
+  const asksBank = (method: string) => banks.length > 1 && isBankMethod(method);
+  const bankMissing = (form: { paymentMethod: string; bankId: string }) =>
+    asksBank(form.paymentMethod) && !banks.some((b) => b.id === form.bankId);
+  /** What the entry keeps: nothing for cash and for the main account. */
+  const bankIdToSave = (form: { paymentMethod: string; bankId: string }) =>
+    asksBank(form.paymentMethod) && form.bankId !== MAIN_BANK ? form.bankId : null;
+  const contraHint = banks.length > 1 ? CONTRA_HINT_BANKS : CONTRA_HINT;
+
+  const yearBanks = bankAccountsOf(chartOfYear(year, society?.accounts), transactions);
+  /** Name of an entry's bank account; "" for cash, or when there is only one account. */
+  const bankNameOf = (t: { paymentMethod?: string; bankId?: string | null }) =>
+    (yearBanks.length > 1 && yearBanks.find((b) => b.id === bankIdOf(t))?.name) || "";
+  /** The entry in one line, with its bank account. */
+  const describe = (t: Partial<Transaction>) => [describeEntry(t), bankNameOf(t)].filter(Boolean).join(" – ");
+
   /** vendorId / tdsAmount / tdsSection of an expense (none for TDS payments and contra). */
   const tdsRecord = (value: TdsValue, head: string) => {
     if (head === "TDS Paid" || head === "Contra") return { vendorId: null, tdsAmount: null, tdsSection: null };
@@ -463,6 +529,7 @@ export default function TransactionsPage() {
     if (!incomeForm.receiptNumber) missingFields.push("Receipt no.");
     if (!incomeForm.incomeType) missingFields.push("Income head");
     if (!incomeForm.paymentMethod) missingFields.push("Payment method");
+    if (bankMissing(incomeForm)) missingFields.push("Bank account");
     if (!incomeForm.amount) missingFields.push("Amount");
     if (incomeForm.paymentMethod === "cheque" && !incomeForm.chequeNumber && !membersOn) {
       missingFields.push("Cheque no.");
@@ -548,6 +615,7 @@ export default function TransactionsPage() {
         incomeType: incomeForm.incomeType,
         type: incomeForm.type,
         paymentMethod: incomeForm.paymentMethod,
+        bankId: bankIdToSave(incomeForm),
         chequeNumber:
           incomeForm.paymentMethod === "cheque" ? incomeForm.chequeNumber : "",
         amount: parseFloat(incomeForm.amount),
@@ -592,7 +660,7 @@ export default function TransactionsPage() {
           action: "create",
           entity: "transaction",
           entityId: id,
-          summary: describeEntry(record as Partial<Transaction>),
+          summary: describe(record as Partial<Transaction>),
           after: record,
         },
       );
@@ -604,6 +672,7 @@ export default function TransactionsPage() {
         memberId: "",
         type: "credit",
         paymentMethod: "cash",
+        bankId: "",
         chequeNumber: "",
         amount: "",
       });
@@ -628,6 +697,7 @@ export default function TransactionsPage() {
     if (!expenseForm.date) missingFields.push("Date");
     if (!expenseForm.expenseType) missingFields.push("Expense head");
     if (!expenseForm.paymentMethod) missingFields.push("Payment method");
+    if (bankMissing(expenseForm)) missingFields.push("Bank account");
     if (!expenseForm.amount) missingFields.push("Amount");
     if (expenseForm.paymentMethod === "cheque" && !expenseForm.chequeNumber && !expenseBulk.months) {
       missingFields.push("Cheque no.");
@@ -661,6 +731,7 @@ export default function TransactionsPage() {
           incomeType: incomeForm.incomeType,
           type: "credit",
           paymentMethod: incomeForm.paymentMethod,
+          bankId: bankIdToSave(incomeForm),
           chequeNumber: incomeForm.paymentMethod === "cheque" ? r.chequeNumber.trim() : "",
           amount: rowAmount(r),
           transactionType: "income",
@@ -721,7 +792,9 @@ export default function TransactionsPage() {
         entityId: ids[0],
         summary: `Added ${records.length} receipts (${numbers}) from ${
           payers > 1 ? `${payers} members` : first.memberName
-        }, ${firstMonth === lastMonth ? firstMonth : `${firstMonth} to ${lastMonth}`}: ${formatMoney(total)}`,
+        }, ${firstMonth === lastMonth ? firstMonth : `${firstMonth} to ${lastMonth}`}: ${formatMoney(total)}${
+          bankNameOf(incomeForm) ? ` – ${bankNameOf(incomeForm)}` : ""
+        }`,
         after: {
           receipts: records.map((r) => ({
             receiptNumber: r.receiptNumber,
@@ -738,6 +811,7 @@ export default function TransactionsPage() {
         memberId: "",
         type: "credit",
         paymentMethod: "cash",
+        bankId: "",
         chequeNumber: "",
         amount: "",
       });
@@ -799,6 +873,7 @@ export default function TransactionsPage() {
         reason: expenseForm.reason,
         amount: parseFloat(expenseForm.amount),
         paymentMethod: expenseForm.paymentMethod,
+        bankId: bankIdToSave(expenseForm),
         chequeNumber:
           expenseForm.paymentMethod === "cheque"
             ? expenseForm.chequeNumber
@@ -821,7 +896,7 @@ export default function TransactionsPage() {
           action: "create",
           entity: "transaction",
           entityId: id,
-          summary: describeEntry(record as Partial<Transaction>),
+          summary: describe(record as Partial<Transaction>),
           after: record,
         },
       );
@@ -833,6 +908,7 @@ export default function TransactionsPage() {
         reason: "",
         amount: "",
         paymentMethod: "cash",
+        bankId: "",
         chequeNumber: "",
       });
       setExpenseTds(blankTds);
@@ -862,6 +938,7 @@ export default function TransactionsPage() {
           reason: notesForMonth(expenseForm.reason, r.month),
           amount: line.paid,
           paymentMethod: expenseForm.paymentMethod,
+          bankId: bankIdToSave(expenseForm),
           chequeNumber: expenseForm.paymentMethod === "cheque" ? r.chequeNumber.trim() : "",
           transactionType: "expense",
           type: "debit",
@@ -888,7 +965,9 @@ export default function TransactionsPage() {
         entityId: ids[0],
         summary: `Added ${records.length} expenses – ${head}${expenseVendor ? ` to ${expenseVendor.name}` : ""}${
           expenseForm.reason.trim() ? ` (${expenseForm.reason.trim()})` : ""
-        }, ${first === last ? first : `${first} to ${last}`}: ${formatMoney(total)}`,
+        }, ${first === last ? first : `${first} to ${last}`}: ${formatMoney(total)}${
+          bankNameOf(expenseForm) ? ` – ${bankNameOf(expenseForm)}` : ""
+        }`,
         after: {
           expenses: records.map((r) => ({
             date: formatDate(r.date),
@@ -905,6 +984,7 @@ export default function TransactionsPage() {
         reason: "",
         amount: "",
         paymentMethod: "cash",
+        bankId: "",
         chequeNumber: "",
       });
       setExpenseTds(blankTds);
@@ -1159,6 +1239,7 @@ export default function TransactionsPage() {
       reason: transaction.reason || "",
       amount: transaction.amount.toString(),
       paymentMethod: transaction.paymentMethod || "cash",
+      bankId: bankIdOf(transaction) || "",
       chequeNumber: transaction.chequeNumber || "",
       type: transaction.type || "credit",
       transactionType: transaction.transactionType,
@@ -1175,6 +1256,10 @@ export default function TransactionsPage() {
   const handleUpdateTransaction = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingTransaction || !user) return;
+    if (bankMissing(editForm)) {
+      alert("Please choose the bank account.");
+      return;
+    }
     setSubmitting(true);
     try {
       // Parse date from dd/mm/yyyy format to timestamp
@@ -1197,12 +1282,15 @@ export default function TransactionsPage() {
         reason: editForm.reason,
         amount: parseFloat(editForm.amount),
         paymentMethod: editForm.paymentMethod,
+        bankId: bankIdToSave(editForm),
         chequeNumber:
           editForm.paymentMethod === "cheque" ? editForm.chequeNumber : "",
         type: editForm.type,
         transactionType: editForm.transactionType,
         ...(editForm.transactionType === "expense" ? tdsRecord(editTds, editForm.expenseType) : {}),
       } as Omit<Transaction, "id">;
+      const bankWas = bankNameOf(before);
+      const moved = !!bankWas && !!bankNameOf(after) && bankNameOf(after) !== bankWas;
       await saveChanges(
         { [`transactions/${editingTransaction.id}`]: after },
         {
@@ -1211,7 +1299,7 @@ export default function TransactionsPage() {
           action: "update",
           entity: "transaction",
           entityId: editingTransaction.id,
-          summary: describeEntry(after),
+          summary: `${describe(after)}${moved ? ` (was in ${bankWas})` : ""}`,
           before,
           after,
         },
@@ -1251,7 +1339,7 @@ export default function TransactionsPage() {
           action: "delete",
           entity: "transaction",
           entityId: deletingTransactionId,
-          summary: deleting ? describeEntry(deleting) : "Deleted an entry",
+          summary: deleting ? describe(deleting) : "Deleted an entry",
           before: deleting ? recordOf(deleting) : null,
         },
       );
@@ -1298,7 +1386,7 @@ export default function TransactionsPage() {
           action: "cancel",
           entity: "transaction",
           entityId: cancelling.id,
-          summary: `${describeEntry(cancelling)} – ${value.reason}`,
+          summary: `${describe(cancelling)} – ${value.reason}`,
           before: recordOf(cancelling),
           after: { ...recordOf(cancelling), cancelled: value },
         },
@@ -1325,7 +1413,7 @@ export default function TransactionsPage() {
           action: "restore",
           entity: "transaction",
           entityId: t.id,
-          summary: describeEntry(t),
+          summary: describe(t),
           before: recordOf(t),
           after: { ...recordOf(t), cancelled: null },
         },
@@ -1377,6 +1465,7 @@ export default function TransactionsPage() {
         incomeType: bouncing.incomeType || "",
         type: "debit",
         paymentMethod: bouncing.paymentMethod,
+        bankId: bouncing.bankId || null,
         chequeNumber: bouncing.chequeNumber || "",
         amount: bouncing.amount,
         transactionType: "income",
@@ -1398,6 +1487,7 @@ export default function TransactionsPage() {
           reason: `${note} – ${bouncing.memberName}`,
           amount: charges,
           paymentMethod: "bank",
+          bankId: bouncing.bankId || null,
           chequeNumber: "",
           transactionType: "expense",
           type: "debit",
@@ -1415,7 +1505,7 @@ export default function TransactionsPage() {
         action: "bounce",
         entity: "transaction",
         entityId: bouncing.id,
-        summary: `${describeEntry(bouncing)} – ${note} on ${formatDate(date)}${
+        summary: `${describe(bouncing)} – ${note} on ${formatDate(date)}${
           charges > 0 ? `, bank charges ${formatMoney(charges)}` : ""
         }`,
         before: recordOf(bouncing),
@@ -1817,6 +1907,7 @@ export default function TransactionsPage() {
                         </p>
                         <p className="text-xs text-slate-500">
                           {methodLabel(t.paymentMethod)}
+                          {bankNameOf(t) ? ` · ${bankNameOf(t)}` : ""}
                           {t.receiptNumber ? ` · Receipt ${t.receiptNumber}` : ""}
                           {t.chequeNumber ? ` · Cheque ${t.chequeNumber}` : ""}
                           {t.vendorId ? ` · ${vendors.find((v) => v.id === t.vendorId)?.name || "vendor"}` : ""}
@@ -1897,6 +1988,7 @@ export default function TransactionsPage() {
                           </td>
                           <td className="text-slate-600">
                             {methodLabel(t.paymentMethod)}
+                            {bankNameOf(t) && <div className="text-xs text-slate-500">{bankNameOf(t)}</div>}
                             {t.tdsAmount ? (
                               <div className="text-xs text-slate-500">TDS {formatMoney(Number(t.tdsAmount))}</div>
                             ) : null}
@@ -1946,7 +2038,7 @@ export default function TransactionsPage() {
               {!membersOn && incomeForm.paymentMethod === "cheque" && incomeForm.chequeNumber
                 ? ` no. ${incomeForm.chequeNumber}`
                 : ""}
-              :
+              {bankNameOf(incomeForm) ? ` into ${bankNameOf(incomeForm)}` : ""}:
             </p>
             <div className="max-h-[50vh] overflow-auto rounded-lg border border-slate-200">
               <table className="w-full text-sm">
@@ -2054,7 +2146,7 @@ export default function TransactionsPage() {
           <Field
             label="Income head"
             required
-            hint={incomeForm.incomeType === "Contra" ? CONTRA_HINT : undefined}
+            hint={incomeForm.incomeType === "Contra" ? contraHint : undefined}
           >
             <SearchableSelect
               value={incomeForm.incomeType}
@@ -2177,6 +2269,14 @@ export default function TransactionsPage() {
                 emptyText="No payment methods found"
               />
             </Field>
+            {asksBank(incomeForm.paymentMethod) && (
+              <BankField
+                label={bankFieldLabel({ transactionType: "income", type: incomeForm.type })}
+                banks={banks}
+                value={incomeForm.bankId}
+                onChange={(bankId) => setIncomeForm({ ...incomeForm, bankId })}
+              />
+            )}
             {incomeForm.paymentMethod === "cheque" && !membersOn && (
               <Field label="Cheque no." htmlFor="income-cheque" required>
                 <input
@@ -2503,7 +2603,8 @@ export default function TransactionsPage() {
                   to <span className="font-medium">{expenseVendor.name}</span>
                 </>
               ) : null}
-              , paid by {PAYMENT_METHOD_LABELS[expenseForm.paymentMethod] || expenseForm.paymentMethod}:
+              , paid by {PAYMENT_METHOD_LABELS[expenseForm.paymentMethod] || expenseForm.paymentMethod}
+              {bankNameOf(expenseForm) ? ` from ${bankNameOf(expenseForm)}` : ""}:
             </p>
             <div className="max-h-[50vh] overflow-auto rounded-lg border border-slate-200">
               <table className="w-full text-sm">
@@ -2632,7 +2733,7 @@ export default function TransactionsPage() {
           <Field
             label="Expense head"
             required
-            hint={expenseForm.expenseType === "Contra" ? CONTRA_HINT : undefined}
+            hint={expenseForm.expenseType === "Contra" ? contraHint : undefined}
           >
             <SearchableSelect
               value={expenseForm.expenseType}
@@ -2707,6 +2808,14 @@ export default function TransactionsPage() {
                 emptyText="No payment methods found"
               />
             </Field>
+            {asksBank(expenseForm.paymentMethod) && (
+              <BankField
+                label={bankFieldLabel({ transactionType: "expense", type: "debit" })}
+                banks={banks}
+                value={expenseForm.bankId}
+                onChange={(bankId) => setExpenseForm({ ...expenseForm, bankId })}
+              />
+            )}
             {expenseForm.paymentMethod === "cheque" && (
               <Field
                 label="Cheque no."
@@ -3046,7 +3155,7 @@ export default function TransactionsPage() {
             <Field
               label="Income head"
               required
-              hint={editForm.incomeType === "Contra" ? CONTRA_HINT : undefined}
+              hint={editForm.incomeType === "Contra" ? contraHint : undefined}
             >
               <SearchableSelect
                 value={editForm.incomeType}
@@ -3068,7 +3177,7 @@ export default function TransactionsPage() {
             <Field
               label="Expense head"
               required
-              hint={editForm.expenseType === "Contra" ? CONTRA_HINT : undefined}
+              hint={editForm.expenseType === "Contra" ? contraHint : undefined}
             >
               <SearchableSelect
                 value={editForm.expenseType}
@@ -3174,6 +3283,14 @@ export default function TransactionsPage() {
                 emptyText="No payment methods found"
               />
             </Field>
+            {asksBank(editForm.paymentMethod) && (
+              <BankField
+                label={bankFieldLabel(editForm)}
+                banks={banks}
+                value={editForm.bankId}
+                onChange={(bankId) => setEditForm({ ...editForm, bankId })}
+              />
+            )}
             {editForm.paymentMethod === "cheque" && (
               <Field label="Cheque no." htmlFor="edit-cheque" required>
                 <input
@@ -3289,7 +3406,7 @@ export default function TransactionsPage() {
         <form onSubmit={confirmBounce} className="space-y-4">
           {bouncing && (
             <p className="rounded-lg bg-slate-50 p-3 text-sm text-slate-700">
-              {describeEntry(bouncing)}
+              {describe(bouncing)}
               {bouncing.chequeNumber ? ` · Cheque ${bouncing.chequeNumber}` : ""} · received{" "}
               {formatDate(bouncing.date)}
             </p>
@@ -3305,7 +3422,9 @@ export default function TransactionsPage() {
             <Field
               label="Bank charges (₹)"
               htmlFor="bounce-charges"
-              hint="Optional. Recorded as a Bank Charges expense paid from the bank."
+              hint={`Optional. Recorded as a Bank Charges expense paid from ${
+                (bouncing && bankNameOf(bouncing)) || "the bank"
+              }.`}
             >
               <input
                 id="bounce-charges"

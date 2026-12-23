@@ -893,7 +893,8 @@ export function buildChecks({
   duesControl: DuesControl;
   receiptCheck: ReceiptCheck;
   lowestCash: { balance: number; date: number | null };
-  openingMismatch: { bank: number; cash: number } | null;
+  /** `banks`: each account that differs, when the society has several. */
+  openingMismatch: { bank: number; cash: number; banks?: Array<{ name: string; amount: number }> } | null;
   formatMoney: (n: number) => string;
   formatDate: (n: number) => string;
 }): ComplianceCheck[] {
@@ -1020,7 +1021,12 @@ export function buildChecks({
       id: "opening",
       tone: "warning",
       title: "Opening balances differ from last year's closing",
-      detail: `Bank differs by ${formatMoney(openingMismatch.bank)}, cash by ${formatMoney(openingMismatch.cash)}.`,
+      detail: openingMismatch.banks
+        ? `Differences: ${[...openingMismatch.banks, { name: "Cash", amount: openingMismatch.cash }]
+            .filter((d) => d.amount)
+            .map((d) => `${d.name} ${formatMoney(d.amount)}`)
+            .join(", ")}.`
+        : `Bank differs by ${formatMoney(openingMismatch.bank)}, cash by ${formatMoney(openingMismatch.cash)}.`,
       link: { label: "Open cashbook", path: "/cashbook" },
     });
   }

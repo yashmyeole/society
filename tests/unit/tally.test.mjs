@@ -50,7 +50,7 @@ test("Tally export balances and agrees with the accounts", () => {
     journals: { j1: { date: d("31/03/2026"), narration: "Interest accrued on FD", lines: [{ account: "accruedIncome", debit: 800, credit: 0 }, { account: "inc:Interest on FD", debit: 0, credit: 800 }] } },
   });
   const books = tally.buildTallyBooks({
-    result, chart, demands, statements, transactions: tx, bankLedger: "SBI Current A/c 1234",
+    result, chart, demands, statements, transactions: tx, bankLedgers: { bank: "SBI Current A/c 1234" },
     memberLedger: (st) => `${st.member.wing}-${st.member.flatNumber} ${st.member.name}`, yearStart: range.start,
   });
   // 1 every voucher balances, opening balances total zero

@@ -110,6 +110,8 @@ export interface DuesTransaction {
   reason?: string;
   receiptNumber?: string;
   paymentMethod?: string;
+  /** Bank account of a cheque, UPI or transfer (see banks.ts). */
+  bankId?: string | null;
   chequeNumber?: string;
   yearId?: string;
   societyId?: string;

@@ -14,7 +14,8 @@
  * Whatever is left over is in the statement but not in the books (bank
  * charges, interest, a member's direct deposit) or a mistake.
  */
-import { cashEffect, isBankMethod, type CashEntry } from "@/lib/cash";
+import { MAIN_BANK, bankIdOf } from "@/lib/banks";
+import { cashEffect, type CashEntry } from "@/lib/cash";
 
 export interface BankEntry extends CashEntry {
   id: string;
@@ -40,6 +41,8 @@ export interface OpeningItem {
   /** "in": deposited, not yet credited. "out": issued, not yet presented. */
   direction: "in" | "out";
   clearedOn?: number | null;
+  /** Bank account it belongs to; absent: the main one. */
+  bankId?: string | null;
 }
 
 export interface ReconItem {
@@ -95,28 +98,29 @@ function fromEntry(t: BankEntry, source: ReconItem["source"]): ReconItem {
 }
 
 /**
- * Everything that can matter for this year's reconciliation: this year's
- * bank entries, and earlier entries or typed-in items still uncleared when
- * the year began.
+ * Everything that can matter for this year's reconciliation of one bank
+ * account: its entries this year, and its earlier entries or typed-in items
+ * still uncleared when the year began.
  */
 export function bankItems(
   entries: BankEntry[],
   earlier: BankEntry[],
   opening: OpeningItem[],
   yearStart: number,
+  bankId: string = MAIN_BANK,
 ): ReconItem[] {
   const items: ReconItem[] = [];
   entries.forEach((t) => {
-    if (isBankMethod(t.paymentMethod)) items.push(fromEntry(t, "entry"));
+    if (bankIdOf(t) === bankId) items.push(fromEntry(t, "entry"));
   });
   earlier.forEach((t) => {
-    if (!isBankMethod(t.paymentMethod) || t.date >= yearStart) return;
+    if (bankIdOf(t) !== bankId || t.date >= yearStart) return;
     const item = fromEntry(t, "earlier");
     if (item.clearedOn === null || item.clearedOn >= yearStart) items.push(item);
   });
   opening.forEach((o) => {
     const amount = Math.abs(Number(o.amount) || 0);
-    if (!amount) return;
+    if (!amount || (o.bankId || MAIN_BANK) !== bankId) return;
     const cleared = typeof o.clearedOn === "number" && o.clearedOn > 0 ? o.clearedOn : null;
     if (cleared !== null && cleared < yearStart) return;
     items.push({

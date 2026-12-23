@@ -14,6 +14,8 @@ export interface CashEntry {
   transactionType: "income" | "expense";
   type?: "debit" | "credit";
   paymentMethod?: string;
+  /** Bank account of a bank entry (see banks.ts). */
+  bankId?: string | null;
 }
 
 export const isBankMethod = (method?: string) =>

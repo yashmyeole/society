@@ -10,6 +10,7 @@ import { loadSocietyRecords, loadYearTransactions } from "@/lib/access";
 import { saveChanges, saveErrorMessage } from "@/lib/audit";
 import { activeEntries } from "@/lib/entries";
 import { SearchableSelect } from "@/components/SearchableSelect";
+import { BankAccountDialog } from "@/components/BankAccountDialog";
 import { Icon, type IconName } from "@/components/Icon";
 import { Alert, Field, PageHeader, PageLoader, StatCard } from "@/components/ui";
 import { formatMoney } from "@/lib/format";
@@ -19,8 +20,21 @@ import ExcelJS, { Alignment, Style, Borders } from "exceljs";
 import { saveAs } from "file-saver";
 import { formatDate } from "@/lib/dateFormat";
 import { downloadWord } from "@/lib/docx";
-import type { ExcelCell, ExcelTable } from "@/lib/tableExcel";
+import { type ExcelCell, type ExcelTable, sheetName } from "@/lib/tableExcel";
 import { AutoDownload } from "@/components/AutoDownload";
+import { type ChartConfig, chartOfYear } from "@/lib/accounts";
+import {
+  type BankAccount,
+  type BankYear,
+  MAIN_BANK,
+  bankAccounts,
+  bankAccountsOf,
+  bankBalances,
+  bankIdOf,
+  bankOpeningPath,
+  bankOpenings,
+  openingsFromLastYear,
+} from "@/lib/banks";
 import { cashBalances, cashEffect } from "@/lib/cash";
 import { findPreviousYear } from "@/lib/memberDues";
 
@@ -35,6 +49,7 @@ interface Transaction {
   memberName: string;
   type: "debit" | "credit";
   paymentMethod: string;
+  bankId?: string | null;
   amount: number;
   reason?: string;
   expenseType?: string;
@@ -42,21 +57,50 @@ interface Transaction {
   chequeNumber?: string;
 }
 
-interface FinancialYear {
+interface FinancialYear extends BankYear {
   year: string;
   createdAt?: number;
   societyId?: string;
   userId?: string;
-  bankOpeningBalance?: number;
   cashOpeningBalance?: number;
-  bankClosingBalance?: number;
-  cashClosingBalance?: number;
+  lock?: unknown;
+  chartSnapshot?: ChartConfig | null;
 }
 
 interface Society {
   name: string;
   address: string;
+  bankName?: string;
+  bankAccountNumber?: string;
+  accounts?: ChartConfig;
 }
+
+/** The bank book of one account, or the cash book, for the chosen period. */
+interface Book {
+  entries: Transaction[];
+  opening: number;
+  income: number;
+  expense: number;
+  closing: number;
+  /** Balance after each entry. */
+  balances: number[];
+}
+
+function bookOf(entries: Transaction[], opening: number): Book {
+  const book: Book = { entries, opening, income: 0, expense: 0, closing: opening, balances: [] };
+  entries.forEach((t) => {
+    if (isMoneyOut(t)) book.expense += t.amount;
+    else book.income += t.amount;
+    book.closing += cashEffect(t);
+    book.balances.push(book.closing);
+  });
+  return book;
+}
+
+const monthKeyFromDate = (date: number) => {
+  const d = new Date(date);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+};
 
 /*
  * The bank and cash books are captured by html2canvas for the PDF export.
@@ -89,21 +133,8 @@ function BookSection({
   );
 }
 
-function BookTable({
-  entries,
-  opening,
-  totals,
-  closing,
-  balanceAt,
-  emptyText,
-}: {
-  entries: Transaction[];
-  opening: number;
-  totals: { income: number; expense: number };
-  closing: number;
-  balanceAt: (index: number) => number;
-  emptyText: string;
-}) {
+function BookTable({ book, emptyText }: { book: Book; emptyText: string }) {
+  const { entries, opening, closing } = book;
   return (
     <div className="overflow-x-auto">
       <table className="table min-w-[46rem]">
@@ -133,7 +164,7 @@ function BookTable({
             </tr>
           ) : (
             entries.map((trans, index) => {
-              const balance = balanceAt(index);
+              const balance = book.balances[index];
               const details =
                 trans.transactionType === "income"
                   ? `${trans.memberName || ""}${trans.type === "debit" ? " (receipt reversed)" : ""}`
@@ -178,8 +209,8 @@ function BookTable({
           {entries.length > 0 && (
             <tr>
               <td colSpan={4}>Total</td>
-              <td className="num text-out">{formatMoney(totals.expense)}</td>
-              <td className="num text-in">{formatMoney(totals.income)}</td>
+              <td className="num text-out">{formatMoney(book.expense)}</td>
+              <td className="num text-in">{formatMoney(book.income)}</td>
               <td className="num">{formatMoney(closing)}</td>
             </tr>
           )}
@@ -334,8 +365,6 @@ export default function CashbookPage() {
   const [loading, setLoading] = useState(true);
   const [bankOpeningBalance, setBankOpeningBalance] = useState<number>(0);
   const [cashOpeningBalance, setCashOpeningBalance] = useState<number>(0);
-  const [bankClosingBalance, setBankClosingBalance] = useState<number>(0);
-  const [cashClosingBalance, setCashClosingBalance] = useState<number>(0);
   const [editingBankOpening, setEditingBankOpening] = useState(false);
   const [editingCashOpening, setEditingCashOpening] = useState(false);
   const [savingBalance, setSavingBalance] = useState(false);
@@ -343,16 +372,14 @@ export default function CashbookPage() {
   /** Closing balances of the year before, to check this year's openings. */
   const [previousClosing, setPreviousClosing] = useState<{
     label: string;
-    bank: number;
+    /** Bank account id → amount. */
+    banks: Record<string, number>;
     cash: number;
   } | null>(null);
+  /** The bank account being changed; `account: null` adds one. */
+  const [bankDialog, setBankDialog] = useState<{ account: BankAccount | null } | null>(null);
   const { user } = useAuth();
-  const { ownerId, canEdit } = useYearAccess();
-
-  const monthKeyFromDate = (date: number) => {
-    const d = new Date(date);
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
-  };
+  const { ownerId, canEdit, reload } = useYearAccess();
 
   const monthLabel = (monthKey: string) => {
     if (monthKey === "all") return "All months";
@@ -382,65 +409,48 @@ export default function CashbookPage() {
     });
   }, [transactions, selectedMonth]);
 
-  const getOpeningBalancesForMonth = useMemo(() => {
-    const bankOpen = year?.bankOpeningBalance || 0;
-    const cashOpen = year?.cashOpeningBalance || 0;
+  const openings = useMemo(() => bankOpenings(year), [year]);
 
-    if (selectedMonth === "all") {
-      return { bank: bankOpen, cash: cashOpen };
-    }
+  /** Every bank account with its book, and the cash book, for the chosen period. */
+  const { banks, cashBook } = useMemo(() => {
+    const prior =
+      selectedMonth === "all"
+        ? []
+        : transactions.filter((t) => monthKeyFromDate(t.date) < selectedMonth);
+    const bankOpen = bankBalances(prior, openings);
+    return {
+      banks: bankAccountsOf(chartOfYear(year, society?.accounts), transactions, openings, previousClosing?.banks).map(
+        (bank) => ({
+          ...bank,
+          book: bookOf(
+            selectedTransactions.filter((t) => bankIdOf(t) === bank.id),
+            bankOpen[bank.id] || 0,
+          ),
+        }),
+      ),
+      cashBook: bookOf(
+        selectedTransactions.filter((t) => t.paymentMethod === "cash"),
+        cashBalances(prior, { cash: year?.cashOpeningBalance }).cash,
+      ),
+    };
+  }, [transactions, selectedTransactions, selectedMonth, year, society, openings, previousClosing]);
+  const severalBanks = banks.length > 1;
+  const bankBookTitle = (bank: BankAccount) => (severalBanks ? `Bank book – ${bank.name}` : "Bank book");
 
-    const priorTransactions = transactions.filter(
-      (transaction) => monthKeyFromDate(transaction.date) < selectedMonth,
-    );
-
-    let bankBalance = bankOpen;
-    let cashBalance = cashOpen;
-
-    priorTransactions.forEach((transaction) => {
-      const isBank =
-        transaction.paymentMethod === "bank" ||
-        transaction.paymentMethod === "cheque" ||
-        transaction.paymentMethod === "upi";
-      const targetBalance = isBank ? "bank" : "cash";
-
-      if (targetBalance === "bank") bankBalance += cashEffect(transaction);
-      else cashBalance += cashEffect(transaction);
-    });
-
-    return { bank: bankBalance, cash: cashBalance };
-  }, [transactions, selectedMonth, year]);
+  /** All bank accounts and the cash together. */
+  const total = [...banks.map((b) => b.book), cashBook].reduce(
+    (sum, b) => ({
+      opening: sum.opening + b.opening,
+      income: sum.income + b.income,
+      expense: sum.expense + b.expense,
+      closing: sum.closing + b.closing,
+    }),
+    { opening: 0, income: 0, expense: 0, closing: 0 },
+  );
 
   useEffect(() => {
     fetchData();
   }, [ownerId, societyId, yearId]);
-
-  // Recalculate closing balances when opening balances or transactions change
-  useEffect(() => {
-    const bankTrans = selectedTransactions.filter(
-      (t) =>
-        t.paymentMethod === "bank" ||
-        t.paymentMethod === "cheque" ||
-        t.paymentMethod === "upi",
-    );
-    const cashTrans = selectedTransactions.filter(
-      (t) => t.paymentMethod === "cash",
-    );
-
-    let bankBalance = getOpeningBalancesForMonth.bank;
-    let cashBalance = getOpeningBalancesForMonth.cash;
-
-    bankTrans.forEach((trans) => {
-      bankBalance += cashEffect(trans);
-    });
-
-    cashTrans.forEach((trans) => {
-      cashBalance += cashEffect(trans);
-    });
-
-    setBankClosingBalance(bankBalance);
-    setCashClosingBalance(cashBalance);
-  }, [getOpeningBalancesForMonth, selectedTransactions]);
 
   const fetchData = async () => {
     if (!ownerId || !societyId || !yearId) return;
@@ -458,14 +468,12 @@ export default function CashbookPage() {
       // Fetch financial year
       const yearRef = ref(db, `financialYears/${yearId}`);
       const yearSnapshot = await get(yearRef);
-      let yearData: any = null;
+      let yearData: FinancialYear | null = null;
       if (yearSnapshot.exists()) {
         yearData = yearSnapshot.val() as FinancialYear;
         setYear(yearData);
         setBankOpeningBalance(yearData.bankOpeningBalance || 0);
         setCashOpeningBalance(yearData.cashOpeningBalance || 0);
-        setBankClosingBalance(yearData.bankClosingBalance || 0);
-        setCashClosingBalance(yearData.cashClosingBalance || 0);
       }
 
       // The previous financial year (its closing should be this year's opening)
@@ -495,52 +503,19 @@ export default function CashbookPage() {
         const prevEntries = records
           .filter((t) => t.yearId === prevId)
           .map((t) => ({ ...t, amount: Number(t.amount) || 0 }));
-        const closing = cashBalances(prevEntries, {
-          bank: prev.bankOpeningBalance,
-          cash: prev.cashOpeningBalance,
+        setPreviousClosing({
+          label: prev.year,
+          banks: bankBalances(prevEntries, bankOpenings(prev)),
+          cash: cashBalances(prevEntries, { cash: prev.cashOpeningBalance }).cash,
         });
-        setPreviousClosing({ label: prev.year, ...closing });
       } else {
         setPreviousClosing(null);
       }
-
-      // Calculate closing balances
-      calculateAndSaveClosingBalances(transData, yearData);
     } catch (error) {
       console.error("Error fetching data:", error);
     } finally {
       setLoading(false);
     }
-  };
-
-  const calculateAndSaveClosingBalances = async (
-    transData: Transaction[],
-    yearData: any,
-  ) => {
-    const bankTrans = transData.filter(
-      (t) =>
-        t.paymentMethod === "bank" ||
-        t.paymentMethod === "cheque" ||
-        t.paymentMethod === "upi",
-    );
-    const cashTrans = transData.filter((t) => t.paymentMethod === "cash");
-
-    const bankOpen = yearData?.bankOpeningBalance || 0;
-    const cashOpen = yearData?.cashOpeningBalance || 0;
-
-    let bankBalance = bankOpen;
-    let cashBalance = cashOpen;
-
-    bankTrans.forEach((trans) => {
-      bankBalance += cashEffect(trans);
-    });
-
-    cashTrans.forEach((trans) => {
-      cashBalance += cashEffect(trans);
-    });
-
-    setBankClosingBalance(bankBalance);
-    setCashClosingBalance(cashBalance);
   };
 
   const handleSaveBalance = async (type: "bankOpening" | "cashOpening") => {
@@ -584,43 +559,68 @@ export default function CashbookPage() {
     }
   };
 
-  const openingMismatch =
-    previousClosing &&
-    (Math.abs(previousClosing.bank - (Number(year?.bankOpeningBalance) || 0)) > 0.004 ||
-      Math.abs(previousClosing.cash - (Number(year?.cashOpeningBalance) || 0)) > 0.004);
+  /** Last year's closing next to this year's opening, for each account and the cash. */
+  const carried = previousClosing ? openingsFromLastYear(openings, previousClosing.banks) : {};
+  const openingCheck = previousClosing
+    ? [
+        ...banks
+          .filter((b) => b.id in carried)
+          .map((b) => ({
+            name: severalBanks ? b.name : "bank",
+            path: bankOpeningPath(yearId, b.id),
+            last: carried[b.id],
+            now: openings[b.id] || 0,
+          })),
+        {
+          name: "cash",
+          path: `financialYears/${yearId}/cashOpeningBalance`,
+          last: previousClosing.cash,
+          now: Number(year?.cashOpeningBalance) || 0,
+        },
+      ]
+    : [];
+  const openingMismatch = openingCheck.some((c) => Math.abs(c.last - c.now) > 0.004);
+  /** "bank ₹10.00 and cash ₹5.00" */
+  const openingWords = (key: "last" | "now") => {
+    const parts = openingCheck.map((c) => `${c.name} ${formatMoney(c[key])}`);
+    return parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}` : parts.join("");
+  };
 
   const handleUsePreviousClosing = async () => {
     if (!previousClosing || !yearId) return;
     const ok = window.confirm(
       `Set this year's opening balances to FY ${previousClosing.label}'s closing?\n\n` +
-        `Bank: ${formatMoney(previousClosing.bank)}\nCash: ${formatMoney(previousClosing.cash)}`,
+        openingCheck
+          .map((c) => `${c.name.charAt(0).toUpperCase()}${c.name.slice(1)}: ${formatMoney(c.last)}`)
+          .join("\n"),
     );
     if (!ok) return;
+    const fields = (key: "last" | "now") =>
+      Object.fromEntries(openingCheck.map((c) => [severalBanks ? c.name : `${c.name}OpeningBalance`, c[key]]));
     setSavingBalance(true);
     try {
-      await saveChanges(
-        {
-          [`financialYears/${yearId}/bankOpeningBalance`]: previousClosing.bank,
-          [`financialYears/${yearId}/cashOpeningBalance`]: previousClosing.cash,
-        },
-        {
-          societyId,
-          yearId,
-          action: "update",
-          entity: "opening",
-          summary: `Opening balances set to FY ${previousClosing.label}'s closing: bank ${formatMoney(previousClosing.bank)}, cash ${formatMoney(previousClosing.cash)}`,
-          before: {
-            bankOpeningBalance: Number(year?.bankOpeningBalance) || 0,
-            cashOpeningBalance: Number(year?.cashOpeningBalance) || 0,
-          },
-          after: { bankOpeningBalance: previousClosing.bank, cashOpeningBalance: previousClosing.cash },
-        },
-      );
-      setBankOpeningBalance(previousClosing.bank);
+      await saveChanges(Object.fromEntries(openingCheck.map((c) => [c.path, c.last])), {
+        societyId,
+        yearId,
+        action: "update",
+        entity: "opening",
+        summary: `Opening balances set to FY ${previousClosing.label}'s closing: ${openingCheck
+          .map((c) => `${c.name} ${formatMoney(c.last)}`)
+          .join(", ")}`,
+        before: fields("now"),
+        after: fields("last"),
+      });
+      const { [MAIN_BANK]: main = openings[MAIN_BANK], ...others } = carried;
+      setBankOpeningBalance(main);
       setCashOpeningBalance(previousClosing.cash);
       setYear((prev) =>
         prev
-          ? { ...prev, bankOpeningBalance: previousClosing.bank, cashOpeningBalance: previousClosing.cash }
+          ? {
+              ...prev,
+              bankOpeningBalance: main,
+              bankOpenings: { ...prev.bankOpenings, ...others },
+              cashOpeningBalance: previousClosing.cash,
+            }
           : prev,
       );
     } catch (error) {
@@ -631,82 +631,21 @@ export default function CashbookPage() {
     }
   };
 
-  const getBankTransactions = () =>
-    selectedTransactions.filter(
-      (t) =>
-        t.paymentMethod === "bank" ||
-        t.paymentMethod === "cheque" ||
-        t.paymentMethod === "upi",
-    );
-
-  const getCashTransactions = () =>
-    selectedTransactions.filter((t) => t.paymentMethod === "cash");
-
-  const calculateBankBalance = (index: number): number => {
-    const bankTrans = getBankTransactions();
-    let balance = getOpeningBalancesForMonth.bank;
-    for (let i = 0; i <= index; i++) {
-      const trans = bankTrans[i];
-      balance += cashEffect(trans);
-    }
-    return balance;
-  };
-
-  const calculateCashBalance = (index: number): number => {
-    const cashTrans = getCashTransactions();
-    let balance = getOpeningBalancesForMonth.cash;
-    for (let i = 0; i <= index; i++) {
-      const trans = cashTrans[i];
-      balance += cashEffect(trans);
-    }
-    return balance;
-  };
-
-  const getBankTotals = () => {
-    const bankTrans = getBankTransactions();
-    const income = bankTrans
-      .filter((t) => !isMoneyOut(t))
-      .reduce((sum, t) => sum + t.amount, 0);
-    const expense = bankTrans
-      .filter(isMoneyOut)
-      .reduce((sum, t) => sum + t.amount, 0);
-    return { income, expense };
-  };
-
-  const getCashTotals = () => {
-    const cashTrans = getCashTransactions();
-    const income = cashTrans
-      .filter((t) => !isMoneyOut(t))
-      .reduce((sum, t) => sum + t.amount, 0);
-    const expense = cashTrans
-      .filter(isMoneyOut)
-      .reduce((sum, t) => sum + t.amount, 0);
-    return { income, expense };
-  };
-
-  /** The bank book, the cash book and a summary for the chosen month, as a Word file. */
+  /** The bank books, the cash book and a summary for the chosen month, as a Word file. */
   const handleDownloadWord = () => {
     const period = selectedMonth === "all" ? "All months" : monthLabel(selectedMonth);
     const fy = year?.year || "";
     const societyName = society?.name || "Society";
-    const totals = { bank: { open: 0, in: 0, out: 0, close: 0 }, cash: { open: 0, in: 0, out: 0, close: 0 } };
-    const book = (key: "bank" | "cash", name: string, opening: number, list: ReturnType<typeof getBankTransactions>): ExcelTable => {
-      let balance = opening;
-      let received = 0;
-      let paid = 0;
-      const rows: ExcelCell[][] = [["", "", "", "Opening balance", null, null, opening]];
-      list.forEach((t) => {
-        balance += cashEffect(t);
+    const table = (name: string, book: Book): ExcelTable => {
+      const rows: ExcelCell[][] = [["", "", "", "Opening balance", null, null, book.opening]];
+      book.entries.forEach((t, i) => {
         const out = isMoneyOut(t);
-        if (out) paid += t.amount;
-        else received += t.amount;
         const details =
           t.transactionType === "income"
             ? `${t.memberName || ""}${t.type === "debit" ? " (receipt reversed)" : ""}`
             : t.reason || "";
-        rows.push([formatDate(t.date), t.receiptNumber || "", t.chequeNumber || "", details, out ? null : t.amount, out ? t.amount : null, balance]);
+        rows.push([formatDate(t.date), t.receiptNumber || "", t.chequeNumber || "", details, out ? null : t.amount, out ? t.amount : null, book.balances[i]]);
       });
-      totals[key] = { open: opening, in: received, out: paid, close: balance };
       return {
         sheet: name,
         title: [societyName, `${name} – ${period}`, `Financial year ${fy}`],
@@ -721,16 +660,13 @@ export default function CashbookPage() {
         ],
         rows,
         footer: [
-          ["", "", "", "Total", received, paid, null],
-          ["", "", "", "Closing balance", null, null, balance],
+          ["", "", "", "Total", book.income, book.expense, null],
+          ["", "", "", "Closing balance", null, null, book.closing],
         ],
       };
     };
-    const tables = [
-      book("bank", "Bank book", getOpeningBalancesForMonth.bank, getBankTransactions()),
-      book("cash", "Cash book", getOpeningBalancesForMonth.cash, getCashTransactions()),
-    ];
-    const line = (label: string, t: { open: number; in: number; out: number; close: number }): ExcelCell[] => [label, t.open, t.in, t.out, t.close];
+    const tables = [...banks.map((b) => table(bankBookTitle(b), b.book)), table("Cash book", cashBook)];
+    const line = (label: string, b: Omit<Book, "entries" | "balances">): ExcelCell[] => [label, b.opening, b.income, b.expense, b.closing];
     tables.unshift({
       sheet: "Summary",
       title: [societyName, `Cash and bank summary – ${period}`, `Financial year ${fy}`],
@@ -741,27 +677,16 @@ export default function CashbookPage() {
         { header: "Paid (₹)", money: true },
         { header: "Closing (₹)", money: true },
       ],
-      rows: [line("Bank", totals.bank), line("Cash", totals.cash)],
-      footer: [
-        line("Total", {
-          open: totals.bank.open + totals.cash.open,
-          in: totals.bank.in + totals.cash.in,
-          out: totals.bank.out + totals.cash.out,
-          close: totals.bank.close + totals.cash.close,
-        }),
-      ],
+      rows: [...banks.map((b) => line(b.name, b.book)), line("Cash", cashBook)],
+      footer: [line("Total", total)],
     });
     downloadWord(tables, `${societyName} - Cash book - ${fy} - ${period}`.replace(/[\\/:*?"<>|]/g, "-"));
   };
 
   const handleDownloadXLSX = async () => {
     try {
-      const bankTrans = getBankTransactions();
-      const cashTrans = getCashTransactions();
-      const bankTotals = getBankTotals();
-      const cashTotals = getCashTotals();
-
       const workbook = new ExcelJS.Workbook();
+      const usedNames = new Set<string>();
 
       const center: Partial<Alignment> = {
         horizontal: "center",
@@ -821,14 +746,8 @@ export default function CashbookPage() {
     BUILD BANK / CASH SHEET
     */
 
-      const buildSheet = (
-        name: string,
-        openingBalance: number,
-        transactions: any[],
-        totals: any,
-        closingBalance: number,
-      ) => {
-        const sheet = workbook.addWorksheet(name);
+      const buildSheet = (wanted: string, title: string, label: string, book: Book) => {
+        const sheet = workbook.addWorksheet(sheetName(wanted, usedNames));
 
         sheet.columns = [
           { width: 12 },
@@ -847,7 +766,7 @@ export default function CashbookPage() {
         r++;
 
         sheet.mergeCells(`A${r}:F${r}`);
-        sheet.getCell(`A${r}`).value = name.toUpperCase();
+        sheet.getCell(`A${r}`).value = title.toUpperCase();
         sheet.getCell(`A${r}`).style = subtitleStyle;
         r++;
 
@@ -877,8 +796,6 @@ export default function CashbookPage() {
           c.alignment = center;
         });
 
-        let balance = openingBalance;
-
         /*
       OPENING
       */
@@ -887,10 +804,10 @@ export default function CashbookPage() {
           "",
           "",
           "",
-          `${name.includes("Bank") ? "Bank" : "Cash"} Opening Balance`,
+          `${label} Opening Balance`,
           "",
           "",
-          openingBalance,
+          book.opening,
         ]);
 
         openRow.getCell(4).font = { bold: true };
@@ -903,9 +820,7 @@ export default function CashbookPage() {
       TRANSACTIONS
       */
 
-        transactions.forEach((t) => {
-          balance += cashEffect(t);
-
+        book.entries.forEach((t, i) => {
           let details =
             t.transactionType === "income"
               ? `${t.memberName || ""}${t.type === "debit" ? " (receipt reversed)" : ""}`
@@ -921,7 +836,7 @@ export default function CashbookPage() {
             details,
             isMoneyOut(t) ? t.amount : "",
             !isMoneyOut(t) ? t.amount : "",
-            balance,
+            book.balances[i],
           ]);
 
           row.getCell(5).numFmt = "0.00";
@@ -942,8 +857,8 @@ export default function CashbookPage() {
           "",
           "",
           "Total",
-          totals.expense,
-          totals.income,
+          book.expense,
+          book.income,
           "",
         ]);
 
@@ -961,10 +876,10 @@ export default function CashbookPage() {
           "",
           "",
           "",
-          `${name.includes("Bank") ? "Bank" : "Cash"} Closing Balance`,
+          `${label} Closing Balance`,
           "",
           "",
-          closingBalance,
+          book.closing,
         ]);
 
         closingRow.getCell(4).font = { bold: true };
@@ -980,31 +895,25 @@ export default function CashbookPage() {
       const reportSuffix =
         selectedMonth === "all" ? "All Months" : monthLabel(selectedMonth);
 
-      buildSheet(
-        `Bank Transactions (${reportSuffix})`,
-        getOpeningBalancesForMonth.bank,
-        bankTrans,
-        bankTotals,
-        bankClosingBalance,
-      );
+      banks.forEach((b) => {
+        const title = severalBanks
+          ? `${b.name} – Bank Transactions (${reportSuffix})`
+          : `Bank Transactions (${reportSuffix})`;
+        buildSheet(severalBanks ? b.name : title, title, b.name, b.book);
+      });
 
       /*
     CASH
     */
 
-      buildSheet(
-        `Cash Transactions (${reportSuffix})`,
-        getOpeningBalancesForMonth.cash,
-        cashTrans,
-        cashTotals,
-        cashClosingBalance,
-      );
+      const cashTitle = `Cash Transactions (${reportSuffix})`;
+      buildSheet(cashTitle, cashTitle, "Cash", cashBook);
 
       /*
     SUMMARY SHEET
     */
 
-      const summary = workbook.addWorksheet("Summary");
+      const summary = workbook.addWorksheet(sheetName("Summary", usedNames));
 
       summary.columns = [{ width: 30 }, { width: 18 }];
 
@@ -1029,15 +938,15 @@ export default function CashbookPage() {
         bottom: { style: "thin" },
       };
 
-      const addSummary = (title: string, data: any) => {
+      const addSummary = (title: string, data: Omit<Book, "entries" | "balances">) => {
         const titleRow = summary.addRow([title, ""]);
         titleRow.getCell(1).font = { bold: true };
 
         const rows = [
-          ["Opening Balance", data.open],
+          ["Opening Balance", data.opening],
           ["Income", data.income],
           ["Expense", data.expense],
-          ["Closing Balance", data.close],
+          ["Closing Balance", data.closing],
         ];
 
         rows.forEach((r) => {
@@ -1049,26 +958,9 @@ export default function CashbookPage() {
         summary.addRow([]);
       };
 
-      addSummary("Bank Summary", {
-        open: bankOpeningBalance,
-        income: bankTotals.income,
-        expense: bankTotals.expense,
-        close: bankClosingBalance,
-      });
-
-      addSummary("Cash Summary", {
-        open: cashOpeningBalance,
-        income: cashTotals.income,
-        expense: cashTotals.expense,
-        close: cashClosingBalance,
-      });
-
-      addSummary("Total Summary", {
-        open: bankOpeningBalance + cashOpeningBalance,
-        income: bankTotals.income + cashTotals.income,
-        expense: bankTotals.expense + cashTotals.expense,
-        close: bankClosingBalance + cashClosingBalance,
-      });
+      banks.forEach((b) => addSummary(`${b.name} Summary`, b.book));
+      addSummary("Cash Summary", cashBook);
+      addSummary("Total Summary", total);
 
       const buffer = await workbook.xlsx.writeBuffer();
 
@@ -1136,17 +1028,12 @@ export default function CashbookPage() {
     );
   }
 
-  const bankTrans = getBankTransactions();
-  const cashTrans = getCashTransactions();
-  const bankTotals = getBankTotals();
-  const cashTotals = getCashTotals();
-
   const periodLabel = monthLabel(selectedMonth);
   const openingHint = (yearOpening: number) =>
     selectedMonth === "all"
       ? "Opening of the year"
       : `Balance at the start of ${periodLabel} · year opening ${formatMoney(yearOpening)}`;
-  const totalClosing = bankClosingBalance + cashClosingBalance;
+  const societyBanks = bankAccounts(society?.accounts);
 
   return (
     <div className="page">
@@ -1237,73 +1124,78 @@ export default function CashbookPage() {
               ) : undefined
             }
           >
-            Last year closed with bank {formatMoney(previousClosing.bank)} and cash{" "}
-            {formatMoney(previousClosing.cash)}. This year opens with bank{" "}
-            {formatMoney(Number(year?.bankOpeningBalance) || 0)} and cash{" "}
-            {formatMoney(Number(year?.cashOpeningBalance) || 0)}.
+            Last year closed with {openingWords("last")}. This year opens with {openingWords("now")}.
           </Alert>
         )}
 
         {/* Opening balances */}
-        <div className="grid gap-3 sm:grid-cols-2 sm:gap-4">
-          <OpeningBalanceCard
-            label="Bank opening balance"
-            icon="bank"
-            amount={getOpeningBalancesForMonth.bank}
-            hint={openingHint(year?.bankOpeningBalance || 0)}
-            editing={editingBankOpening}
-            value={bankOpeningBalance}
-            inputId="bank-opening-balance"
-            saving={savingBalance}
-            onEdit={canEdit ? () => setEditingBankOpening(true) : undefined}
-            onChange={(value) => setBankOpeningBalance(parseFloat(value) || 0)}
-            onSave={() => handleSaveBalance("bankOpening")}
-            onCancel={() => setEditingBankOpening(false)}
-          />
-          <OpeningBalanceCard
-            label="Cash opening balance"
-            icon="cash"
-            amount={getOpeningBalancesForMonth.cash}
-            hint={openingHint(year?.cashOpeningBalance || 0)}
-            editing={editingCashOpening}
-            value={cashOpeningBalance}
-            inputId="cash-opening-balance"
-            saving={savingBalance}
-            onEdit={canEdit ? () => setEditingCashOpening(true) : undefined}
-            onChange={(value) => setCashOpeningBalance(parseFloat(value) || 0)}
-            onSave={() => handleSaveBalance("cashOpening")}
-            onCancel={() => setEditingCashOpening(false)}
-          />
+        <div>
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-base font-semibold text-slate-900">Opening balances</h2>
+            {canEdit && (
+              <button type="button" className="btn btn-secondary" onClick={() => setBankDialog({ account: null })}>
+                <Icon name="plus" /> Add bank account
+              </button>
+            )}
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2 sm:gap-4">
+            {banks.map((b) => (
+              <OpeningBalanceCard
+                key={b.id}
+                label={`${b.name} opening balance`}
+                icon="bank"
+                amount={b.book.opening}
+                hint={`${b.number ? `A/c ${b.number} · ` : ""}${openingHint(openings[b.id] || 0)}`}
+                editing={!severalBanks && editingBankOpening}
+                value={bankOpeningBalance}
+                inputId="bank-opening-balance"
+                saving={savingBalance}
+                onEdit={
+                  !canEdit || !societyBanks.some((x) => x.id === b.id)
+                    ? undefined
+                    : severalBanks
+                      ? () => setBankDialog({ account: b })
+                      : () => setEditingBankOpening(true)
+                }
+                onChange={(value) => setBankOpeningBalance(parseFloat(value) || 0)}
+                onSave={() => handleSaveBalance("bankOpening")}
+                onCancel={() => setEditingBankOpening(false)}
+              />
+            ))}
+            <OpeningBalanceCard
+              label="Cash opening balance"
+              icon="cash"
+              amount={cashBook.opening}
+              hint={openingHint(year?.cashOpeningBalance || 0)}
+              editing={editingCashOpening}
+              value={cashOpeningBalance}
+              inputId="cash-opening-balance"
+              saving={savingBalance}
+              onEdit={canEdit ? () => setEditingCashOpening(true) : undefined}
+              onChange={(value) => setCashOpeningBalance(parseFloat(value) || 0)}
+              onSave={() => handleSaveBalance("cashOpening")}
+              onCancel={() => setEditingCashOpening(false)}
+            />
+          </div>
         </div>
 
         {/* Bank and cash books – this block is what the PDF captures */}
         <div id="cashbook-content" className="space-y-6">
-          <BookSection
-            title="Bank book"
-            description={`${periodLabel} · cheque and UPI entries`}
-          >
-            <BookTable
-              entries={bankTrans}
-              opening={getOpeningBalancesForMonth.bank}
-              totals={bankTotals}
-              closing={bankClosingBalance}
-              balanceAt={calculateBankBalance}
-              emptyText="No bank entries for this period"
-            />
-          </BookSection>
+          {banks.map((b) => (
+            <BookSection
+              key={b.id}
+              title={bankBookTitle(b)}
+              description={`${periodLabel} · cheque and UPI entries`}
+            >
+              <BookTable book={b.book} emptyText="No bank entries for this period" />
+            </BookSection>
+          ))}
 
           <BookSection
             title="Cash book"
             description={`${periodLabel} · cash entries`}
           >
-            <BookTable
-              entries={cashTrans}
-              opening={getOpeningBalancesForMonth.cash}
-              totals={cashTotals}
-              closing={cashClosingBalance}
-              balanceAt={calculateCashBalance}
-              emptyText="No cash entries for this period"
-            />
+            <BookTable book={cashBook} emptyText="No cash entries for this period" />
           </BookSection>
         </div>
 
@@ -1313,48 +1205,54 @@ export default function CashbookPage() {
             Closing balances · {periodLabel}
           </h2>
           <div className="grid gap-3 sm:gap-4 md:grid-cols-3">
-            <StatCard
-              label="Bank"
-              value={formatMoney(bankClosingBalance)}
-              tone={bankClosingBalance < 0 ? "red" : "default"}
-              icon="bank"
-            >
-              <SummaryLines
-                opening={getOpeningBalancesForMonth.bank}
-                income={bankTotals.income}
-                expense={bankTotals.expense}
-              />
-            </StatCard>
+            {banks.map((b) => (
+              <StatCard
+                key={b.id}
+                label={b.name}
+                value={formatMoney(b.book.closing)}
+                tone={b.book.closing < 0 ? "red" : "default"}
+                icon="bank"
+              >
+                <SummaryLines {...b.book} />
+              </StatCard>
+            ))}
             <StatCard
               label="Cash"
-              value={formatMoney(cashClosingBalance)}
-              tone={cashClosingBalance < 0 ? "red" : "default"}
+              value={formatMoney(cashBook.closing)}
+              tone={cashBook.closing < 0 ? "red" : "default"}
               icon="cash"
             >
-              <SummaryLines
-                opening={getOpeningBalancesForMonth.cash}
-                income={cashTotals.income}
-                expense={cashTotals.expense}
-              />
+              <SummaryLines {...cashBook} />
             </StatCard>
             <StatCard
               label="Total (bank + cash)"
-              value={formatMoney(totalClosing)}
-              tone={totalClosing < 0 ? "red" : "blue"}
+              value={formatMoney(total.closing)}
+              tone={total.closing < 0 ? "red" : "blue"}
               icon="wallet"
             >
-              <SummaryLines
-                opening={
-                  getOpeningBalancesForMonth.bank +
-                  getOpeningBalancesForMonth.cash
-                }
-                income={bankTotals.income + cashTotals.income}
-                expense={bankTotals.expense + cashTotals.expense}
-              />
+              <SummaryLines {...total} />
             </StatCard>
           </div>
         </div>
       </div>
+
+      {bankDialog && ownerId && (
+        <BankAccountDialog
+          account={bankDialog.account}
+          banks={societyBanks}
+          year={year}
+          present={{ name: society?.bankName, number: society?.bankAccountNumber }}
+          societyId={societyId}
+          yearId={yearId}
+          ownerId={ownerId}
+          onClose={() => setBankDialog(null)}
+          onSaved={() => {
+            setBankDialog(null);
+            fetchData();
+            reload();
+          }}
+        />
+      )}
     </div>
   );
 }

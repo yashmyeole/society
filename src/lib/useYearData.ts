@@ -28,6 +28,14 @@ import type { YearBudget } from "@/lib/budget";
 import type { MemberRegister } from "@/lib/registers";
 import type { SentMark } from "@/lib/send";
 
+/** A month-end balance read off the bank's own statement. */
+export interface StatementBalance {
+  balance: number;
+  savedAt?: number;
+  byEmail?: string;
+  source?: string;
+}
+
 export interface YearData {
   id: string;
   year: string;
@@ -35,6 +43,8 @@ export interface YearData {
   userId?: string;
   createdAt?: number;
   bankOpeningBalance?: number;
+  /** Opening balances of the bank accounts added later (see banks.ts). */
+  bankOpenings?: Record<string, number> | null;
   cashOpeningBalance?: number;
   demands?: Record<string, unknown>;
   maintenance?: unknown;
@@ -47,7 +57,9 @@ export interface YearData {
   /** Payment reminders: member → reminder key → mark. */
   reminders?: Record<string, Record<string, SentMark>>;
   /** Bank statement balance per month end ("2026-03"). */
-  brs?: Record<string, { balance: number; savedAt?: number; byEmail?: string; source?: string }>;
+  brs?: Record<string, StatementBalance>;
+  /** The same for each bank account added later: account id → month end. */
+  brsBanks?: Record<string, Record<string, StatementBalance>>;
   /** Uncleared cheques from before the first year kept in the app. */
   brsOpening?: Record<string, Omit<OpeningItem, "id">>;
   /** Balance-sheet items on the first day of the year (besides cash, bank, members). */

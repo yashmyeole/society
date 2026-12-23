@@ -21,11 +21,12 @@ import {
   isFixedHead,
 } from "@/lib/accounts";
 import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
+import { bankAccountsOf, bankLedger, bankOpenings, isBankLedger } from "@/lib/banks";
 import { formatDate } from "@/lib/dateFormat";
 import { formatMoney } from "@/lib/format";
 import { INTEREST_HEAD_NAME, countedIncomeHeads, getFinancialYearRange, isInterestOn } from "@/lib/memberDues";
 import { expenseTypeOptions, incomeTypeOptions } from "@/lib/transactionHeads";
-import { useAccounts, usePreviousAccounts } from "@/lib/useAccounts";
+import { chartFor, useAccounts, usePreviousAccounts } from "@/lib/useAccounts";
 import { useYearData } from "@/lib/useYearData";
 
 const footerClass = "flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end";
@@ -294,9 +295,10 @@ export default function AccountsSetupPage() {
   const broughtForward = useMemo(() => {
     if (!previous || !data.previousYear) return [];
     const items: OpeningBalanceItem[] = [];
-    const skip = new Set(["bank", "cash", "members", "contra", "generalFund"]);
+    const skip = new Set(["cash", "members", "contra", "generalFund"]);
     previous.balances.forEach((row, account) => {
-      if (skip.has(account) || row.info.type === "income" || row.info.type === "expense") return;
+      if (skip.has(account) || isBankLedger(account)) return;
+      if (row.info.type === "income" || row.info.type === "expense") return;
       const natural = isDebitNature(row.info.type) ? row.closing : -row.closing;
       if (Math.abs(natural) < 0.005) return;
       let rest = natural;
@@ -374,10 +376,10 @@ export default function AccountsSetupPage() {
     },
     { dues: 0, advances: 0 },
   );
-  const bankOpening = Number(data.year?.bankOpeningBalance) || 0;
+  const openings = bankOpenings(data.year);
+  const banks = bankAccountsOf(chartFor(data), data.transactions, openings);
   const cashOpening = Number(data.year?.cashOpeningBalance) || 0;
   const generalFund = accounts.openingGeneralFund;
-  const prevBank = previous?.balances.get("bank")?.closing;
   const prevCash = previous?.balances.get("cash")?.closing;
 
   const headTable = (kind: HeadKind, title: string, description: string) => (
@@ -491,21 +493,27 @@ export default function AccountsSetupPage() {
                 </tr>
               </thead>
               <tbody>
-                <tr>
-                  <td>Bank balance</td>
-                  <td className="text-sm text-slate-500">
-                    From the{" "}
-                    <Link className="link" href={`${base}/cashbook`}>
-                      cash book
-                    </Link>
-                    {prevBank !== undefined && Math.abs(prevBank - bankOpening) > 0.004
-                      ? ` · FY ${data.previousYear?.year} closed at ${formatMoney(prevBank)}`
-                      : ""}
-                  </td>
-                  <td className="num">{formatMoney(bankOpening)}</td>
-                  <td />
-                  <td />
-                </tr>
+                {banks.map((b) => {
+                  const opening = openings[b.id] || 0;
+                  const last = previous?.balances.get(bankLedger(b.id))?.closing;
+                  return (
+                    <tr key={b.id}>
+                      <td>{banks.length > 1 ? b.name : "Bank balance"}</td>
+                      <td className="text-sm text-slate-500">
+                        From the{" "}
+                        <Link className="link" href={`${base}/cashbook`}>
+                          cash book
+                        </Link>
+                        {last !== undefined && Math.abs(last - opening) > 0.004
+                          ? ` · FY ${data.previousYear?.year} closed at ${formatMoney(last)}`
+                          : ""}
+                      </td>
+                      <td className="num">{formatMoney(opening)}</td>
+                      <td />
+                      <td />
+                    </tr>
+                  );
+                })}
                 <tr>
                   <td>Cash in hand</td>
                   <td className="text-sm text-slate-500">

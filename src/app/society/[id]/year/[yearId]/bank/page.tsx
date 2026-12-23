@@ -11,6 +11,7 @@ import { Alert, Badge, EmptyState, Field, PageHeader, PageLoader, Section } from
 import { useAuth } from "@/context/AuthContext";
 import { useYearAccess } from "@/context/SocietyAccess";
 import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
+import { MAIN_BANK, bankAccountsOf, bankOpenings, bankStatementsOf, bankStatementsPath } from "@/lib/banks";
 import {
   type OpeningItem,
   type ReconItem,
@@ -32,6 +33,7 @@ import { monthKey, yearMonths } from "@/lib/reports";
 import { fileName } from "@/lib/tableExcel";
 import { type FileKind, saveTables } from "@/lib/reportFiles";
 import { AutoDownload } from "@/components/AutoDownload";
+import { chartFor } from "@/lib/useAccounts";
 import { useYearData } from "@/lib/useYearData";
 
 const footerClass = "flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end";
@@ -70,7 +72,7 @@ export default function BankReconciliationPage() {
   const asOf = selectedMonth !== null ? monthEnd(selectedMonth) : 0;
   const range = getFinancialYearRange(data.year?.year);
 
-  const openingItems: OpeningItem[] = useMemo(
+  const allOpeningItems: OpeningItem[] = useMemo(
     () =>
       Object.entries(data.year?.brsOpening || {}).map(([id, v]) => ({
         ...v,
@@ -79,21 +81,35 @@ export default function BankReconciliationPage() {
       })),
     [data.year],
   );
-  const items = useMemo(
-    () => bankItems(data.transactions, data.previousTransactions, openingItems, range?.start ?? 0),
-    [data.transactions, data.previousTransactions, openingItems, range?.start],
-  );
-  const saved = key ? data.year?.brs?.[key] : undefined;
-  const recon = useMemo(
-    () =>
-      reconcile({
+  const chart = chartFor(data);
+  /** Every bank account, reconciled on the chosen date. */
+  const accounts = useMemo(() => {
+    const openings = bankOpenings(data.year);
+    return bankAccountsOf(chart, data.transactions, openings).map((bank) => {
+      const items = bankItems(
+        data.transactions,
+        data.previousTransactions,
+        allOpeningItems,
+        range?.start ?? 0,
+        bank.id,
+      );
+      const saved = key ? bankStatementsOf(data.year, bank.id)?.[key] : undefined;
+      const recon = reconcile({
         items,
-        openingBalance: Number(data.year?.bankOpeningBalance) || 0,
+        openingBalance: openings[bank.id] || 0,
         asOf,
         statementBalance: saved ? Number(saved.balance) : null,
-      }),
-    [items, data.year, asOf, saved],
-  );
+      });
+      return { bank, items, saved, recon };
+    });
+  }, [chart, data.year, data.transactions, data.previousTransactions, allOpeningItems, range?.start, key, asOf]);
+  const severalBanks = accounts.length > 1;
+  const [bankId, setBankId] = useState(MAIN_BANK);
+  const { bank, items, saved, recon } = accounts.find((a) => a.bank.id === bankId) || accounts[0];
+  const savedBalances = bankStatementsOf(data.year, bank.id);
+  const openingItems = allOpeningItems.filter((o) => (o.bankId || MAIN_BANK) === bank.id);
+  /** Added to titles and the activity log when there is more than one account. */
+  const ofBank = severalBanks ? ` – ${bank.name}` : "";
   const monthStart = selectedMonth ?? 0;
   const clearedThisMonth = useMemo(
     () => items.filter((i) => i.clearedOn !== null && i.clearedOn >= monthStart && i.clearedOn <= asOf),
@@ -127,7 +143,7 @@ export default function BankReconciliationPage() {
           ? null
           : { balance: Math.round(value * 100) / 100, savedAt: Date.now(), byEmail: user.email || "", source: "typed" };
       await saveChanges(
-        { [`financialYears/${yearId}/brs/${key}`]: record },
+        { [`${bankStatementsPath(yearId, bank.id)}/${key}`]: record },
         {
           societyId,
           yearId,
@@ -136,8 +152,8 @@ export default function BankReconciliationPage() {
           entityId: key,
           summary:
             value === null
-              ? `Removed the bank statement balance for ${monthName(selectedMonth)}`
-              : `Bank statement balance on ${formatDate(asOf)}: ${formatMoney(value)}`,
+              ? `Removed the bank statement balance for ${monthName(selectedMonth)}${ofBank}`
+              : `Bank statement balance on ${formatDate(asOf)}: ${formatMoney(value)}${ofBank}`,
           before: saved ? { balance: saved.balance } : null,
           after: record ? { balance: record.balance } : null,
         },
@@ -225,7 +241,7 @@ export default function BankReconciliationPage() {
         action: "clear",
         entity: "bank",
         entityId: key,
-        summary: `${outstanding.length} entries up to ${formatDate(asOf)} marked as in the bank on their entry dates`,
+        summary: `${outstanding.length} entries up to ${formatDate(asOf)} marked as in the bank on their entry dates${ofBank}`,
         after: { count: outstanding.length },
       });
       data.reload();
@@ -273,6 +289,7 @@ export default function BankReconciliationPage() {
       amount: Math.round(amount * 100) / 100,
       direction: openingForm.direction,
       clearedOn: null,
+      ...(bank.id !== MAIN_BANK ? { bankId: bank.id } : {}),
     };
     setBusy(true);
     setError("");
@@ -285,7 +302,7 @@ export default function BankReconciliationPage() {
           action: "create",
           entity: "bank",
           entityId: id,
-          summary: `Uncleared at the start of the year: ${record.particulars} ${formatMoney(record.amount)}`,
+          summary: `Uncleared at the start of the year: ${record.particulars} ${formatMoney(record.amount)}${ofBank}`,
           after: record,
         },
       );
@@ -398,7 +415,7 @@ export default function BankReconciliationPage() {
     let balances = 0;
     imported.balances.forEach((b) => {
       if (skip.has(`balance:${b.key}`)) return;
-      paths[`financialYears/${yearId}/brs/${b.key}`] = {
+      paths[`${bankStatementsPath(yearId, bank.id)}/${b.key}`] = {
         balance: b.balance,
         savedAt: Date.now(),
         byEmail: user.email || "",
@@ -419,7 +436,7 @@ export default function BankReconciliationPage() {
         action: "clear",
         entity: "bank",
         entityId: "statement",
-        summary: `Bank statement ${imported.fileName}: ${cleared} entr${cleared === 1 ? "y" : "ies"} marked as in the bank, ${balances} month-end balance${balances === 1 ? "" : "s"} saved`,
+        summary: `Bank statement ${imported.fileName}${ofBank}: ${cleared} entr${cleared === 1 ? "y" : "ies"} marked as in the bank, ${balances} month-end balance${balances === 1 ? "" : "s"} saved`,
         after: { cleared, balances },
       });
       setImported(null);
@@ -447,37 +464,40 @@ export default function BankReconciliationPage() {
       i.chequeNumber || "",
       Math.abs(i.effect),
     ];
-    saveTables(kind, 
-      [
-        {
-          sheet: "BRS",
-          title: [data.society.name || "Society", `Bank reconciliation statement as on ${formatDate(asOf)}`],
-          columns: [
-            { header: "Date", width: 12 },
-            { header: "Particulars", width: 48 },
-            { header: "Cheque no.", width: 14 },
-            { header: "Amount", width: 16, money: true },
-          ],
-          rows: [
-            ["", "Balance as per cash book (bank)", "", recon.booksBalance],
-            ["", "Add: cheques issued but not yet presented", "", null],
-            ...recon.unpresented.map(row),
-            ["", "Total", "", recon.unpresentedTotal],
-            ["", "Less: deposits not yet credited by the bank", "", null],
-            ...recon.uncredited.map(row),
-            ["", "Total", "", recon.uncreditedTotal],
-          ],
-          footer: [
-            ["", "Balance the bank statement should show", "", recon.expectedStatement],
-            ...(recon.statementBalance !== null
-              ? [
-                  ["", "Balance as per bank statement", "", recon.statementBalance],
-                  ["", "Difference", "", recon.difference],
-                ]
-              : []),
-          ],
-        },
-      ],
+    saveTables(
+      kind,
+      accounts.map(({ bank, recon }) => ({
+        sheet: severalBanks ? bank.name : "BRS",
+        title: [
+          data.society.name || "Society",
+          `Bank reconciliation statement as on ${formatDate(asOf)}`,
+          ...(severalBanks ? [`${bank.name}${bank.number ? ` · A/c ${bank.number}` : ""}`] : []),
+        ],
+        columns: [
+          { header: "Date", width: 12 },
+          { header: "Particulars", width: 48 },
+          { header: "Cheque no.", width: 14 },
+          { header: "Amount", width: 16, money: true },
+        ],
+        rows: [
+          ["", "Balance as per cash book (bank)", "", recon.booksBalance],
+          ["", "Add: cheques issued but not yet presented", "", null],
+          ...recon.unpresented.map(row),
+          ["", "Total", "", recon.unpresentedTotal],
+          ["", "Less: deposits not yet credited by the bank", "", null],
+          ...recon.uncredited.map(row),
+          ["", "Total", "", recon.uncreditedTotal],
+        ],
+        footer: [
+          ["", "Balance the bank statement should show", "", recon.expectedStatement],
+          ...(recon.statementBalance !== null
+            ? [
+                ["", "Balance as per bank statement", "", recon.statementBalance],
+                ["", "Difference", "", recon.difference],
+              ]
+            : []),
+        ],
+      })),
       fileName("BRS", data.society.name || "society", key),
     );
   };
@@ -492,6 +512,9 @@ export default function BankReconciliationPage() {
   }
 
   const matched = recon.difference !== null && Math.abs(recon.difference) < 0.005;
+  // With one account its name and number come from the society's details.
+  const bankName = severalBanks ? bank.name : data.society.bankName;
+  const bankNumber = severalBanks ? bank.number : data.society.bankAccountNumber;
   const amountCell = (i: ReconItem) => (
     <span className={`tabular font-semibold ${i.effect > 0 ? "text-in" : "text-out"}`}>
       {i.effect > 0 ? "+" : "−"}
@@ -547,7 +570,31 @@ export default function BankReconciliationPage() {
           {importError && <Alert tone="danger">{importError}</Alert>}
           {error && <Alert tone="danger">{error}</Alert>}
           <div className="card flex flex-col gap-4 p-4 lg:flex-row lg:items-end lg:justify-between">
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+            <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end">
+              {severalBanks && (
+                <div>
+                  <label className="label" htmlFor="brs-bank">
+                    Bank account
+                  </label>
+                  <select
+                    id="brs-bank"
+                    className="input sm:w-56"
+                    value={bank.id}
+                    onChange={(e) => {
+                      setBankId(e.target.value);
+                      setBalanceInput(null);
+                      setError("");
+                      setImportError("");
+                    }}
+                  >
+                    {accounts.map((a) => (
+                      <option key={a.bank.id} value={a.bank.id}>
+                        {a.bank.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
               <div>
                 <label className="label" htmlFor="brs-month">
                   Statement up to
@@ -561,7 +608,7 @@ export default function BankReconciliationPage() {
                   {months.map((m) => (
                     <option key={m} value={m}>
                       {formatDate(monthEnd(m))} ({monthName(m)})
-                      {data.year?.brs?.[monthKey(m)] ? " ✓" : ""}
+                      {savedBalances?.[monthKey(m)] ? " ✓" : ""}
                     </option>
                   ))}
                 </select>
@@ -638,13 +685,14 @@ export default function BankReconciliationPage() {
             <DocumentHeader
               society={data.society}
               title="Bank reconciliation"
-              subtitle={`As on ${formatDate(asOf)}${data.society.bankName ? ` · ${data.society.bankName}` : ""}${
-                data.society.bankAccountNumber ? ` A/c ${data.society.bankAccountNumber}` : ""
+              subtitle={`As on ${formatDate(asOf)}${bankName ? ` · ${bankName}` : ""}${
+                bankNumber ? ` A/c ${bankNumber}` : ""
               }`}
             />
           </div>
           <h2 className="no-print mb-3 text-base font-semibold text-slate-900">
             Statement as on {formatDate(asOf)}
+            {ofBank}
           </h2>
           <table className="table text-sm">
             <tbody>
@@ -968,7 +1016,7 @@ export default function BankReconciliationPage() {
       <Modal
         isOpen={imported !== null}
         onClose={() => setImported(null)}
-        title="Bank statement"
+        title={`Bank statement${ofBank}`}
         size="lg"
         description={
           imported
@@ -1051,8 +1099,8 @@ export default function BankReconciliationPage() {
                       />
                       <label htmlFor={`bal-${b.key}`}>
                         {monthName(b.month)}: <span className="tabular font-semibold">{formatMoney(b.balance)}</span>
-                        {data.year?.brs?.[b.key] && Number(data.year.brs[b.key].balance) !== b.balance
-                          ? ` (replaces ${formatMoney(Number(data.year.brs[b.key].balance))})`
+                        {savedBalances?.[b.key] && Number(savedBalances[b.key].balance) !== b.balance
+                          ? ` (replaces ${formatMoney(Number(savedBalances[b.key].balance))})`
                           : ""}
                       </label>
                     </li>

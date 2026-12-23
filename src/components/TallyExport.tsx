@@ -2,6 +2,7 @@
 
 import { useMemo, useState } from "react";
 import type { AccountsResult, ChartConfig } from "@/lib/accounts";
+import { bankAccounts, bankLedger } from "@/lib/banks";
 import { type DemandHead, type MemberStatement, formatMemberLocation } from "@/lib/memberDues";
 import { buildTallyBooks, tallyMastersXml, tallyVouchersXml } from "@/lib/tally";
 import { Modal } from "@/components/Modal";
@@ -38,11 +39,28 @@ export function TallyExport({
   yearStart: number;
 }) {
   const [open, setOpen] = useState(false);
-  const defaultBank = [society.bankName || "Bank account", (society.bankAccountNumber || "").slice(-4)]
-    .filter(Boolean)
-    .join(" ");
-  const [bankLedger, setBankLedger] = useState("");
-  const bankName = bankLedger.trim() || defaultBank;
+  const [typed, setTyped] = useState<Record<string, string>>({});
+  // One bank ledger in Tally, or one for each bank account these books use.
+  const banks = useMemo(() => {
+    const all = bankAccounts(chart);
+    const suggested = (name: string, number: string) => [name, number.slice(-4)].filter(Boolean).join(" ");
+    if (all.length === 1) {
+      return [
+        {
+          account: bankLedger(all[0].id),
+          label: "Name of the bank ledger in Tally",
+          suggested: suggested(society.bankName || "Bank account", society.bankAccountNumber || ""),
+        },
+      ];
+    }
+    return all
+      .map((b) => ({
+        account: bankLedger(b.id),
+        label: `Name of the ledger in Tally for ${b.name}`,
+        suggested: suggested(b.name, b.number),
+      }))
+      .filter((b) => result.balances.has(b.account));
+  }, [chart, result, society.bankName, society.bankAccountNumber]);
 
   const books = useMemo(
     () =>
@@ -53,12 +71,12 @@ export function TallyExport({
             demands,
             statements,
             transactions,
-            bankLedger: bankName,
+            bankLedgers: Object.fromEntries(banks.map((b) => [b.account, typed[b.account]?.trim() || b.suggested])),
             memberLedger: (st) => [formatMemberLocation(st.member).replace(/\s+/g, ""), st.member.name].filter(Boolean).join(" "),
             yearStart,
           })
         : null,
-    [open, result, chart, demands, statements, transactions, bankName, yearStart],
+    [open, result, chart, demands, statements, transactions, banks, typed, yearStart],
   );
   const base = `${society.name || "Society"} FY ${yearLabel}`.replace(/[\\/:*?"<>|]+/g, " ");
 
@@ -75,15 +93,17 @@ export function TallyExport({
       >
         {books && (
           <div className="space-y-4">
-            <Field label="Name of the bank ledger in Tally" htmlFor="tally-bank">
-              <input
-                id="tally-bank"
-                className="input"
-                value={bankLedger}
-                placeholder={defaultBank}
-                onChange={(e) => setBankLedger(e.target.value)}
-              />
-            </Field>
+            {banks.map((b) => (
+              <Field key={b.account} label={b.label} htmlFor={`tally-${b.account}`}>
+                <input
+                  id={`tally-${b.account}`}
+                  className="input"
+                  value={typed[b.account] || ""}
+                  placeholder={b.suggested}
+                  onChange={(e) => setTyped({ ...typed, [b.account]: e.target.value })}
+                />
+              </Field>
+            ))}
             <ol className="list-decimal space-y-3 pl-5 text-sm text-slate-700">
               <li>
                 <p>

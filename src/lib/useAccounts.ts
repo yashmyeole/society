@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { type AccountsResult, type ChartConfig, buildAccounts } from "@/lib/accounts";
+import { type AccountsResult, type ChartConfig, buildAccounts, chartOfYear } from "@/lib/accounts";
 import {
   buildYearStatements,
   getFinancialYearRange,
@@ -14,8 +14,7 @@ type YearDataResult = ReturnType<typeof useYearData>;
 
 /** The heads setup a year's accounts use: frozen with the lock, else the society's. */
 export function chartFor(data: YearDataResult, which: "current" | "previous" = "current"): ChartConfig {
-  const year = which === "current" ? data.year : data.previousYear;
-  return (year?.lock && year.chartSnapshot) || data.chart;
+  return chartOfYear(which === "current" ? data.year : data.previousYear, data.chart);
 }
 
 /** Final accounts of the year being viewed. */
@@ -30,6 +29,7 @@ export function useAccounts(data: YearDataResult): AccountsResult | null {
       yearEnd: range.end,
       now,
       bankOpening: Number(data.year.bankOpeningBalance) || 0,
+      bankOpenings: data.year.bankOpenings,
       cashOpening: Number(data.year.cashOpeningBalance) || 0,
       transactions: data.transactions,
       statements: data.statements,
@@ -64,6 +64,7 @@ export function usePreviousAccounts(data: YearDataResult): AccountsResult | null
       yearEnd: range.end,
       now,
       bankOpening: Number(prev.bankOpeningBalance) || 0,
+      bankOpenings: prev.bankOpenings,
       cashOpening: Number(prev.cashOpeningBalance) || 0,
       transactions: data.previousTransactions,
       statements,

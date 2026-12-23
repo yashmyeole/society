@@ -29,16 +29,26 @@ const border = {
   right: { style: "thin" as const },
 };
 
+/**
+ * Excel sheet names: at most 31 characters, none of \\ / * ? : [ ], no apostrophe at either end,
+ * each used once (in any case).
+ */
+export function sheetName(wanted: string, used: Set<string>): string {
+  const clean = wanted.replace(/[\\/*?:[\]]/g, " ");
+  const cut = (length: number) => clean.slice(0, length).replace(/^'+|'+$/g, "");
+  let name = cut(31) || "Sheet";
+  let n = 2;
+  while (used.has(name.toLowerCase())) name = `${cut(28)} ${n++}`;
+  used.add(name.toLowerCase());
+  return name;
+}
+
 /** One sheet per table, plain and printable. */
 export async function downloadTables(tables: ExcelTable[], filename: string) {
   const workbook = new ExcelJS.Workbook();
   const used = new Set<string>();
   tables.forEach((t) => {
-    let name = t.sheet.replace(/[\\/*?:[\]]/g, " ").slice(0, 31) || "Sheet";
-    let n = 2;
-    while (used.has(name)) name = `${t.sheet.slice(0, 28)} ${n++}`;
-    used.add(name);
-    const sheet = workbook.addWorksheet(name, {
+    const sheet = workbook.addWorksheet(sheetName(t.sheet, used), {
       pageSetup: { paperSize: 9, orientation: t.columns.length > 6 ? "landscape" : "portrait", fitToPage: true, fitToWidth: 1, fitToHeight: 0 },
     });
     sheet.columns = t.columns.map((c) => ({ width: c.width ?? (c.money ? 15 : 20) }));

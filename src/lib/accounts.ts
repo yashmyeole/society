@@ -9,14 +9,22 @@
  *   exp:<head>   expense head (Income & Expenditure)
  *   fund:<id>    a fund (sinking, repairs, reserve …)
  *   custom:<id>  an asset or liability the society adds
- *   bank, cash, members, investments, … see SYSTEM_ACCOUNTS
+ *   bank         the bank account; bank:<id> for each one added (banks.ts)
+ *   cash, members, investments, … see SYSTEM_ACCOUNTS
  *
  * Where a head goes is set per society (Accounts → Setup); by default every
  * head is income or expenditure under its own name, except the heads that
  * move money between balance-sheet items (member dues, shares, fixed
  * deposits, deposits, contra).
  */
-import { isBankMethod } from "@/lib/cash";
+import {
+  type BankAccountDef,
+  REMOVED_BANK,
+  bankAccounts,
+  bankIdOf,
+  bankLedger,
+  isBankLedger,
+} from "@/lib/banks";
 import {
   ADVANCE_REFUND_EXPENSE_TYPE,
   INTEREST_HEAD_ID,
@@ -80,6 +88,16 @@ export interface ChartConfig {
   heads?: Record<string, string>;
   funds?: Record<string, FundDef>;
   custom?: Record<string, CustomAccountDef>;
+  /** Only when the society has more than one bank account (see banks.ts). */
+  banks?: Record<string, BankAccountDef>;
+}
+
+/** The setup a year's books use: frozen with the lock, else the society's. */
+export function chartOfYear(
+  year: { lock?: unknown; chartSnapshot?: ChartConfig | null } | null | undefined,
+  society: ChartConfig | null | undefined,
+): ChartConfig {
+  return (year?.lock && year.chartSnapshot) || society || {};
 }
 
 /** financialYears/{id}/openingBalances/{itemId} */
@@ -180,6 +198,13 @@ export function accountInfo(id: string, chart?: ChartConfig): AccountInfo {
       group: c?.side === "liability" ? "Other liabilities" : "Other assets",
     };
   }
+  if (isBankLedger(id)) {
+    const banks = bankAccounts(chart);
+    const bank = banks.find((b) => bankLedger(b.id) === id);
+    const info = { id, ...SYSTEM_ACCOUNTS.bank };
+    if (!bank) return { ...info, name: REMOVED_BANK };
+    return banks.length > 1 ? { ...info, name: bank.name } : info;
+  }
   const s = SYSTEM_ACCOUNTS[id];
   return s ? { id, ...s } : { id, name: id, type: "asset", group: "Other assets" };
 }
@@ -230,6 +255,8 @@ export interface AccountsInput {
   /** Today; a year still running is shown as on today. */
   now: number;
   bankOpening: number;
+  /** Opening balances of the bank accounts added later (account id → amount). */
+  bankOpenings?: Record<string, number> | null;
   cashOpening: number;
   /** Counted entries of the year (cancelled receipts left out). */
   transactions: AccountsTransaction[];
@@ -302,6 +329,9 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
 
   // Opening balances -----------------------------------------------------------
   addOpening("bank", Number(input.bankOpening) || 0);
+  Object.entries(input.bankOpenings || {}).forEach(([id, amount]) => {
+    if (Number(amount)) addOpening(bankLedger(id), Number(amount));
+  });
   addOpening("cash", Number(input.cashOpening) || 0);
   let membersOpening = 0;
   input.statements.forEach((st) => (membersOpening += Number(st.openingDue) || 0));
@@ -333,7 +363,8 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
     if (!yearOver && t.date > input.now) return;
     const amount = round2(Number(t.amount) || 0);
     if (!amount) return;
-    const money = isBankMethod(t.paymentMethod) ? "bank" : "cash";
+    const bankId = bankIdOf(t);
+    const money = bankId ? bankLedger(bankId) : "cash";
     if (t.transactionType === "income") {
       const account = isDuesReceipt(t, duesHeads)
         ? "members"
@@ -477,8 +508,11 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
   const liabilities: StatementLineOut[] = [];
   const assets: StatementLineOut[] = [];
   const order = Object.keys(SYSTEM_ACCOUNTS);
+  const banks = bankAccounts(chart).map((b) => bankLedger(b.id));
   const rank = (id: string) => {
     if (id.startsWith("fund:")) return order.indexOf("shareCapital") + 0.5;
+    // Bank accounts together, in the order they were added.
+    if (id.startsWith("bank:")) return order.indexOf("bank") + (banks.includes(id) ? banks.indexOf(id) / 1000 : 0.5);
     if (id.startsWith("custom:")) return 100;
     const i = order.indexOf(id);
     return i < 0 ? 200 : i;
@@ -579,7 +613,9 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
       text:
         account === "investments"
           ? `Investments come to ${formatSigned(r.closing)}: more was received from closed FDs than put into FDs. Enter the FDs held on the first day as the opening balance of investments (Setup), and enter FD interest under “F.D.R. Interest”, not “F.D. Closed”.`
-          : `${r.info.name} comes to ${formatSigned(r.closing)}. An opening balance is probably missing (Setup).`,
+          : isBankLedger(account) && banks.length > 1
+            ? `${r.info.name} comes to ${formatSigned(r.closing)}. Its opening balance may be missing (Cash & bank), or an entry may be in the wrong bank account.`
+            : `${r.info.name} comes to ${formatSigned(r.closing)}. An opening balance is probably missing (Setup).`,
     });
   });
   const cash = balances.get("cash")?.closing || 0;

@@ -22,6 +22,8 @@ import {
   normaliseDemands,
   normaliseInterest,
 } from "@/lib/memberDues";
+import { type ChartConfig, chartOfYear } from "@/lib/accounts";
+import { type BankYear, bankAccountsOf, bankBalances, bankOpenings, bankTotal } from "@/lib/banks";
 import { cashEffect, isBankMethod } from "@/lib/cash";
 import { Icon, type IconName } from "@/components/Icon";
 import {
@@ -33,10 +35,11 @@ import {
   StatCard,
 } from "@/components/ui";
 
-interface YearRecord {
+interface YearRecord extends BankYear {
   year?: string;
-  bankOpeningBalance?: number;
   cashOpeningBalance?: number;
+  lock?: unknown;
+  chartSnapshot?: ChartConfig | null;
   demands?: Record<string, unknown>;
   maintenance?: unknown;
   memberDues?: Record<string, MemberDuesRecord>;
@@ -127,6 +130,8 @@ export default function YearOverviewPage() {
 
   const [loading, setLoading] = useState(true);
   const [year, setYear] = useState<YearRecord | null>(null);
+  /** The society's accounts setup, for the names of its bank accounts. */
+  const [chart, setChart] = useState<ChartConfig | null>(null);
   const [members, setMembers] = useState<DuesMember[]>([]);
   const [transactions, setTransactions] = useState<OverviewTransaction[]>([]);
   const [legacyOpening, setLegacyOpening] = useState<Record<string, number>>(
@@ -139,14 +144,16 @@ export default function YearOverviewPage() {
     (async () => {
       try {
         setLoading(true);
-        const [yearSnap, memberRecords, records] = await Promise.all([
+        const [yearSnap, chartSnap, memberRecords, records] = await Promise.all([
           get(ref(db, `financialYears/${yearId}`)),
+          get(ref(db, `societies/${societyId}/accounts`)),
           loadSocietyRecords<MemberRecord>("members", societyId, ownerId),
           loadYearTransactions<Omit<OverviewTransaction, "id">>([yearId], ownerId),
         ]);
         if (cancelled) return;
 
         setYear(yearSnap.exists() ? (yearSnap.val() as YearRecord) : null);
+        setChart(chartSnap.exists() ? (chartSnap.val() as ChartConfig) : null);
 
         setMembers(
           memberRecords.map((m) => ({
@@ -204,7 +211,6 @@ export default function YearOverviewPage() {
   const totals = useMemo(() => {
     let income = 0;
     let expense = 0;
-    let bank = Number(year?.bankOpeningBalance) || 0;
     let cash = Number(year?.cashOpeningBalance) || 0;
     transactions.forEach((t) => {
       if (t.transactionType === "income") {
@@ -213,12 +219,15 @@ export default function YearOverviewPage() {
         expense += t.amount;
       }
       // Same rule as the Cashbook page (a reversed receipt takes money off)
-      const delta = cashEffect(t);
-      if (isBankMethod(t.paymentMethod)) bank += delta;
-      else cash += delta;
+      if (!isBankMethod(t.paymentMethod)) cash += cashEffect(t);
     });
-    return { income, expense, bank, cash };
-  }, [transactions, year]);
+    const byBank = bankBalances(transactions, bankOpenings(year));
+    const banks = bankAccountsOf(chartOfYear(year, chart), transactions, byBank).map((b) => ({
+      ...b,
+      balance: byBank[b.id] || 0,
+    }));
+    return { income, expense, banks, bank: bankTotal(byBank), cash };
+  }, [transactions, year, chart]);
 
   const dues = useMemo(() => {
     const statements = buildYearStatements({
@@ -251,7 +260,8 @@ export default function YearOverviewPage() {
   const anyDemand = hasAnyDemand(demands);
   const openingSet =
     typeof year?.bankOpeningBalance === "number" ||
-    typeof year?.cashOpeningBalance === "number";
+    typeof year?.cashOpeningBalance === "number" ||
+    !!year?.bankOpenings;
 
   const steps: Array<{
     done: boolean;
@@ -382,7 +392,20 @@ export default function YearOverviewPage() {
             tone="blue"
             icon="bank"
             hint={openingSet ? "Opening + bank entries" : "Opening balance not set"}
-          />
+          >
+            {totals.banks.length > 1 && (
+              <dl className="mt-3 space-y-1 border-t border-slate-100 pt-3 text-xs">
+                {totals.banks.map((b) => (
+                  <div key={b.id} className="flex flex-wrap justify-between gap-x-3">
+                    <dt className="text-slate-500">{b.name}</dt>
+                    <dd className={`tabular font-medium ${b.balance < 0 ? "text-out" : "text-slate-700"}`}>
+                      {formatMoney(b.balance)}
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+            )}
+          </StatCard>
           <StatCard
             label="Cash balance"
             value={formatMoney(totals.cash)}

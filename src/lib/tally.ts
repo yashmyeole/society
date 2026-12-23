@@ -11,6 +11,7 @@
  * balances).
  */
 import { type AccountsResult, type ChartConfig, accountInfo, chargeAccountOf } from "@/lib/accounts";
+import { isBankLedger } from "@/lib/banks";
 import type { DemandHead, MemberStatement } from "@/lib/memberDues";
 
 export interface TallyLedger {
@@ -65,6 +66,7 @@ const GROUPS: Record<string, string> = {
 };
 
 function tallyGroup(account: string, chart?: ChartConfig): string {
+  if (isBankLedger(account)) return GROUPS.bank;
   if (GROUPS[account]) return GROUPS[account];
   const info = accountInfo(account, chart);
   switch (info.type) {
@@ -96,8 +98,8 @@ export function buildTallyBooks(input: {
   demands: DemandHead[];
   statements: Map<string, MemberStatement>;
   transactions: Array<{ id: string; receiptNumber?: string; chequeNumber?: string; type?: string; transactionType: string }>;
-  /** Name of the bank ledger, e.g. "SBI Current A/c 1234". */
-  bankLedger: string;
+  /** Name of each bank account's ledger, e.g. { bank: "SBI Current A/c 1234" } (see bankLedger() in banks.ts). */
+  bankLedgers: Record<string, string>;
   /** Ledger name of a member, e.g. "A-101 Asha Patil". */
   memberLedger: (st: MemberStatement) => string;
   yearStart: number;
@@ -122,7 +124,7 @@ export function buildTallyBooks(input: {
     let l = ledgerOf.get(account);
     if (!l) {
       const info = accountInfo(account, chart);
-      const name = account === "bank" ? input.bankLedger : SPECIAL_NAMES[account] || info.name;
+      const name = input.bankLedgers[account] || SPECIAL_NAMES[account] || info.name;
       l = { name: unique(name, KIND[info.type]), parent: tallyGroup(account, chart), opening: 0 };
       ledgerOf.set(account, l);
     }
@@ -175,7 +177,7 @@ export function buildTallyBooks(input: {
         party = (ledger || unlinkedLedger()).name;
         return { ledger: party, amount: r2(l.amount) };
       });
-      const money = p.lines.find((l) => l.account === "bank" || l.account === "cash");
+      const money = p.lines.find((l) => isBankLedger(l.account) || l.account === "cash");
       const type: TallyVoucherType = money ? (money.amount > 0 ? "Receipt" : "Payment") : "Journal";
       const isReceipt = t && t.transactionType === "income" && t.type !== "debit";
       vouchers.push({
