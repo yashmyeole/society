@@ -5,6 +5,7 @@ export const incomeTypeOptions = [
   { value: "Bank Interest", label: "Bank Interest" },
   { value: "Transfer Fee", label: "Transfer Fee" },
   { value: "Entrance Fee", label: "Entrance Fee" },
+  { value: "Shares Fee", label: "Shares Fee" },
   { value: "Donation", label: "Donation" },
   { value: "Dividend", label: "Dividend" },
   { value: "Other Income", label: "Other Income" },

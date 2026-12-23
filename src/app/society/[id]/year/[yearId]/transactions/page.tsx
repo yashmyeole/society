@@ -128,7 +128,7 @@ const CONTRA_HINT = "Contra = moving money between cash and bank.";
 
 /** Heads for which the form asks for a member (see handleAddIncome). */
 const headNeedsMember = (incomeType: string) =>
-  incomeType === "Member Contribution A/C" || incomeType === "Transfer Fee";
+  ["Member Contribution A/C", "Transfer Fee", "Shares Fee"].includes(incomeType);
 
 const SHORT_METHOD: Record<string, string> = {
   cash: "Cash",
@@ -485,12 +485,7 @@ export default function TransactionsPage() {
     if (!user || !societyId || !yearId) return;
     if (!validateIncomeForm()) return;
 
-    // Only require member if income type is "Member Contribution A/C" or "Transfer Fee"
-    if (
-      !membersOn &&
-      (incomeForm.incomeType === "Member Contribution A/C" ||
-      incomeForm.incomeType === "Transfer Fee")
-    ) {
+    if (!membersOn && headNeedsMember(incomeForm.incomeType)) {
       const selectedMember = members.find((m) => m.id === incomeForm.memberId);
       if (!selectedMember) {
         alert(`Please select a member for ${incomeForm.incomeType}`);

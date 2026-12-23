@@ -9,7 +9,7 @@ import { DatePicker } from "@/components/DatePicker";
 import { Alert, Badge, EmptyState, Field, PageHeader, PageLoader, Section } from "@/components/ui";
 import { useAuth } from "@/context/AuthContext";
 import { useYearAccess } from "@/context/SocietyAccess";
-import { type ChartConfig, type JournalLine, accountChoices, accountInfo } from "@/lib/accounts";
+import { type ChartConfig, type JournalLine, accountChoices, accountInfo, headAccount } from "@/lib/accounts";
 import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
 import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
 import { formatMoney } from "@/lib/format";
@@ -191,8 +191,10 @@ export default function AdjustmentsPage() {
         ]),
       )
         .filter((h) => h && h !== "Contra" && h !== "F.D. Closed")
+        // Share capital, not income (unless the society chose otherwise in Setup).
+        .filter((h) => headAccount(chart, "income", h, []) !== "shareCapital")
         .map((h) => `inc:${h}`),
-    [data.demands, data.transactions],
+    [chart, data.demands, data.transactions],
   );
   const expenseHeads = useMemo(
     () =>

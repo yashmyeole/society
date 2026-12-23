@@ -106,3 +106,32 @@ test("accounts engine: postings, balances and final accounts", () => {
   eq(a.fdInterestBetween({ ...fd, payout: "payout" }, yearStart, yearEnd), 0, "payout FD has no accrual");
   eq(a.headKey("income", "F.D. Closed").includes("."), false, "key has no dot");
 });
+
+test("Shares Fee: a member's money for shares is share capital, not income", () => {
+  const d = (s) => { const [dd, mm, yy] = s.split("/").map(Number); return new Date(yy, mm - 1, dd).getTime(); };
+  const receipt = (id, incomeType, amount) => ({ id, date: d("10/05/2025"), amount, transactionType: "income", type: "credit", incomeType, paymentMethod: "cash", memberId: "A", memberName: "A" });
+  const base = {
+    yearStart: d("01/04/2025"), yearEnd: d("01/04/2026"), now: d("16/12/2026"), bankOpening: 0, cashOpening: 1000,
+    statements: new Map(), demands: [], opening: { o1: { account: "shareCapital", amount: 1000 } },
+    transactions: [receipt("t1", "Shares Fee", 500), receipt("t2", "Entrance Fee", 100)],
+  };
+  const r = a.buildAccounts(base);
+  assert.equal(r.balances.get("shareCapital").closing, -1500, "1000 before + 500 received");
+  assert.deepEqual(r.income.map((l) => [l.label, l.amount]), [["Entrance Fee", 100]], "not in income");
+  assert.equal(r.liabilities.find((l) => l.key === "shareCapital").amount, 1500, "in the balance sheet");
+  assert.equal(r.totalAssets, r.totalLiabilities, "balance sheet agrees");
+
+  // The society can count it as income instead (Accounts → Setup).
+  const chart = { heads: { [a.headKey("income", "Shares Fee")]: "ie" } };
+  assert.equal(a.buildAccounts({ ...base, chart }).totalIncome, 600);
+
+  // Charged as a demand first: the charge is share capital, the receipt settles the dues.
+  const demands = [{ id: "s", name: "Shares fee", frequency: "one-time", mode: "same", amount: 500, memberAmounts: {}, dueDate: null, incomeHead: "Shares Fee", order: 0 }];
+  const statements = new Map([["A", { openingDue: 0, closingDue: 0, dueAsOfToday: 0, rows: [
+    { kind: "demand", headId: "s", debit: 500, credit: 0, upcoming: false },
+    { kind: "payment", debit: 0, credit: 500, upcoming: false },
+  ] }]]);
+  const c = a.buildAccounts({ ...base, demands, statements });
+  assert.equal(c.balances.get("shareCapital").closing, -1500, "counted once");
+  assert.equal(c.balances.get("members").closing, 0, "dues settled");
+});

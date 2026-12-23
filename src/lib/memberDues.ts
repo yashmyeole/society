@@ -295,6 +295,7 @@ export const DEMAND_NAME_SUGGESTIONS = [
   "Festival Fund",
   "Conveyance Deed Contribution",
   "Painting Contribution",
+  "Shares Fee",
 ];
 
 /** Expense head used when the society refunds a member's advance. */

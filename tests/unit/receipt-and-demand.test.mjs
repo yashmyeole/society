@@ -34,6 +34,7 @@ describe("paidViaForPurpose", () => {
     assert.equal(paidViaForPurpose("conveyance deed"), "Conveyance Deed Contribution");
     assert.equal(paidViaForPurpose("Transfer fee"), "Transfer Fee");
     assert.equal(paidViaForPurpose("Entrance Fee "), "Entrance Fee");
+    assert.equal(paidViaForPurpose("Shares fee"), "Shares Fee");
     assert.equal(paidViaForPurpose("Advance"), "Advance A/C");
   });
 

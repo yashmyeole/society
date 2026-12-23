@@ -13,8 +13,8 @@
  *
  * Where a head goes is set per society (Accounts → Setup); by default every
  * head is income or expenditure under its own name, except the heads that
- * move money between balance-sheet items (member dues, fixed deposits,
- * deposits, contra).
+ * move money between balance-sheet items (member dues, shares, fixed
+ * deposits, deposits, contra).
  */
 import { isBankMethod } from "@/lib/cash";
 import {
@@ -121,12 +121,16 @@ const round2 = (n: number) => Math.round(n * 100) / 100;
 
 export const FD_HEADS = { placed: "Fixed Deposit", closed: "F.D. Closed" };
 export const TDS_PAID_HEAD = "TDS Paid";
+/** Money a member pays for shares: share capital, not income. */
+export const SHARES_HEAD = "Shares Fee";
+const isSharesHead = (name: string) => name.trim().toLowerCase() === SHARES_HEAD.toLowerCase();
 
 /** Default account of a head. */
 export function defaultHeadAccount(kind: HeadKind, name: string): string {
   if (kind === "income") {
     if (name === FD_HEADS.closed) return "investments";
     if (name === "Contra") return "contra";
+    if (isSharesHead(name)) return "shareCapital";
     return "ie";
   }
   if (kind === "expense") {
@@ -137,7 +141,8 @@ export function defaultHeadAccount(kind: HeadKind, name: string): string {
     if (name === TDS_PAID_HEAD) return "tdsPayable";
     return "ie";
   }
-  return "ie";
+  // Charged to members as a demand first: still share capital.
+  return isSharesHead(name) ? "shareCapital" : "ie";
 }
 
 /** Heads whose account is fixed because the member ledger depends on it. */
