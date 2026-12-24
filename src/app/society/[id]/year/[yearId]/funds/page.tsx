@@ -6,6 +6,7 @@ import { useParams } from "next/navigation";
 import { Icon } from "@/components/Icon";
 import { Modal } from "@/components/Modal";
 import { DatePicker } from "@/components/DatePicker";
+import { FdRenewalForm } from "@/components/FdRenewalForm";
 import { Alert, Badge, EmptyState, Field, PageHeader, PageLoader, Section, StatCard } from "@/components/ui";
 import { useAuth } from "@/context/AuthContext";
 import { useYearAccess } from "@/context/SocietyAccess";
@@ -15,6 +16,7 @@ import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
 import { formatMoney } from "@/lib/format";
 import { getFinancialYearRange } from "@/lib/memberDues";
 import { fileName } from "@/lib/tableExcel";
+import { FD_INTEREST_HEAD } from "@/lib/transactionHeads";
 import { type FileKind, saveTables } from "@/lib/reportFiles";
 import { AutoDownload } from "@/components/AutoDownload";
 import { chartFor, useAccounts } from "@/lib/useAccounts";
@@ -64,6 +66,8 @@ export default function FundsPage() {
   const [error, setError] = useState("");
   const [fdForm, setFdForm] = useState<FdForm | null>(null);
   const [closing, setClosing] = useState<{ fd: FixedDeposit; date: string } | null>(null);
+  /** The deposit being renewed. */
+  const [renewing, setRenewing] = useState<string | null>(null);
   const [showClosed, setShowClosed] = useState(false);
 
   const yearEnd = range ? range.end - 1 : now;
@@ -81,8 +85,9 @@ export default function FundsPage() {
     if (!range) return [];
     const byTarget = new Map<string, number>();
     data.fds.forEach((f) => {
-      const until = f.status === "closed" && f.closedOn ? Math.min(f.closedOn, range.end) : range.end;
-      const amount = fdInterestBetween(f, range.start, until);
+      // Closed or renewed in the year: its interest was entered then.
+      if (f.status === "closed" && (f.closedOn || 0) < range.end) return;
+      const amount = fdInterestBetween(f, range.start, range.end);
       if (amount <= 0) return;
       const target = f.fundId && chart.funds?.[f.fundId] ? `fund:${f.fundId}` : "inc:F.D.R. Interest";
       byTarget.set(target, Math.round(((byTarget.get(target) || 0) + amount) * 100) / 100);
@@ -411,13 +416,13 @@ export default function FundsPage() {
             More came back from closed FDs ({formatMoney(-inBooks)} more) than was put into FDs this year: those FDs were
             made in earlier years. Enter the FDs held on the first day of the year as the opening balance of
             investments, and add them to the register. If an “F.D. Closed” entry includes the interest, split the
-            interest into “F.D.R. Interest”.
+            interest into “{FD_INTEREST_HEAD}”.
           </Alert>
         )}
         {overdue.length > 0 && (
           <Alert tone="warning" title="Matured, still marked active">
-            {overdue.map((f) => `${f.bank} ${f.number} (${formatDate(f.maturityDate)})`).join(", ")}. Renew them, or mark
-            them closed and record the money received in Transactions.
+            {overdue.map((f) => `${f.bank} ${f.number} (${formatDate(f.maturityDate)})`).join(", ")}. Press “Renew” if the
+            bank made a new F.D. of the money, or “Closed” if it was paid out, and record the money received in Transactions.
           </Alert>
         )}
         {maturing.length > 0 && (
@@ -528,6 +533,16 @@ export default function FundsPage() {
                             >
                               <Icon name="edit" />
                             </button>
+                            {f.status === "active" && canEdit && range && f.startDate < range.end && (
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                aria-label={`Renew FD ${f.number}`}
+                                onClick={() => setRenewing(f.id)}
+                              >
+                                Renew
+                              </button>
+                            )}
                             {f.status === "active" && (
                               <button
                                 type="button"
@@ -560,8 +575,9 @@ export default function FundsPage() {
         </Section>
         <p className="text-xs text-slate-500">
           Money moved into an FD is entered in Transactions as an expense under “Fixed Deposit”; money received when it
-          closes as income under “F.D. Closed” (the amount put in) and “F.D.R. Interest” (the interest). Both go to
-          investments, not to income or expenditure.
+          closes as income under “F.D. Closed” (the amount put in) and “{FD_INTEREST_HEAD}” (the interest). The amount
+          put in goes to investments, the interest to the year&apos;s income. An FD the bank renewed with its interest:
+          press “Renew”; no money came in, so nothing is entered in Transactions.
         </p>
       </div>
 
@@ -654,10 +670,37 @@ export default function FundsPage() {
       </Modal>
 
       <Modal
+        isOpen={renewing !== null}
+        onClose={() => setRenewing(null)}
+        title="Renew the F.D."
+        description="The old F.D. is closed and the new one takes its place in the register."
+        size="lg"
+      >
+        {renewing && range && (
+          <FdRenewalForm
+            societyId={societyId}
+            yearId={yearId}
+            yearLabel={data.year?.year || ""}
+            range={range}
+            chart={chart}
+            fds={active}
+            fdId={renewing}
+            journals={data.year?.journals}
+            byEmail={user?.email || ""}
+            onBack={() => setRenewing(null)}
+            onSaved={() => {
+              setRenewing(null);
+              data.reload();
+            }}
+          />
+        )}
+      </Modal>
+
+      <Modal
         isOpen={closing !== null}
         onClose={() => setClosing(null)}
         title="FD closed"
-        description="Mark the deposit as closed (matured or broken). Enter the money received in Transactions: the amount put in under “F.D. Closed” and the interest under “F.D.R. Interest”."
+        description="Mark the deposit as closed (matured or broken). Enter the money received in Transactions: the amount put in under “F.D. Closed” and the interest under “F.D. Interest Received”."
       >
         {closing && (
           <form onSubmit={closeFd} className="space-y-4">

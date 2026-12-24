@@ -27,8 +27,10 @@ import {
   reserveAccount,
 } from "@/lib/accounts";
 import { neverWearsOut } from "@/lib/assetNames";
+import type { RatesOfYear } from "@/lib/assets";
 import { BAD_DEBTS_FUND } from "@/lib/badDebts";
 import { type BankAccount, bankLedger, bankOpeningPath } from "@/lib/banks";
+import { isDuesInOneAmount } from "@/lib/previousDues";
 import { expenseTypeOptions } from "@/lib/transactionHeads";
 
 const round2 = (n: number) => Math.round(n * 100) / 100 || 0;
@@ -58,6 +60,8 @@ export interface SheetLine {
   surplus?: boolean;
   /** What members owe, added as one item: the members' list is the place for it. */
   dues?: boolean;
+  /** Fixed assets: depreciation in % a year (0: none). */
+  rate?: number;
   /** As saved now. */
   amount: number;
 }
@@ -133,6 +137,7 @@ export function lastYearSheet({
   openings,
   cashOpening,
   items,
+  rates = {},
 }: {
   chart: ChartConfig;
   banks: BankAccount[];
@@ -140,6 +145,8 @@ export function lastYearSheet({
   openings: Record<string, number>;
   cashOpening: number;
   items: Record<string, OpeningBalanceItem> | null | undefined;
+  /** Depreciation of the year in % (assets.ts: ratesOf). */
+  rates?: RatesOfYear;
 }): SheetLine[] {
   const saved = new Map<string, Array<[string, OpeningBalanceItem]>>();
   Object.entries(items || {}).forEach((entry) => {
@@ -175,7 +182,8 @@ export function lastYearSheet({
       head: item?.[1].head || provision?.head || "",
       ...(provision || bill ? { named: true } : {}),
       ...(/^(custom|fund):/.test(account) && isSurplusName(info.name) ? { surplus: true } : {}),
-      ...(account.startsWith("custom:") && isDebitNature(info.type) && neverWearsOut(info.name) === "members" ? { dues: true } : {}),
+      ...(isDuesInOneAmount(info) ? { dues: true } : {}),
+      ...(info.group === "Fixed assets" ? { rate: rates[account] || 0 } : {}),
       amount: round2(Number(item?.[1].amount) || 0),
     };
   };
@@ -252,6 +260,8 @@ export interface NewItem {
   /** An unpaid bill: the expense head it is for ("exp:…"); without one it is an item of its own, with a name. */
   head: string;
   amount: number;
+  /** A fixed asset: depreciation in % a year. */
+  rate?: number;
 }
 
 /** The Reserve Fund is built in: entrance fees, transfer fees and donations fill it. */
@@ -267,6 +277,14 @@ const same = (a: string, b: string) => a.trim().toLowerCase().replace(/\s+/g, " 
 const RESERVE_FUND = /^(statutory\s+)?reserve\s+fund$/i;
 /** Its account, from the name typed: "Reserve fund – Premium" is the part "Premium". */
 const reservePart = (name: string) => reserveAccount(name.trim().replace(/^reserve\s+fund\s*[-–:]\s*/i, ""));
+
+const goodRate = (rate: number | undefined) => rate === undefined || (rate >= 0 && rate <= 100);
+
+/** What is wrong with the depreciation typed for the assets, in words; "" when it can be saved. */
+export function rateProblem(lines: SheetLine[], typed: Record<string, TypedLine>, added: NewItem[]): string {
+  const wrong = lines.find((l) => !goodRate(typed[l.id]?.rate))?.label || added.find((a) => !goodRate(a.rate))?.name.trim();
+  return wrong === undefined ? "" : `${wrong || "The new asset"}: enter the depreciation as a percentage between 0 and 100.`;
+}
 
 /** What is wrong with the added items, in words; "" when they can be saved. */
 export function newItemProblem(added: NewItem[], lines: SheetLine[]): string {
@@ -331,6 +349,16 @@ export function sheetTotals(
 export interface TypedLine {
   amount: number;
   head: string;
+  /** Fixed assets: depreciation in % a year. */
+  rate?: number;
+}
+
+export interface SheetChange {
+  name: string;
+  before: number;
+  after: number;
+  /** A rate, not an amount. */
+  percent?: boolean;
 }
 
 /**
@@ -357,9 +385,9 @@ export function sheetUpdates({
   surplus?: { saved: Surplus; typed: Surplus };
   newKey: (path: string) => string;
   now?: number;
-}): { updates: Record<string, unknown>; changed: Array<{ name: string; before: number; after: number }> } {
+}): { updates: Record<string, unknown>; changed: SheetChange[] } {
   const updates: Record<string, unknown> = {};
-  const changed: Array<{ name: string; before: number; after: number }> = [];
+  const changed: SheetChange[] = [];
   const itemsPath = `financialYears/${yearId}/openingBalances`;
   const create = (item: OpeningBalanceItem) => (updates[`${itemsPath}/${newKey(itemsPath)}`] = item);
 
@@ -368,6 +396,11 @@ export function sheetUpdates({
     if (!entry) return;
     const amount = round2(entry.amount);
     const head = line.accrual ? entry.head : line.head;
+    // The rate belongs to this year and those after it, like one typed on the Assets page.
+    if (line.rate !== undefined && entry.rate !== undefined && entry.rate !== line.rate) {
+      updates[`financialYears/${yearId}/depreciationRates/${line.account}`] = entry.rate;
+      changed.push({ name: `${line.label}: depreciation`, before: line.rate, after: entry.rate, percent: true });
+    }
     if (!differ(amount, line.amount) && (head === line.head || !amount)) return;
     changed.push({ name: line.note ? `${line.label} (${line.note})` : line.label, before: line.amount, after: amount });
     if (line.bankId) updates[bankOpeningPath(yearId, line.bankId)] = amount;
@@ -412,7 +445,7 @@ export function sheetUpdates({
         : {
             name,
             side: OWNED.includes(item.kind) ? "asset" : "liability",
-            ...(item.kind === "asset" && !neverWearsOut(name) ? { fixed: true } : {}),
+            ...(item.kind === "asset" && !neverWearsOut(name) ? { fixed: true, ...(item.rate ? { rate: item.rate } : {}) } : {}),
             ...(group ? { group } : {}),
             createdAt: now,
           };

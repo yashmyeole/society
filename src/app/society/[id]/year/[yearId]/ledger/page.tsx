@@ -25,6 +25,7 @@ import {
   StatCard,
 } from "@/components/ui";
 import { Icon } from "@/components/Icon";
+import { PREVIOUS_DUES_HEAD } from "@/lib/transactionHeads";
 import { formatMoney } from "@/lib/format";
 import { formatDate } from "@/lib/dateFormat";
 import {
@@ -2572,7 +2573,8 @@ export default function LedgerPage() {
           >
             <p className="text-xs text-slate-500">
               Counted as paid towards dues:{" "}
-              {countedIncomeHeads(demands).join(", ")}. An &quot;
+              {countedIncomeHeads(demands).join(", ")}, and {PREVIOUS_DUES_HEAD}{" "}
+              for a member who owed something on the first day. An &quot;
               {ADVANCE_REFUND_EXPENSE_TYPE}&quot; expense with the
               member&apos;s name in its notes is treated as a refund of their
               advance.

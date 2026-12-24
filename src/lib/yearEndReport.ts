@@ -8,6 +8,7 @@
  * every ledger and book starts on a new page.
  */
 import { type AccountsResult, type ChartConfig, type FixedDeposit, accountInfo, fdValue, fdsHeldOn } from "@/lib/accounts";
+import { contributionLines, type duesInOneAmount, earlierDues, signedLine } from "@/lib/membersContribution";
 import { type RatesOfYear, assetRegister } from "@/lib/assets";
 import { formatDate } from "@/lib/dateFormat";
 import { formatAmount } from "@/lib/format";
@@ -184,58 +185,63 @@ export function membersDuesTable(statements: MemberStatement[], wholeYear: boole
 
 /**
  * The members' contribution the way an auditor works it out for the Income
- * & Expenditure account: the money received in the year, set right for what
- * was owed and what was paid ahead on the first and on the last day. It
- * ends on what the members were charged, which is what the books take as
- * the year's income and additions to the funds.
+ * & Expenditure account, line by line as the account itself has it
+ * (membersContribution.ts). It ends on what the members were charged, which
+ * is what the books take as the year's income and additions to the funds.
  *
  * `charges`: under which heads they were charged (from the books).
+ * `oneAmount`: last year's dues that aren't split by member.
  */
 export function membersContributionTable(
   statements: MemberStatement[],
   wholeYear: boolean,
   h: Heading,
   charges: Array<{ name: string; amount: number }> = [],
+  oneAmount?: ReturnType<typeof duesInOneAmount>,
 ): ExcelTable | null {
   const lines = memberDuesLines(statements, wholeYear);
   const sum = (pick: (l: MemberDuesLine) => number) => round2(lines.reduce((s, l) => s + pick(l), 0));
-  const received = sum((l) => l.received);
   const charged = sum((l) => l.charged);
+  const received = round2(sum((l) => l.received) + (oneAmount?.received || 0));
   if (Math.abs(received) < 0.005 && Math.abs(charged) < 0.005) return null;
-  const first = formatDate(h.start);
-  const last = formatDate(h.asOf);
-  // + adds to the money received, − takes away from it.
-  const steps: Array<[label: string, amount: number]> = [
-    [`Paid in advance on ${first}`, sum((l) => Math.max(-l.opening, 0))],
-    [`Paid in advance on ${last}`, -sum((l) => Math.max(-l.closing, 0))],
-    [`Dues on ${first}`, -sum((l) => Math.max(l.opening, 0))],
-    [`Dues on ${last}`, sum((l) => Math.max(l.closing, 0))],
-    ["Dues written off, which nobody paid", sum((l) => l.writtenOff)],
-    ["Dues and advances taken over with a flat", -sum((l) => l.moved)],
-  ];
-  const worked = round2(received + steps.reduce((s, [, amount]) => s + amount, 0));
+  const steps = contributionLines(
+    {
+      received,
+      earlier: round2(earlierDues(statements, wholeYear).received + (oneAmount?.received || 0)),
+      openingDues: round2(sum((l) => Math.max(l.opening, 0)) + (oneAmount?.opening || 0)),
+      closingDues: round2(sum((l) => Math.max(l.closing, 0)) + (oneAmount?.left || 0)),
+      openingAdvances: sum((l) => Math.max(-l.opening, 0)),
+      closingAdvances: sum((l) => Math.max(-l.closing, 0)),
+      writtenOff: sum((l) => l.writtenOff),
+      moved: sum((l) => l.moved),
+      adjusted: oneAmount?.adjusted,
+    },
+    formatDate(h.start - 1),
+    formatDate(h.asOf),
+  );
   // Never a table that doesn't add up.
-  if (Math.abs(charged - worked) > 0.004) steps.push(["Other adjustments", round2(charged - worked)]);
+  const rest = round2(charged - steps.reduce((s, l) => s + l.amount, 0));
+  if (Math.abs(rest) > 0.004) steps.push(signedLine("Other adjustments", rest));
   const named = charges.filter((c) => Math.abs(c.amount) > 0.004);
   return {
     sheet: "Members contribution",
-    title: [h.society, "Members' contribution for the year", `Financial year ${h.yearLabel} · as on ${last}`],
+    title: [h.society, "Members' contribution for the year", `Financial year ${h.yearLabel} · as on ${formatDate(h.asOf)}`],
     columns: [
       { header: "Particulars", width: 46 },
       { header: "Amount (₹)", money: true, width: 16 },
     ],
-    rows: [
-      ["Received from members in the year", received],
-      ...steps
-        .filter(([, amount]) => Math.abs(amount) > 0.004)
-        .map(([label, amount]): ExcelCell[] => [`${amount > 0 ? "Add" : "Less"}: ${label}`, Math.abs(amount)]),
-    ],
+    rows: steps.map((l): ExcelCell[] => [l.label, /^(Add|Less):/.test(l.label) ? Math.abs(l.amount) : l.amount]),
     footer: [["Charged to members for the year", charged]],
     notes: [
       ...(named.length
         ? [`Charged under: ${named.map((c) => `${c.name} ₹${formatAmount(c.amount)}`).join("; ")}.`]
         : []),
-      "What is charged to the members is the year's income from them, whether or not it was received by the last day. Charges that build a fund are added to that fund in the balance sheet and are not income.",
+      ...(oneAmount && Math.abs(oneAmount.opening) > 0.004
+        ? [
+            `Last year's dues of ₹${formatAmount(oneAmount.opening)} (“${oneAmount.name}”) are one amount in the balance sheet and not in the list above, which has what each member owes.`,
+          ]
+        : []),
+      "What is charged to the members is the year's income from them, whether or not it was received by the last day. Last year's dues were last year's income, so they are taken off again when they come in. Charges that build a fund are added to that fund in the balance sheet and are not income.",
     ],
   };
 }

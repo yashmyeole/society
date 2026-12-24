@@ -63,6 +63,18 @@ export function usualRateFor(name: string, start: number): number | null {
   return kind && { fittings: 10, plant: plantRate(start), computer: computerRate(start), solar: solarRate(start) }[kind];
 }
 
+/**
+ * The rate to propose for a new asset: what the society already charges on
+ * one of the same kind (the auditor's own rate, kept the same for all), else
+ * the usual one; null when the name doesn't say what it is.
+ */
+export function proposedRate(name: string, start: number, assets: FixedAsset[]): number | null {
+  const kind = assetKind(name);
+  if (!kind) return null;
+  const alike = assets.filter((a) => a.rate > 0 && assetKind(a.name) === kind);
+  return alike.at(-1)?.rate ?? usualRateFor(name, start);
+}
+
 const round2 = (n: number) => Math.round(n * 100) / 100 || 0;
 
 export interface Movement {

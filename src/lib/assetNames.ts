@@ -55,6 +55,28 @@ const USUAL_ASSETS: Array<{ like: RegExp; kind: AssetKind }> = [
 export const assetKind = (name: string): AssetKind | null =>
   neverWearsOut(name) || isLandOrBuilding(name) ? null : (USUAL_ASSETS.find((a) => a.like.test(name))?.kind ?? null);
 
+/** Names to choose from when an asset is added; any other can be written. Each has a usual rate. */
+export const READY_ASSETS = [
+  "Battery",
+  "Borewell pump",
+  "CCTV & camera",
+  "Compound gate",
+  "Computer & printer",
+  "Cupboard",
+  "Fire-fighting equipment",
+  "Furniture & fixtures",
+  "Generator",
+  "Intercom",
+  "Inverter",
+  "Lift",
+  "Lift inverter machine",
+  "Notice board",
+  "Office equipment",
+  "Parking shed",
+  "Solar system",
+  "Water pump",
+];
+
 /** Work and running costs, though the name has the thing in it ("Lift Maintenance"). */
 const RUNNING_COST = /\b(maintenance|repairs?|repairing|salary|salaries|wages?|charges?|service|servicing|a\.?m\.?c|rent|bills?|fuel|diesel|expenses?|operators?|cleaning|electricity|refilling|insurance|hire)\b/i;
 

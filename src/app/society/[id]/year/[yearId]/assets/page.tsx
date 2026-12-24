@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { DatePicker } from "@/components/DatePicker";
+import { AssetNameInput } from "@/components/AssetNameInput";
 import { Icon } from "@/components/Icon";
 import { Modal } from "@/components/Modal";
 import { Alert, Badge, EmptyState, Field, PageHeader, PageLoader, Section } from "@/components/ui";
@@ -23,6 +24,7 @@ import {
   depreciationSaved,
   maybeAssets,
   notAssets,
+  proposedRate,
   purchasesInExpenses,
   ratesOf,
   usualRateFor,
@@ -50,6 +52,8 @@ interface AssetForm {
   rateChoice: string;
   rate: string;
   opening: string;
+  /** The rate was chosen, not proposed. */
+  ownRate?: boolean;
 }
 
 interface BoughtForm {
@@ -60,6 +64,7 @@ interface BoughtForm {
   amount: string;
   head: string;
   date: string;
+  ownRate?: boolean;
 }
 
 export default function AssetsPage() {
@@ -502,6 +507,13 @@ export default function AssetsPage() {
           ? "Land never wears out: a rate is meant for the building only. List the two separately."
           : "Land never wears out, so this is usually kept at cost."
         : "";
+  const listedNames = Object.values(data.chart.custom || {}).map((c) => c.name);
+  /** The rate for a new asset of this name, as the form keeps it. */
+  const rateFor = (name: string): Pick<AssetForm, "rateChoice" | "rate"> => {
+    const rate = proposedRate(name, start, register);
+    if (rate === null) return { rateChoice: "", rate: "" };
+    return rateChoices.some((r) => r.rate === rate) ? { rateChoice: String(rate), rate: "" } : { rateChoice: "other", rate: String(rate) };
+  };
   const rateSelect = (id: string, name: string, choice: string, onChange: (choice: string) => void) => {
     const usual = isLandOrBuilding(name) ? 0 : usualRateFor(name, start);
     const value = choice || (usual === null ? "" : String(usual));
@@ -976,21 +988,31 @@ export default function AssetsPage() {
         description={
           assetForm?.account === LUMP
             ? "The one figure last year's balance sheet has for all the older assets."
-            : "One line of the balance sheet, e.g. Water pump, Furniture, CCTV, Parking shed."
+            : "One line of the balance sheet. Choose its name, or write your own, with the depreciation charged on it every year."
         }
       >
         {assetForm && (
           <form onSubmit={saveAsset} className="space-y-4">
             {assetForm.account !== LUMP && (
               <Field label="Name" htmlFor="asset-name" required>
-                <input
-                  id="asset-name"
-                  className="input"
-                  autoFocus
-                  value={assetForm.name}
-                  placeholder="e.g. Water pump"
-                  onChange={(e) => setAssetForm({ ...assetForm, name: e.target.value })}
-                />
+                {assetForm.account ? (
+                  <input
+                    id="asset-name"
+                    className="input"
+                    autoFocus
+                    value={assetForm.name}
+                    placeholder="e.g. Water pump"
+                    onChange={(e) => setAssetForm({ ...assetForm, name: e.target.value })}
+                  />
+                ) : (
+                  <AssetNameInput
+                    id="asset-name"
+                    autoFocus
+                    value={assetForm.name}
+                    taken={listedNames}
+                    onChange={(name) => setAssetForm({ ...assetForm, name, ...(assetForm.ownRate ? {} : rateFor(name)) })}
+                  />
+                )}
               </Field>
             )}
             <Field
@@ -1002,7 +1024,9 @@ export default function AssetsPage() {
                   : "As in the auditor's balance sheet (“Less: Dep @ 10%”)."
               }
             >
-              {rateSelect("asset-rate", assetForm.name, assetForm.rateChoice, (rateChoice) => setAssetForm({ ...assetForm, rateChoice }))}
+              {rateSelect("asset-rate", assetForm.name, assetForm.rateChoice, (rateChoice) =>
+                setAssetForm({ ...assetForm, rateChoice, ownRate: true }),
+              )}
             </Field>
             {assetForm.rateChoice === "other" && (
               <Field label="Rate (%)" htmlFor="asset-rate-other" required>
@@ -1083,12 +1107,17 @@ export default function AssetsPage() {
               {!bought.account && (
                 <>
                   <Field label="What was bought" htmlFor="bought-name" required hint="The asset's name in the balance sheet.">
-                    <input
+                    <AssetNameInput
                       id="bought-name"
-                      className="input"
-                      required
                       value={bought.name}
-                      onChange={(e) => setBought({ ...bought, name: e.target.value })}
+                      taken={listedNames}
+                      onChange={(name) =>
+                        setBought({
+                          ...bought,
+                          name,
+                          ...(bought.ownRate ? {} : { rate: String(proposedRate(name, start, register) ?? "") }),
+                        })
+                      }
                     />
                   </Field>
                   <Field label="Depreciation rate (% a year)" htmlFor="bought-rate" required>
@@ -1102,7 +1131,7 @@ export default function AssetsPage() {
                       inputMode="decimal"
                       required
                       value={bought.rate}
-                      onChange={(e) => setBought({ ...bought, rate: e.target.value })}
+                      onChange={(e) => setBought({ ...bought, rate: e.target.value, ownRate: true })}
                     />
                   </Field>
                 </>

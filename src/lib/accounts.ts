@@ -30,7 +30,7 @@ import {
 } from "@/lib/banks";
 import { neverWearsOut } from "@/lib/assetNames";
 import { isBadDebts } from "@/lib/badDebts";
-import { expenseTypeOptions, incomeTypeOptions } from "@/lib/transactionHeads";
+import { PREVIOUS_DUES_HEAD, expenseTypeOptions, incomeTypeOptions } from "@/lib/transactionHeads";
 import {
   ADVANCE_REFUND_EXPENSE_TYPE,
   INTEREST_HEAD_ID,
@@ -39,9 +39,11 @@ import {
   type DuesTransaction,
   type MemberStatement,
   countedIncomeHeads,
+  entriesInLedgers,
   formatMemberLocation,
   isDuesReceipt,
 } from "@/lib/memberDues";
+import { isDuesInOneAmount, previousDuesReceived } from "@/lib/previousDues";
 
 export type AccountType = "asset" | "liability" | "fund" | "income" | "expense" | "equity";
 
@@ -649,16 +651,29 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
   // Entries --------------------------------------------------------------------
   const counted = yearOver ? input.transactions : input.transactions.filter((t) => t.date <= input.now);
   const { items: unpaid, cleared } = unpaidOfLastYear({ chart, opening: input.opening, journals: input.journals, transactions: counted });
+  const inLedgers = entriesInLedgers(input.statements.values());
+  const forPreviousDues = previousDuesReceived({
+    transactions: counted,
+    inLedgers,
+    opening,
+    journals: input.journals,
+    statements: input.statements,
+    chart,
+    duesHeads,
+  });
   counted.forEach((t) => {
     const amount = round2(Number(t.amount) || 0);
     if (!amount) return;
     const bankId = bankIdOf(t);
     const money = bankId ? bankLedger(bankId) : "cash";
     if (t.transactionType === "income") {
-      const account = isDuesReceipt(t, duesHeads)
-        ? "members"
-        : headAccount(chart, "income", t.incomeType || "", duesHeads);
+      const account =
+        isDuesReceipt(t, duesHeads) || inLedgers.has(t.id)
+          ? "members"
+          : headAccount(chart, "income", t.incomeType || "", duesHeads);
       const reversal = t.type === "debit";
+      // A receipt of last year's dues: against them, and anything above them as income.
+      const towards = forPreviousDues.get(t) || [{ account, amount }];
       postings.push({
         date: t.date,
         source: "entry",
@@ -668,14 +683,8 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
         }`,
         head: t.incomeType || "",
         lines: reversal
-          ? [
-              { account, amount },
-              { account: money, amount: -amount },
-            ]
-          : [
-              { account: money, amount },
-              { account, amount: -amount },
-            ],
+          ? [...towards, { account: money, amount: -amount }]
+          : [{ account: money, amount }, ...towards.map((l) => ({ ...l, amount: -l.amount }))],
       });
     } else {
       const account = headAccount(chart, "expense", t.expenseType || "", duesHeads);
@@ -1030,6 +1039,21 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
       text: `“${u.head}” is unpaid twice: ${formatSigned(u.left)} from last year and ${formatSigned(now)} for this year (Adjustments). That is right when neither bill was paid. If it is the same bill, delete the adjustment: last year's amount stays in the balance sheet by itself.`,
     });
   });
+  // Last year's dues entered as one amount: nothing takes them off but money entered for them.
+  balances.forEach((r) => {
+    if (!yearOver || !isDuesInOneAmount(r.info) || !(r.opening > 0.004) || !(r.closing > 0.004)) return;
+    checks.push({
+      tone: "info",
+      text: `${formatSigned(r.closing)} of last year's “${r.info.name}” is still to come in. If it was received this year, enter it in “Add income” under “${PREVIOUS_DUES_HEAD}”: it is then taken off here and shown with the year's income.`,
+    });
+  });
+  const notInLastYear = income.find((l) => l.key === `inc:${PREVIOUS_DUES_HEAD}`)?.amount || 0;
+  if (notInLastYear > 0.004) {
+    checks.push({
+      tone: "info",
+      text: `${formatSigned(notInLastYear)} received under “${PREVIOUS_DUES_HEAD}” isn't in last year's balance sheet as members' dues, so it is counted as this year's income. If it should be there, enter it in “Last year's figures”.`,
+    });
+  }
   const cash = balances.get("cash")?.closing || 0;
   if (cash < -0.004) checks.push({ tone: "warning", text: `Cash in hand is negative (${formatSigned(cash)}). Some cash entries are missing or recorded as cash by mistake.` });
   if (Math.abs(unlinked) > 0.004) {
@@ -1248,6 +1272,19 @@ export function fdValue(fd: Pick<FixedDeposit, "principal" | "rate" | "startDate
   const compounded = fd.principal * Math.pow(1 + fd.rate / 400, quarters);
   return round2(compounded * (1 + (fd.rate / 100) * (rest / 365)));
 }
+
+/** The register of deposits as it is kept, the first to mature first. */
+export const fixedDeposits = (records: Record<string, Omit<FixedDeposit, "id">> | null | undefined): FixedDeposit[] =>
+  Object.entries(records || {})
+    .map(([id, f]) => ({
+      ...f,
+      id,
+      principal: Number(f.principal) || 0,
+      rate: Number(f.rate) || 0,
+      payout: f.payout === "payout" ? ("payout" as const) : ("cumulative" as const),
+      status: f.status === "closed" ? ("closed" as const) : ("active" as const),
+    }))
+    .sort((a, b) => a.maturityDate - b.maturityDate);
 
 /** The deposits the society held on a date. */
 export const fdsHeldOn = (fds: FixedDeposit[], date: number): FixedDeposit[] =>

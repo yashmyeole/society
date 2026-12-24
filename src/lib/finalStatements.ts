@@ -5,7 +5,9 @@
  *   Receipt & Payment A/c     money received and paid, between the opening
  *                             and the closing cash and bank balances
  *   Income & Expenditure A/c  "To" and "By" lines; the excess of one side
- *                             makes both come to the same total
+ *                             makes both come to the same total. What
+ *                             members paid is set right for their dues
+ *                             of last year and this (membersContribution.ts)
  *   Balance Sheet             with an inner column for amounts that add up
  *                             to one figure (opening, add, less)
  *
@@ -48,9 +50,11 @@ import {
   countedIncomeHeads,
   getFinancialYearRange,
 } from "@/lib/memberDues";
-import { type HeadTotal, buildReceiptsPayments, duesByHead } from "@/lib/reports";
+import { type WorkingLine, contributionLines, duesInOneAmount, earlierDues, membersContribution, signedLine } from "@/lib/membersContribution";
+import { isDuesInOneAmount } from "@/lib/previousDues";
+import { EARLIER_DUES, type HeadTotal, buildReceiptsPayments, duesByHead } from "@/lib/reports";
 import type { ExcelCell, ExcelTable } from "@/lib/tableExcel";
-import { expenseTypeOptions, incomeTypeOptions } from "@/lib/transactionHeads";
+import { PREVIOUS_DUES_HEAD, expenseTypeOptions, incomeTypeOptions } from "@/lib/transactionHeads";
 
 export interface StatementRow {
   label: string;
@@ -60,7 +64,7 @@ export interface StatementRow {
   indent?: boolean;
   /** Last year's figure. */
   previous?: number;
-  /** Balance sheet: one of the amounts that add up to `amount`. */
+  /** One of the amounts that add up to `amount`. */
   inner?: number;
   amount?: number;
   /** The account whose ledger has the entries behind the line. */
@@ -179,7 +183,9 @@ function receiptPayment({ accounts, year, transactions, demands, chart }: Statem
     return [...list]
       .sort((a, b) => compare(id(a.head), id(b.head)))
       .map((h) => {
-        const account = headAccount(chart, kind, h.head, duesHeads);
+        const own = headAccount(chart, kind, h.head, duesHeads);
+        // Last year's dues: with the members, when the year's income has nothing of them.
+        const account = h.head === PREVIOUS_DUES_HEAD && !accounts.balances.has(own) ? "members" : own;
         return { label: h.head, amount: h.amount, account: accounts.balances.has(account) ? account : undefined };
       });
   };
@@ -287,6 +293,39 @@ function incomeExpenditure(input: StatementsInput, start: number): Statement {
     ];
   };
 
+  /**
+   * What members were charged, worked out from what they paid: last year's
+   * dues that came in are shown, and taken off again as last year's income.
+   * Only where the two differ; otherwise the one line says it all.
+   */
+  const incomeLines = (): StatementRow[] => {
+    const lines = linesOf("income", "By");
+    const { figures, to, differs } = membersContribution(accounts, input.statements);
+    const heads = lines.filter((l) => l.account && l.amount !== undefined && to.has(l.account));
+    if (!differs || !heads.length) return lines;
+    const names = Array.from(to.keys()).filter((id) => !id.startsWith("inc:")).map((id) => accounts.balances.get(id)?.info.name || id);
+    const toFunds = Array.from(to).reduce((s, [id, amount]) => (id.startsWith("inc:") ? s : s + amount), 0);
+    const working: WorkingLine[] = contributionLines(figures, formatDate(start - 1), formatDate(accounts.asOf));
+    if (Math.abs(toFunds) > 0.004) working.push(signedLine(names.length > 1 ? "Charged for the funds" : `Charged for ${names[0]}`, -toFunds));
+    // Something else was entered under the same head.
+    const total = round2(heads.reduce((s, l) => s + (l.amount || 0), 0));
+    const rest = round2(total - working.reduce((s, l) => s + l.amount, 0));
+    if (Math.abs(rest) > 0.004) working.push(signedLine("Other entries under this head", rest));
+    if (working.length < 2) return lines;
+    const rows = working.map((l): StatementRow => ({ label: l.label, indent: true, inner: /^(Add|Less):/.test(l.label) ? Math.abs(l.amount) : l.amount }));
+    if (heads.length === 1) {
+      rows[rows.length - 1].amount = heads[0].amount;
+      return lines.flatMap((l) => (l === heads[0] ? [{ ...l, heading: true, amount: undefined }, ...rows] : [l]));
+    }
+    // Charged under several heads: one working, then each head's own amount.
+    return [
+      { label: "By Members' contribution", heading: true, account: "members" },
+      ...rows,
+      ...heads.map((l) => ({ ...l, label: l.label.slice(3), indent: true })),
+      ...lines.filter((l) => !heads.includes(l)),
+    ];
+  };
+
   const excess = accounts.surplus;
   const total = (list: Array<{ amount: number }>) => list.reduce((s, l) => s + l.amount, 0);
   const excessBefore = last ? round2(total(last.income) - total(last.expenditure)) : 0;
@@ -299,7 +338,7 @@ function incomeExpenditure(input: StatementsInput, start: number): Statement {
     ...excessRow("To Excess of income over expenditure", excess, excessBefore),
   ];
   const right = [
-    ...linesOf("income", "By"),
+    ...incomeLines(),
     ...excessRow("By Excess of expenditure over income", -excess, -excessBefore),
   ];
   const side = (title: string, rows: StatementRow[]): StatementSide => ({
@@ -314,6 +353,7 @@ function incomeExpenditure(input: StatementsInput, start: number): Statement {
     title: `Income & Expenditure A/c from ${formatDate(start)} to ${formatDate(accounts.asOf)}`,
     current: year.year,
     previous: previous?.label || yearLabelBefore(year.year),
+    inner: right.some((r) => r.inner !== undefined),
     left: side("Expenditure", left),
     right: side("Income", right),
   };
@@ -461,8 +501,12 @@ function balanceSheet({ accounts, statements, members, chart, demands, fds, rate
   };
 
   // Members are shown as dues and advances, the general fund with its workings.
+  const isOneAmount = (id: string) => {
+    const info = accounts.balances.get(id)?.info;
+    return !!info && isDuesInOneAmount(info);
+  };
   const listed = [...accounts.assets, ...accounts.liabilities].filter(
-    (l) => l.account && l.account !== "members" && l.account !== "openingDifference",
+    (l) => l.account && l.account !== "members" && l.account !== "openingDifference" && !isOneAmount(l.account),
   );
   const group = (name: string) =>
     listed.filter((l) => l.group === name).flatMap((l) => (ACCRUAL_LABELS[l.account as string] ? byHead : (id: string) => [itemOf(id)])(l.account as string));
@@ -480,13 +524,32 @@ function balanceSheet({ accounts, statements, members, chart, demands, fds, rate
       ? [{ label, account: "members", previous: round2(previous), amount: round2(amount), steps: [] }]
       : [];
 
-  // What members owe, by the charge it is for.
+  // What members owe: last year's dues, what came in of them, and this year's by the charge it is for.
   const membersDues = (): StatementRow[] => {
-    const [item] = membersItem("Members' dues", openingDues, dues);
+    const lump = duesInOneAmount(accounts);
+    const own = earlierDues(statements.values(), accounts.yearOver);
+    const [item] = membersItem("Members' dues", openingDues + lump.opening, dues + lump.left);
     if (!item) return [];
+    // One amount that nothing was added to: its own ledger has the entries.
+    if (lump.accounts.length === 1 && !(openingDues > 0.004) && !(dues > 0.004)) item.account = lump.accounts[0];
     const parts = duesByHead(statements.values(), demands, accounts.yearOver);
     // Only when every part is an amount owed and together they are the figure of the books.
-    const agrees = parts.every((h) => h.amount > 0) && Math.abs(parts.reduce((s, h) => s + h.amount, 0) - item.amount) < 0.01;
+    const agrees = parts.every((h) => h.amount > 0) && Math.abs(parts.reduce((s, h) => s + h.amount, 0) - dues) < 0.01;
+    if (item.previous > 0.004) {
+      const left = round2(own.left + lump.left);
+      const thisYear = round2(item.amount - left);
+      const heads = agrees ? parts.filter((h) => h.headId !== EARLIER_DUES) : [];
+      const named = Math.abs(heads.reduce((s, h) => s + h.amount, 0) - thisYear) < 0.01;
+      item.steps = [
+        { label: "Less: Received this year", amount: round2(own.received + lump.received) },
+        { label: "Less: Written off", amount: own.writtenOff },
+        { label: `${lump.adjusted < 0 ? "Less" : "Add"}: Adjustments`, amount: Math.abs(lump.adjusted) },
+        ...(named && heads.length > 1
+          ? heads.map((h) => ({ label: `Add: ${h.name}, this year`, amount: h.amount }))
+          : [{ label: "Add: This year's dues", amount: thisYear }]),
+      ].filter((s) => Math.abs(s.amount) > 0.004);
+      return ownRows(item);
+    }
     if (parts.length < 2 || !agrees) return ownRows(item);
     return [
       { label: item.label, heading: true, previous: orBlank(item.previous), account: "members" },

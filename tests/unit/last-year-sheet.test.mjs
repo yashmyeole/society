@@ -4,10 +4,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { accountInfo, buildAccounts, closingAsOpening, headKey, openingDifferences } from "../../src/lib/accounts.ts";
-import { maybeAssets } from "../../src/lib/assets.ts";
+import { READY_ASSETS } from "../../src/lib/assetNames.ts";
+import { assetRegister, fixedAssets, maybeAssets, proposedRate, ratesOf, usualRateFor } from "../../src/lib/assets.ts";
 import { bankAccounts, bankOpenings } from "../../src/lib/banks.ts";
 import { buildFinalStatements } from "../../src/lib/finalStatements.ts";
-import { SECTIONS, isSurplusName, lastYearSheet, newItemProblem, savedSurplus, sheetTotals, sheetUpdates, surplusBalance } from "../../src/lib/lastYearSheet.ts";
+import { SECTIONS, isSurplusName, lastYearSheet, newItemProblem, rateProblem, savedSurplus, sheetTotals, sheetUpdates, surplusBalance } from "../../src/lib/lastYearSheet.ts";
 import { buildYearStatements, membersCarriedForward, membersOnFirstDay } from "../../src/lib/memberDues.ts";
 import { buildTallyBooks } from "../../src/lib/tally.ts";
 import { ledgerOf } from "../../src/components/LedgerTable.tsx";
@@ -162,6 +163,44 @@ describe("saving it", () => {
     assert.equal(bs.left.previousTotal, sheetTotals(sheetOf(year, chart), { dues: 400, advances: 100 }).liabilities, "and is the total the form showed");
     // Known as last year's: paying it isn't this year's expense (unpaid-bills.test.mjs).
     assert.deepEqual(accounts.unpaid.map((u) => [u.head, u.left]), [["Audit Fee & A/C Fee", 2500], ["Water Bill", 600]]);
+  });
+
+  it("keeps the depreciation typed beside each fixed asset, which the year is then charged", () => {
+    const lines = lastYearSheet({ chart: CHART, banks: [], openings: {}, cashOpening: 0, items: YEAR.openingBalances, rates: ratesOf(CHART, null) });
+    assert.deepEqual(lines.filter((l) => l.rate !== undefined).map((l) => [l.label, l.rate]), [["Motor pump", 10]], "only things that wear out have one");
+    const pump = lines.find((l) => l.label === "Motor pump").id;
+    const added = [
+      { kind: "asset", side: "assets", name: "Battery", head: "", amount: 8200, rate: 35 },
+      { kind: "asset", side: "assets", name: "Terrace canopy", head: "", amount: 5600, rate: 12.5 },
+    ];
+    const { updates, changed } = save(lines, { [pump]: { amount: 6400, rate: 35 } }, added);
+    assert.equal(updates["financialYears/y/depreciationRates/custom:pump"], 35, "with the year, so older years keep theirs");
+    assert.ok(changed.some((c) => c.percent && c.before === 10 && c.after === 35));
+    const { year, chart } = apply(YEAR, CHART, updates);
+    const rates = ratesOf(chart, year);
+    const { accounts } = booksOf(year, chart);
+    assert.deepEqual(
+      assetRegister(accounts, chart, rates).map((a) => [a.name, a.opening, a.rate, a.worked]).sort(),
+      [["Battery", 8200, 35, 2870], ["Motor pump", 6400, 35, 2240], ["Terrace canopy", 5600, 12.5, 700]],
+    );
+    // Typed as it was: nothing to save.
+    assert.deepEqual(save(lines, { [pump]: { rate: 10 } }), { updates: {}, changed: [] });
+    assert.match(rateProblem(lines, typedAs(lines, { [pump]: { rate: 120 } }), []), /^Motor pump: .*between 0 and 100/);
+    assert.match(rateProblem(lines, typedAs(lines), [{ ...added[0], rate: -5 }]), /^Battery: /);
+    assert.equal(rateProblem(lines, typedAs(lines), added), "");
+  });
+
+  it("proposes the rate the society already uses for such a thing, else the usual one", () => {
+    READY_ASSETS.forEach((name) => {
+      assert.ok(usualRateFor(name, 2025) > 0, `${name} has a usual rate`);
+      assert.equal(newItemProblem([{ kind: "asset", side: "assets", name, head: "", amount: 10 }], []), "", `${name} can be saved`);
+    });
+    const chart = { custom: { lift: { name: "Lift", side: "asset", fixed: true, rate: 35 } } };
+    const assets = fixedAssets(chart);
+    assert.equal(proposedRate("Battery", 2025, assets), 35);
+    assert.equal(proposedRate("Cupboard", 2025, assets), 10, "another kind of thing");
+    assert.equal(proposedRate("Battery", 2025, []), usualRateFor("Battery", 2025));
+    assert.equal(proposedRate("Statue", 2025, assets), null, "the name doesn't say");
   });
 
   it("the cash and bank typed there open the cash book and the Receipt & Payment account", () => {

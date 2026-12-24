@@ -28,7 +28,9 @@ import {
   openingBookDifferences,
   openingDifferences,
 } from "@/lib/accounts";
-import { assetRegister, ratesChangedSince, ratesOf } from "@/lib/assets";
+import { duesInOneAmount } from "@/lib/membersContribution";
+import { PREVIOUS_DUES_HEAD } from "@/lib/transactionHeads";
+import { assetRegister, fixedAssets, ratesChangedSince, ratesOf } from "@/lib/assets";
 import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
 import { isBadDebts } from "@/lib/badDebts";
 import { bankAccounts, bankAccountsOf, bankBalances, bankLedger, bankOpeningPath, bankOpenings, openingsFromLastYear } from "@/lib/banks";
@@ -256,8 +258,9 @@ export default function LastYearPage() {
       openings,
       cashOpening: Number(data.year?.cashOpeningBalance) || 0,
       items: data.year?.openingBalances,
+      rates: ratesOf(yearChart, data.year, data.previousYear),
     });
-  }, [chart, yearChart, data.year, data.transactions]);
+  }, [chart, yearChart, data.year, data.previousYear, data.transactions]);
   const openingItems = sheet.filter((l) => l.itemId);
   const [openingForm, setOpeningForm] = useState<{
     id?: string;
@@ -590,6 +593,8 @@ export default function LastYearPage() {
   const ownDues: OwnDuesItem | undefined = duesItems.length
     ? { name: duesItems[0].label, amount: duesItems.reduce((s, l) => s + l.amount, 0), itemIds: duesItems.map((l) => l.itemId as string) }
     : undefined;
+  /** … and what has come in of it, under “Previous Year Member Dues”. */
+  const ownDuesNow = accounts ? duesInOneAmount(accounts) : null;
   const assetRates = ratesOf(yearChart, data.year, data.previousYear);
   const firstDay = formatDate(range.start);
   const lastDay = formatDate(range.start - 1);
@@ -1028,16 +1033,33 @@ export default function LastYearPage() {
                 tone="info"
                 title={`“${ownDues.name}” is one amount in the balance sheet, ${formatMoney(ownDues.amount)}`}
                 action={
-                  canEdit &&
-                  openingDues.length > 0 && (
-                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => setTypingDues(true)}>
-                      Enter the list
-                    </button>
+                  canEdit && (
+                    <span className="flex flex-wrap gap-2">
+                      {(!ownDuesNow || ownDuesNow.left > 0.004) && (
+                        <Link
+                          href={`${base}/transactions?add=income&head=${encodeURIComponent(PREVIOUS_DUES_HEAD)}`}
+                          className="btn btn-primary btn-sm"
+                        >
+                          Enter money received
+                        </Link>
+                      )}
+                      {openingDues.length > 0 && (
+                        <button type="button" className="btn btn-secondary btn-sm" onClick={() => setTypingDues(true)}>
+                          Enter the list
+                        </button>
+                      )}
+                    </span>
                   )
                 }
               >
-                Enter here which members owed it, so that each member&apos;s own account starts with it. The one amount is taken
-                out when you save the list.
+                {ownDuesNow && ownDuesNow.received > 0.004
+                  ? `${formatMoney(ownDuesNow.received)} of it has come in this year; ${formatMoney(ownDuesNow.left)} is still to come. `
+                  : ""}
+                Money received for it is entered in “Add income” under “{PREVIOUS_DUES_HEAD}”: it is shown with this
+                year&apos;s income and taken off these dues.{" "}
+                {ownDuesNow && ownDuesNow.received > 0.004
+                  ? ""
+                  : "If you know which members owed it, enter the list instead, so that each member's own account starts with it; the one amount is then taken out."}
               </Alert>
             </div>
           )}
@@ -1348,6 +1370,8 @@ export default function LastYearPage() {
           surplus={surplus}
           members={members}
           heads={accrualHeads}
+          assets={fixedAssets(yearChart, assetRates)}
+          start={new Date(range.start).getFullYear()}
           onMembers={editDues}
           onAddBank={canEditSociety && ownerId ? () => setAddingBank(true) : undefined}
           onClose={() => setTyping(null)}

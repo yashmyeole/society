@@ -20,7 +20,7 @@ import {
 } from "@/components/ui";
 import { formatMoney } from "@/lib/format";
 import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
-import { incomeTypeOptions } from "@/lib/transactionHeads";
+import { demandHeadOptions } from "@/lib/transactionHeads";
 import {
   type DemandFrequency,
   type DemandHead,
@@ -89,7 +89,7 @@ interface DemandForm {
   memberAmounts: Record<string, string>;
 }
 
-const paidViaOptions = incomeTypeOptions.filter((o) => o.value !== "Contra");
+const paidViaOptions = demandHeadOptions;
 
 const parseAmount = (value: string): number | null => {
   if (value.trim() === "") return null;

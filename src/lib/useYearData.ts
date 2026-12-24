@@ -22,7 +22,7 @@ import {
 import { type SocietyProfile, normaliseSociety } from "@/lib/society";
 import type { IssuedBills } from "@/lib/reports";
 import type { OpeningItem } from "@/lib/brs";
-import type { ChartConfig, FixedDeposit, Journal, OpeningBalanceItem } from "@/lib/accounts";
+import { type ChartConfig, type FixedDeposit, type Journal, type OpeningBalanceItem, fixedDeposits } from "@/lib/accounts";
 import type { Vendor } from "@/lib/tds";
 import type { YearBudget } from "@/lib/budget";
 import type { LastYearFigures } from "@/lib/finalStatements";
@@ -132,7 +132,7 @@ async function loadEntries(yearIds: Array<string | undefined>, ownerId: string):
 }
 
 /** Opening balances of the oldest books, kept by the member's name. */
-async function loadLegacyOpening(societyId: string, yearId: string | undefined): Promise<Record<string, number>> {
+export async function loadLegacyOpening(societyId: string, yearId: string | undefined): Promise<Record<string, number>> {
   const legacy: Record<string, number> = {};
   if (!yearId) return legacy;
   try {
@@ -278,17 +278,7 @@ export function useYearData(societyId: string, yearId: string) {
 
   const chart = useMemo(() => (societyRecord.accounts || {}) as ChartConfig, [societyRecord]);
   const fds: FixedDeposit[] = useMemo(
-    () =>
-      Object.entries((societyRecord.fds || {}) as Record<string, Omit<FixedDeposit, "id">>)
-        .map(([id, f]) => ({
-          ...f,
-          id,
-          principal: Number(f.principal) || 0,
-          rate: Number(f.rate) || 0,
-          payout: f.payout === "payout" ? ("payout" as const) : ("cumulative" as const),
-          status: f.status === "closed" ? ("closed" as const) : ("active" as const),
-        }))
-        .sort((a, b) => a.maturityDate - b.maturityDate),
+    () => fixedDeposits(societyRecord.fds as Record<string, Omit<FixedDeposit, "id">> | undefined),
     [societyRecord],
   );
 

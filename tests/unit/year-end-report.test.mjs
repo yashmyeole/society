@@ -287,20 +287,21 @@ describe("members' dues", () => {
     const table = membersContributionTable(shown, true, HEADING, [...charges, { name: "Nothing", amount: 0 }]);
     assert.deepEqual(table.title.slice(0, 2), ["Sample Garden Society", "Members' contribution for the year"]);
     assert.deepEqual(table.rows, [
-      ["Received from members in the year", 28700],
-      ["Add: Paid in advance on 01/04/2025", 200],
-      ["Less: Paid in advance on 31/03/2026", 1000],
-      ["Less: Dues on 01/04/2025", 300],
+      ["Received from members", 28400],
+      ["Previous year's dues received", 300],
       ["Add: Dues on 31/03/2026", 12000],
+      ["Add: Paid in advance last year", 200],
+      ["Less: Dues on 31/03/2025", 300],
+      ["Less: Paid in advance for next year", 1000],
     ]);
     assert.deepEqual(table.footer, [["Charged to members for the year", 39600]]);
-    assert.equal(28700 + 200 - 1000 - 300 + 12000, 39600, "the lines add up to the total");
+    assert.equal(28400 + 300 + 12000 + 200 - 300 - 1000, 39600, "the lines add up to the total");
     assert.equal(table.footer[0][1], membersDuesTable(shown, true, HEADING).footer[0][3], "the “Charged” total of the list of dues");
     assert.equal(table.notes[0], "Charged under: Maintenance ₹36,000.00; Sinking fund ₹3,600.00.");
 
     // Nothing owed or paid ahead on either day: only the money received.
     const paid = membersContributionTable(shown.slice(0, 1), true, HEADING);
-    assert.deepEqual([paid.rows, paid.footer], [[["Received from members in the year", 13200]], [["Charged to members for the year", 13200]]]);
+    assert.deepEqual([paid.rows, paid.footer], [[["Received from members", 13200]], [["Charged to members for the year", 13200]]]);
     assert.equal(paid.notes.length, 1, "no “charged under” without the books");
     assert.equal(membersContributionTable([], true, HEADING), null, "no members, no table");
   });
@@ -318,12 +319,12 @@ describe("members' dues", () => {
 
     const total = (t) => t.rows.reduce((sum, [label, amount]) => sum + (label.startsWith("Less") ? -amount : amount), 0);
     const whole = membersContributionTable(all, true, HEADING);
-    assert.deepEqual(whole.rows, [["Received from members in the year", 2000], ["Add: Dues on 31/03/2026", 10000]], "handed over and taken over cancel out");
+    assert.deepEqual(whole.rows, [["Received from members", 2000], ["Add: Dues on 31/03/2026", 10000]], "handed over and taken over cancel out");
     assert.equal(total(whole), whole.footer[0][1]);
     // Only the buyer in a list: what came with the flat is a line of its own, and it still adds up.
     const buyer = membersContributionTable(all.filter((s) => s.member.id === "new"), true, HEADING);
     assert.deepEqual(buyer.rows, [
-      ["Received from members in the year", 2000],
+      ["Received from members", 2000],
       ["Add: Dues on 31/03/2026", 10000],
       ["Less: Dues and advances taken over with a flat", 6000],
     ]);

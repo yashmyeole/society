@@ -25,6 +25,7 @@ import { lastYearExpenditure, yearLabelBefore } from "@/lib/finalStatements";
 import { formatMoney } from "@/lib/format";
 import { INTEREST_HEAD_NAME, getFinancialYearRange } from "@/lib/memberDues";
 import { PROVISION_PRESET } from "@/lib/provisions";
+import { FD_RENEWAL_PRESET } from "@/lib/fdRenewal";
 import { expenseTypeOptions, incomeTypeOptions } from "@/lib/transactionHeads";
 import { chartFor, useAccounts, usePreviousAccounts } from "@/lib/useAccounts";
 import { useYearData } from "@/lib/useYearData";
@@ -72,6 +73,9 @@ const nameOf = (account: string, chart: ChartConfig) => accountInfo(account, cha
 /** The expense a contribution to a fund is booked under: bad debts have a line of their own. */
 const setAsideFor = (fund: string, chart: ChartConfig) =>
   isBadDebts(nameOf(fund, chart)) ? `exp:${BAD_DEBTS}` : `exp:Transfer to ${nameOf(fund, chart)}`;
+
+/** Entered elsewhere: they stay what they are when they are changed here. */
+const KEPT_PRESETS: string[] = [WRITTEN_BACK_PRESET, FD_RENEWAL_PRESET];
 
 const PRESETS: Preset[] = [
   {
@@ -343,7 +347,7 @@ export default function AdjustmentsPage() {
       narration,
       lines,
       // Written back: known by it in “Last year's figures”.
-      preset: before?.preset === WRITTEN_BACK_PRESET ? WRITTEN_BACK_PRESET : form.preset,
+      preset: before?.preset && KEPT_PRESETS.includes(before.preset) ? before.preset : form.preset,
       reverseNextYear: form.preset === "free" ? form.reverseNextYear : !!p?.reverseNextYear,
       createdAt: before?.createdAt || Date.now(),
       byEmail: user.email || "",

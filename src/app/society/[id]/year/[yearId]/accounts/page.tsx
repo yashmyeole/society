@@ -55,6 +55,7 @@ import {
   readReportOptions,
   scheduleTables,
 } from "@/lib/yearEndReport";
+import { duesInOneAmount } from "@/lib/membersContribution";
 
 /** The choices of the full report, kept in this browser. */
 const OPTIONS_KEY = "fullReportOptions";
@@ -192,7 +193,7 @@ export default function FinalAccountsPage() {
     return {
       schedules: scheduleTables({ accounts, chart, fds: data.fds, rates, ...heading }),
       dues: membersDuesTable(members, accounts.yearOver, heading),
-      contribution: membersContributionTable(members, accounts.yearOver, heading, chargesToMembers(accounts, chart)),
+      contribution: membersContributionTable(members, accounts.yearOver, heading, chargesToMembers(accounts, chart), duesInOneAmount(accounts)),
       memberAccounts: view === "all" && options.parts.members ? memberAccountTables(members, heading) : [],
     };
   }, [accounts, chart, rates, data.year, data.society.name, data.statements, data.fds, view, options.parts.members]);

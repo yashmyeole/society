@@ -1,9 +1,11 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import { AssetNameInput } from "@/components/AssetNameInput";
 import { Icon } from "@/components/Icon";
 import { Modal } from "@/components/Modal";
 import { Alert } from "@/components/ui";
+import { type FixedAsset, proposedRate } from "@/lib/assets";
 import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
 import { formatMoney } from "@/lib/format";
 import {
@@ -14,7 +16,9 @@ import {
   type SheetSection,
   type SheetSide,
   type Surplus,
+  type TypedLine,
   newItemProblem,
+  rateProblem,
   sheetTotals,
   sheetUpdates,
   surplusBalance,
@@ -25,8 +29,9 @@ const SIDES: Array<{ id: SheetSide; title: string }> = [
   { id: "assets", title: "Assets" },
 ];
 
-type Row = { amount: string; head: string };
-type Added = { side: SheetSide; kind: NewItemKind; name: string; head: string; amount: string };
+/** `rate`: depreciation in % a year, for fixed assets. */
+type Row = { amount: string; head: string; rate: string };
+type Added = Row & { side: SheetSide; kind: NewItemKind; name: string; /** The rate was typed, not proposed. */ ownRate?: boolean };
 
 /** An unpaid amount that isn't for one of the expense heads: its name is typed. */
 const OWN_NAME = "own";
@@ -39,12 +44,12 @@ const NAME_HINTS: Partial<Record<NewItemKind, string>> = {
   unpaid: "e.g. Water tanker bill",
   investment: "e.g. Shares of the federation",
   deposit: "e.g. Water meter deposit",
-  asset: "e.g. Water pump",
   owned: "e.g. Stamps in hand",
   current: "e.g. Insurance claim due",
 };
 
 const amountText = (n: number) => (n ? String(n) : "");
+const savedRow = (l: SheetLine): Row => ({ amount: amountText(l.amount), head: l.head, rate: amountText(l.rate || 0) });
 const groupTitle = "text-sm font-semibold tracking-wide text-slate-900 uppercase";
 
 /**
@@ -60,6 +65,8 @@ export function LastYearSheetDialog({
   surplus,
   members,
   heads,
+  assets,
+  start,
   onMembers,
   onAddBank,
   onClose,
@@ -81,6 +88,9 @@ export function LastYearSheetDialog({
   onAddBank?: () => void;
   /** Income and expense heads an outstanding or prepaid amount can be for. */
   heads: { expenditure: string[]; income: string[] };
+  /** The fixed assets with their depreciation, and the year they are for: a new one gets a rate like theirs. */
+  assets: FixedAsset[];
+  start: number;
   onClose: () => void;
   onSaved: () => void;
 }) {
@@ -89,7 +99,7 @@ export function LastYearSheetDialog({
   const [moved] = useState(() => (surplusBalance(surplus) === null ? allLines.filter((l) => l.surplus && l.amount) : []));
   const lines = useMemo(() => allLines.filter((l) => !(l.surplus && (!l.amount || moved.some((m) => m.id === l.id)))), [allLines, moved]);
   const [rows, setRows] = useState<Record<string, Row>>(() =>
-    Object.fromEntries(lines.map((l) => [l.id, { amount: amountText(l.amount), head: l.head }])),
+    Object.fromEntries(lines.map((l) => [l.id, savedRow(l)])),
   );
   const [fund, setFund] = useState(() => {
     const last = moved.length ? moved.reduce((s, l) => s + (l.side === "assets" ? -l.amount : l.amount), 0) : surplus.last;
@@ -105,7 +115,7 @@ export function LastYearSheetDialog({
   const [error, setError] = useState("");
 
   /** What the form holds for a line; a bank account added meanwhile shows what is saved for it. */
-  const rowOf = (l: SheetLine): Row => rows[l.id] || { amount: amountText(l.amount), head: l.head };
+  const rowOf = (l: SheetLine): Row => rows[l.id] || savedRow(l);
   const change = (line: SheetLine, value: Partial<Row>) => {
     setTouched(true);
     setRows((all) => ({ ...all, [line.id]: { ...rowOf(line), ...all[line.id], ...value } }));
@@ -148,20 +158,27 @@ export function LastYearSheetDialog({
 
   const save = async (e: React.FormEvent) => {
     e.preventDefault();
-    const items: NewItem[] = added.map((a) => {
+    const items: NewItem[] = added.map(({ side, kind, name, head: chosen, ...a }) => {
       const amount = Number(a.amount) || 0;
-      if (a.kind !== "unpaid") return { ...a, amount };
-      if (a.head !== OWN_NAME) return { ...a, name: "", amount };
+      const item = { side, kind, name, head: chosen, amount };
+      if (kind === "asset") return { ...item, rate: Number(a.rate) || 0 };
+      if (kind !== "unpaid") return item;
+      if (chosen !== OWN_NAME) return { ...item, name: "" };
       // Its name typed though it is one of the expenses: the same as choosing it.
-      const head = heads.expenditure.find((h) => h.trim().toLowerCase() === a.name.trim().toLowerCase());
-      return head ? { ...a, name: "", head: `exp:${head}`, amount } : { ...a, head: "", amount };
+      const head = heads.expenditure.find((h) => h.trim().toLowerCase() === name.trim().toLowerCase());
+      return head ? { ...item, name: "", head: `exp:${head}` } : { ...item, head: "" };
     });
-    const problem = newItemProblem(items, lines);
+    const typed: Record<string, TypedLine> = Object.fromEntries(
+      lines.map((l) => {
+        const r = rowOf(l);
+        return [l.id, { amount: Number(r.amount) || 0, head: r.head, ...(l.rate === undefined ? {} : { rate: Number(r.rate) || 0 }) }];
+      }),
+    );
+    const problem = newItemProblem(items, lines) || rateProblem(lines, typed, items);
     if (problem) {
       setError(problem);
       return;
     }
-    const typed = Object.fromEntries(Object.entries(rows).map(([id, r]) => [id, { amount: Number(r.amount) || 0, head: r.head }]));
     moved.forEach((l) => (typed[l.id] = { amount: 0, head: l.head }));
     const { updates, changed } = sheetUpdates({
       societyId,
@@ -186,8 +203,8 @@ export function LastYearSheetDialog({
         entity: "opening",
         entityId: yearId,
         summary: `Balance sheet of ${label}: ${changed.length} figure${changed.length === 1 ? "" : "s"} entered or changed`,
-        before: changed.map((c) => `${c.name}: ${formatMoney(c.before)}`),
-        after: changed.map((c) => `${c.name}: ${formatMoney(c.after)}`),
+        before: changed.map((c) => `${c.name}: ${c.percent ? `${c.before}%` : formatMoney(c.before)}`),
+        after: changed.map((c) => `${c.name}: ${c.percent ? `${c.after}%` : formatMoney(c.after)}`),
       });
       onSaved();
     } catch (err) {
@@ -196,7 +213,7 @@ export function LastYearSheetDialog({
     }
   };
 
-  const amountInput = (id: string, value: string, onChange: (value: string) => void, name?: string) => (
+  const amountInput = (id: string, value: string, onChange: (value: string) => void, name?: string, placeholder?: string) => (
     <input
       id={id}
       type="number"
@@ -204,9 +221,30 @@ export function LastYearSheetDialog({
       step="0.01"
       className="input w-32 shrink-0 text-right"
       aria-label={name}
+      placeholder={placeholder}
       value={value}
       onChange={(e) => onChange(e.target.value)}
     />
+  );
+
+  /** Depreciation of a fixed asset, before its amount. */
+  const rateInput = (id: string, value: string, onChange: (value: string) => void, name: string) => (
+    <span className="flex shrink-0 items-center gap-1">
+      <input
+        id={id}
+        type="number"
+        inputMode="decimal"
+        min="0"
+        max="100"
+        step="0.01"
+        className="input w-20 text-right"
+        aria-label={`Depreciation on ${name}, % a year`}
+        placeholder="Dep."
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+      />
+      <span className="text-sm text-slate-500">%</span>
+    </span>
   );
 
   const headSelect = (id: string, account: string, value: string, onChange: (value: string) => void, ownName = false) => {
@@ -293,11 +331,15 @@ export function LastYearSheetDialog({
     const row = rowOf(line);
     return (
       <div key={line.id} className="space-y-2">
-        <div className="flex items-center gap-2">
-          <label htmlFor={`sheet-${line.id}`} className="min-w-0 flex-1 text-sm text-slate-700">
+        <div className={`flex items-center gap-2 ${line.rate === undefined ? "" : "flex-wrap justify-end"}`}>
+          <label
+            htmlFor={`sheet-${line.id}`}
+            className={`min-w-0 text-sm text-slate-700 ${line.rate === undefined ? "flex-1" : "w-full sm:w-auto sm:flex-1"}`}
+          >
             {line.account === "shareCapital" ? "Issued and paid up" : line.label}
             {line.note && <span className="block text-xs text-slate-500">{line.note}</span>}
           </label>
+          {line.rate !== undefined && rateInput(`sheet-rate-${line.id}`, row.rate, (rate) => change(line, { rate }), line.label)}
           {amountInput(`sheet-${line.id}`, row.amount, (amount) => change(line, { amount }))}
         </div>
         {line.accrual && !line.named && Number(row.amount) !== 0 &&
@@ -319,6 +361,34 @@ export function LastYearSheetDialog({
         onChange={(e) => changeAdded(i, { name: e.target.value })}
       />
     );
+    const takeOut = (
+      <button
+        type="button"
+        className="btn btn-danger-ghost btn-icon btn-sm shrink-0"
+        aria-label={`Take out ${a.name || "this field"}`}
+        onClick={() => setAdded((all) => all.filter((_, at) => at !== i))}
+      >
+        <Icon name="trash" />
+      </button>
+    );
+    if (a.kind === "asset") {
+      return (
+        <div key={i} className="space-y-2 rounded-lg border border-slate-200 p-2">
+          <AssetNameInput
+            value={a.name}
+            taken={[...lines.map((l) => l.label), ...added.map((o) => o.name)]}
+            autoFocus
+            onChange={(name) => changeAdded(i, { name, ...(a.ownRate ? {} : { rate: amountText(proposedRate(name, start, assets) || 0) }) })}
+          />
+          <div className="flex items-center justify-end gap-2">
+            {takeOut}
+            <span className="flex-1" />
+            {rateInput(`sheet-added-rate-${i}`, a.rate, (rate) => changeAdded(i, { rate, ownRate: true }), a.name || "the new asset")}
+            {amountInput(`sheet-added-amount-${i}`, a.amount, (amount) => changeAdded(i, { amount }), "Amount", "Amount")}
+          </div>
+        </div>
+      );
+    }
     return (
       <div key={i} className="space-y-2">
         <div className="flex items-center gap-2">
@@ -327,14 +397,7 @@ export function LastYearSheetDialog({
               ? headSelect(`sheet-added-${i}`, "payables", a.head, (head) => changeAdded(i, { head }), true)
               : nameInput}
           </div>
-          <button
-            type="button"
-            className="btn btn-danger-ghost btn-icon btn-sm shrink-0"
-            aria-label={`Take out ${a.name || "this field"}`}
-            onClick={() => setAdded((all) => all.filter((_, at) => at !== i))}
-          >
-            <Icon name="trash" />
-          </button>
+          {takeOut}
           {amountInput(`sheet-added-amount-${i}`, a.amount, (amount) => changeAdded(i, { amount }), "Amount")}
         </div>
         {a.kind === "unpaid" && a.head === OWN_NAME && (
@@ -354,12 +417,18 @@ export function LastYearSheetDialog({
     const own = lines.filter((l) => l.side === id && groups.includes(l.group));
     const adds = add?.kind === "bank" ? onAddBank : add && (() => {
       setError("");
-      setAdded((all) => [...all, { side: id, kind: add.kind as NewItemKind, name: "", head: "", amount: "" }]);
+      setAdded((all) => [...all, { side: id, kind: add.kind as NewItemKind, name: "", head: "", amount: "", rate: "" }]);
     });
     if (!own.length && !add) return null;
     return (
       <div key={title} className="space-y-2 pt-2">
         <p className={groupTitle}>{title}</p>
+        {groups.includes("Fixed assets") && (
+          <p className="text-xs text-slate-500">
+            Beside each asset: its depreciation in % a year, then its amount after depreciation. The % is a usual one to start
+            with; put the one your auditor uses.
+          </p>
+        )}
         {own.map(lineRow)}
         {added.map((a, i) => a.kind === add?.kind && addedRow(a, i))}
         {adds && (

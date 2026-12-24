@@ -21,7 +21,7 @@ import {
 import { saveChanges, saveErrorMessage } from "@/lib/audit";
 import { formatMoney } from "@/lib/format";
 import { INTEREST_HEAD_NAME, countedIncomeHeads, isInterestOn } from "@/lib/memberDues";
-import { expenseTypeOptions, incomeTypeOptions } from "@/lib/transactionHeads";
+import { PREVIOUS_DUES_HEAD, expenseTypeOptions, incomeTypeOptions } from "@/lib/transactionHeads";
 import { useYearData } from "@/lib/useYearData";
 
 const unique = (list: string[]) => Array.from(new Set(list.filter(Boolean)));
@@ -146,7 +146,12 @@ export default function HeadsPage() {
                   <td className="font-medium text-slate-900">{name}</td>
                   <td className="num text-slate-600">{amount ? formatMoney(amount) : "—"}</td>
                   <td className="min-w-[16rem]">
-                    {fixed ? (
+                    {kind === "income" && name === PREVIOUS_DUES_HEAD && stored === "ie" ? (
+                      <span className="text-sm text-slate-600">
+                        Last year&apos;s members&apos; dues, as far as they are in the balance sheet; the rest is income{" "}
+                        <Badge tone="slate">automatic</Badge>
+                      </span>
+                    ) : fixed ? (
                       <span className="text-sm text-slate-600">
                         Members&apos; dues <Badge tone="slate">fixed</Badge>
                       </span>

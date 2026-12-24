@@ -10,7 +10,16 @@ import { useYearAccess } from "@/context/SocietyAccess";
 import { loadSocietyRecords, loadYearTransactions } from "@/lib/access";
 import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
 import { activeEntries, describeEntry } from "@/lib/entries";
-import { type AccountsResult, type ChartConfig, type Journal, type OpeningBalanceItem, chartOfYear, unpaidOfLastYear } from "@/lib/accounts";
+import {
+  type AccountsResult,
+  type ChartConfig,
+  type FixedDeposit,
+  type Journal,
+  type OpeningBalanceItem,
+  chartOfYear,
+  fixedDeposits,
+  unpaidOfLastYear,
+} from "@/lib/accounts";
 import { type BankAccount, MAIN_BANK, bankAccounts, bankAccountsOf, bankIdOf } from "@/lib/banks";
 import { isBankMethod } from "@/lib/cash";
 import { accountsOfRecords, ownExpenseNames, unpaidElsewhere } from "@/lib/expenseNames";
@@ -18,6 +27,7 @@ import { type LastYearFigures, lastYearExpenditure } from "@/lib/finalStatements
 import { findPreviousYear, getFinancialYearRange } from "@/lib/memberDues";
 import { Modal } from "@/components/Modal";
 import { DatePicker } from "@/components/DatePicker";
+import { FdRenewalForm } from "@/components/FdRenewalForm";
 import { SearchableSelect } from "@/components/SearchableSelect";
 import { TdsFields, type TdsValue } from "@/components/TdsFields";
 import { type Vendor, adviseTdsSeries, tdsRule, PAN_PATTERN } from "@/lib/tds";
@@ -34,7 +44,16 @@ import {
 } from "@/components/ui";
 import { formatMoney } from "@/lib/format";
 import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
-import { expenseTypeOptions, incomeTypeOptions } from "@/lib/transactionHeads";
+import {
+  FD_INTEREST_HEAD,
+  FD_RENEWAL_HEAD,
+  PREVIOUS_DUES_HEAD,
+  expenseTypeOptions,
+  incomeTypeOptions,
+} from "@/lib/transactionHeads";
+import { duesInOneAmount } from "@/lib/membersContribution";
+import { previousDuesHint } from "@/lib/previousDues";
+import { accountsOfYear, statementsOfYear } from "@/lib/yearBooks";
 import { isReceiptNumberUsed, isVoucherNumberUsed, lastReceiptNumber, yearMonths } from "@/lib/reports";
 import {
   type EntryEdit,
@@ -49,6 +68,7 @@ import {
   rowProblems,
 } from "@/lib/bulkEntries";
 import {
+  type DuesMember,
   entryLocation,
   formatMemberLocation,
   formatMemberOptionLabel,
@@ -56,7 +76,7 @@ import {
   orderMembersByFlat,
 } from "@/lib/memberDues";
 import { isEmail, mailtoLink } from "@/lib/send";
-import { loadYearRecords } from "@/lib/useYearData";
+import { type YearData, loadLegacyOpening, loadYearRecords } from "@/lib/useYearData";
 import { PAYMENT_METHOD_LABELS, receiptMessage, receiptSubject } from "@/lib/receiptMessage";
 
 interface Member {
@@ -69,6 +89,7 @@ interface Member {
   exitDate?: number | null;
   previousMemberId?: string | null;
   nextMemberId?: string | null;
+  transferBalance?: DuesMember["transferBalance"];
 }
 
 interface Transaction {
@@ -114,6 +135,7 @@ interface Society {
   name: string;
   signatory?: string;
   accounts?: ChartConfig;
+  fds?: Record<string, Omit<FixedDeposit, "id">>;
 }
 
 const paymentMethodOptions = [
@@ -338,7 +360,11 @@ export default function TransactionsPage() {
     chequeNumber: "",
   });
   const { user } = useAuth();
-  const { ownerId, canEdit } = useYearAccess();
+  const { ownerId, canEdit, canEditSociety } = useYearAccess();
+  /** What was just saved without a line in this list: a renewed deposit. */
+  const [renewed, setRenewed] = useState<number | null>(null);
+  /** Opening balances kept by name (older years). */
+  const [legacyOpening, setLegacyOpening] = useState<Record<string, number>>({});
   const [cancelling, setCancelling] = useState<Transaction | null>(null);
   const [cancelReason, setCancelReason] = useState("");
   const [bouncing, setBouncing] = useState<Transaction | null>(null);
@@ -412,9 +438,12 @@ export default function TransactionsPage() {
     const asked = new URLSearchParams(window.location.search);
     const add = asked.get("add");
     if (add !== "income" && add !== "expense") return;
-    // … and &head= with the expense it is for.
+    // … and &head= with what it is for.
     const head = asked.get("head");
     if (add === "expense" && head) setExpenseForm((form) => ({ ...form, expenseType: head }));
+    if (add === "income" && incomeTypeOptions.some((o) => o.value === head)) {
+      setIncomeForm((form) => ({ ...form, incomeType: head as string }));
+    }
     window.history.replaceState(null, "", window.location.pathname);
     if (add === "income") setIsIncomeModalOpen(true);
     else setIsExpenseModalOpen(true);
@@ -505,8 +534,10 @@ export default function TransactionsPage() {
         exitDate: value.exitDate ?? null,
         previousMemberId: value.previousMemberId ?? null,
         nextMemberId: value.nextMemberId ?? null,
+        transferBalance: value.transferBalance ?? null,
       }));
       setMembers(orderMembersByFlat(membersData));
+      setLegacyOpening(await loadLegacyOpening(societyId, yearId));
 
       // Fetch transactions
       const records = await loadYearTransactions<Omit<Transaction, "id">>([yearId], ownerId);
@@ -590,6 +621,33 @@ export default function TransactionsPage() {
     return other
       ? `${formatMoney(other.left)} was left unpaid last year under “${other.head}”. If this payment is for that, choose “${other.head}” instead.`
       : undefined;
+  };
+
+  // Last year's dues: what is still to come, and what the money goes against.
+  const asksPreviousDues = isIncomeModalOpen && incomeForm.incomeType === PREVIOUS_DUES_HEAD;
+  const earlier = useMemo(() => {
+    if (!asksPreviousDues || !year) return null;
+    const entries = activeEntries(transactions);
+    const thisYear = { ...(year as unknown as YearData), id: yearId };
+    const books = statementsOfYear(thisYear, members, entries, legacyOpening);
+    const accounts = accountsOfYear(thisYear, entries, books, chartOfYear(year, society?.accounts), Date.now());
+    const lump = accounts ? duesInOneAmount(accounts) : null;
+    return {
+      statements: books.statements,
+      byMember: Array.from(books.statements.values()).some((st) => st.openingDue > 0),
+      oneAmount: lump && lump.opening > 0 ? { name: lump.name, left: lump.left } : null,
+    };
+  }, [asksPreviousDues, year, yearId, members, transactions, legacyOpening, society]);
+  /** Under the income head: what the money does. */
+  const incomeHeadHint = () => {
+    if (incomeForm.incomeType === "Contra") return contraHint;
+    if (incomeForm.incomeType === FD_INTEREST_HEAD) {
+      return `Interest the bank paid into the bank account or in cash. If it stayed in the F.D. when that was renewed, choose “${FD_RENEWAL_HEAD}”.`;
+    }
+    if (!earlier) return undefined;
+    if (membersOn && earlier.byMember) return "The money clears what each member owed from last year.";
+    const own = !membersOn && incomeForm.memberId ? earlier.statements.get(incomeForm.memberId) : undefined;
+    return previousDuesHint({ ...earlier, memberOwed: own ? own.openingDue : null }, formatMoney);
   };
 
   /** vendorId / tdsAmount / tdsSection of an expense (none for TDS payments and contra). */
@@ -1749,6 +1807,25 @@ export default function TransactionsPage() {
   const deleteKind =
     deletingTransaction?.transactionType === "expense" ? "expense" : "income";
 
+  const renewingFd = incomeForm.incomeType === FD_RENEWAL_HEAD;
+  const incomeHeadField = (
+    <Field label="Income head" required hint={incomeHeadHint()}>
+      <SearchableSelect
+        value={incomeForm.incomeType}
+        onChange={(value) =>
+          setIncomeForm({
+            ...incomeForm,
+            incomeType: value,
+            memberId: "", // Reset member when income type changes
+          })
+        }
+        options={incomeTypeOptions}
+        placeholder="Select income head"
+        searchPlaceholder="Search income heads..."
+        emptyText="No income heads found"
+      />
+    </Field>
+  );
   const incomeMemberRequired = headNeedsMember(incomeForm.incomeType);
   const editMemberRequired = headNeedsMember(editForm.incomeType);
   const incomeMemberHint = memberDateHint(incomeForm.memberId, incomeForm.date);
@@ -1818,6 +1895,25 @@ export default function TransactionsPage() {
       />
 
       <div className="space-y-6">
+        {renewed !== null && (
+          <Alert
+            tone="success"
+            action={
+              <span className="flex gap-2">
+                <Link className="btn btn-secondary btn-sm" href={`/society/${societyId}/year/${yearId}/adjustments`}>
+                  See Adjustments
+                </Link>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => setRenewed(null)}>
+                  Close
+                </button>
+              </span>
+            }
+          >
+            {renewed > 0
+              ? `The renewal is saved, and its interest of ${formatMoney(renewed)} is in the year's accounts. No money came in, so it isn't in this list: you find it in Adjustments.`
+              : "The renewal is saved in the F.D. register."}
+          </Alert>
+        )}
         {receiptMail && (
           <Alert
             tone="success"
@@ -2106,7 +2202,9 @@ export default function TransactionsPage() {
         description={
           confirmingBulk
             ? "Each line is one entry. Nothing is saved until you confirm."
-            : "Money received, for example maintenance paid by a member."
+            : renewingFd
+              ? "Interest that stayed in the F.D. when the bank renewed it."
+              : "Money received, for example maintenance paid by a member."
         }
       >
         {confirmingBulk ? (
@@ -2180,6 +2278,27 @@ export default function TransactionsPage() {
               </button>
             </div>
           </div>
+        ) : renewingFd && yearRange ? (
+          <div className="space-y-4">
+            {incomeHeadField}
+            <FdRenewalForm
+              societyId={societyId}
+              yearId={yearId}
+              yearLabel={year?.year || ""}
+              range={yearRange}
+              chart={chartOfYear(year, society?.accounts)}
+              fds={canEditSociety ? fixedDeposits(society?.fds).filter((f) => f.status === "active") : []}
+              journals={year?.journals}
+              byEmail={user?.email || ""}
+              onBack={() => setIncomeForm({ ...incomeForm, incomeType: "" })}
+              onSaved={(interest) => {
+                setRenewed(interest);
+                setIncomeForm({ ...incomeForm, incomeType: "Member Contribution A/C" });
+                closeIncome();
+                fetchData();
+              }}
+            />
+          </div>
         ) : (
         <form onSubmit={handleAddIncome} className="space-y-4">
           <div className="grid gap-4 sm:grid-cols-2">
@@ -2230,26 +2349,7 @@ export default function TransactionsPage() {
             </Field>
           </div>
 
-          <Field
-            label="Income head"
-            required
-            hint={incomeForm.incomeType === "Contra" ? contraHint : undefined}
-          >
-            <SearchableSelect
-              value={incomeForm.incomeType}
-              onChange={(value) =>
-                setIncomeForm({
-                  ...incomeForm,
-                  incomeType: value,
-                  memberId: "", // Reset member when income type changes
-                })
-              }
-              options={incomeTypeOptions}
-              placeholder="Select income head"
-              searchPlaceholder="Search income heads..."
-              emptyText="No income heads found"
-            />
-          </Field>
+          {incomeHeadField}
 
           <Field
             label={membersOn ? "Paid by (members)" : "Paid by (member)"}
@@ -3252,7 +3352,7 @@ export default function TransactionsPage() {
                     incomeType: value,
                   })
                 }
-                options={incomeTypeOptions}
+                options={incomeTypeOptions.filter((o) => o.value !== FD_RENEWAL_HEAD || editForm.incomeType === FD_RENEWAL_HEAD)}
                 placeholder="Select income head"
                 searchPlaceholder="Search income heads..."
                 emptyText="No income heads found"

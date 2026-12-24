@@ -37,7 +37,7 @@
 
 import { formatDate } from "./dateFormat";
 import { formatMoney } from "./format";
-import { incomeTypeOptions } from "./transactionHeads";
+import { PREVIOUS_DUES_HEAD, demandHeadOptions } from "./transactionHeads";
 
 export type BillingCycle = "monthly" | "quarterly" | "half-yearly" | "yearly";
 export type DemandFrequency = BillingCycle | "one-time";
@@ -305,7 +305,7 @@ const headWords = (text: string) =>
 export function paidViaForPurpose(purpose: string): string {
   const words = headWords(purpose);
   if (!words) return DEFAULT_PAID_VIA;
-  const heads = incomeTypeOptions.map((o) => o.value).filter((v) => v !== "Contra");
+  const heads = demandHeadOptions.map((o) => o.value);
   const exact = heads.find((h) => headWords(h) === words);
   if (exact) return exact;
   const longer = words.length >= 6 ? heads.find((h) => headWords(h).startsWith(`${words} `)) : undefined;
@@ -918,6 +918,22 @@ export function isDuesReceipt(
 }
 
 /**
+ * The receipts and reversals the members' own ledgers have, by entry id.
+ * "Previous Year Member Dues" is among them only for a member who owed
+ * something on the first day (buildMemberStatement); otherwise accounts.ts
+ * says what such a receipt was for.
+ */
+export function entriesInLedgers(statements: Iterable<MemberStatement>): Set<string> {
+  const ids = new Set<string>();
+  for (const s of statements) {
+    s.rows.forEach((r) => {
+      if (r.kind === "payment" || r.kind === "reversal") ids.add(r.key);
+    });
+  }
+  return ids;
+}
+
+/**
  * Income entries are matched by memberId, so a seller's payments stay on the
  * seller's account even though the buyer now has the same flat. Older entries
  * only carry a name and are matched by name.
@@ -1392,6 +1408,8 @@ export function buildMemberStatement({
   const otherEntries: DuesTransaction[] = [];
   const charges: MemberCharge[] = [];
   const wholeBillDue = !!interest && isInterestOn(interest);
+  // Dues of last year this member starts with, or took over with the flat.
+  const owedBefore = openingDue > 0 || (!!transferIn?.carry && transferIn.amount > 0);
 
   if (transferIn) {
     const amount = transferIn.carry ? round2(transferIn.amount) : 0;
@@ -1448,7 +1466,7 @@ export function buildMemberStatement({
   transactions.forEach((t) => {
     const amount = Number(t.amount) || 0;
     if (isIncomeFromMember(t, member)) {
-      if (!isDuesReceipt(t, countedHeads)) {
+      if (!isDuesReceipt(t, countedHeads) && !(owedBefore && t.incomeType === PREVIOUS_DUES_HEAD)) {
         otherEntries.push(t);
         return;
       }

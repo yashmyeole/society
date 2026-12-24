@@ -61,8 +61,21 @@ const ENTRIES = [
 ];
 /** Asha owed 400 and has paid all; Bharat had paid 100 ahead and owes 900 now. */
 const STATEMENTS = new Map([
-  ["a", { openingDue: 400, closingDue: 0, dueAsOfToday: 0, rows: [{ kind: "demand", headId: "h1", debit: 25000, credit: 0, upcoming: false }] }],
-  ["b", { openingDue: -100, closingDue: 900, dueAsOfToday: 900, rows: [{ kind: "demand", headId: "h1", debit: 25000, credit: 0, upcoming: false }] }],
+  ["a", {
+    openingDue: 400, closingDue: 0, dueAsOfToday: 0,
+    rows: [
+      { kind: "demand", headId: "h1", debit: 25000, credit: 0, upcoming: false },
+      { key: "i1", kind: "payment", debit: 0, credit: 25400, upcoming: false },
+    ],
+  }],
+  ["b", {
+    openingDue: -100, closingDue: 900, dueAsOfToday: 900,
+    rows: [
+      { kind: "demand", headId: "h1", debit: 25000, credit: 0, upcoming: false },
+      { key: "i2", kind: "payment", debit: 0, credit: 4000, upcoming: false },
+      { key: "i3", kind: "payment", debit: 0, credit: 20000, upcoming: false },
+    ],
+  }],
 ]);
 const OPENING = {
   o1: { account: "shareCapital", amount: 1000 },
@@ -172,6 +185,7 @@ describe("income & expenditure", () => {
     assert.equal(ie.title, "Income & Expenditure A/c from 01/04/2025 to 31/03/2026");
     assert.deepEqual([ie.previous, ie.current], ["2024-2025", "2025-2026"]);
     const rows = (side) => side.rows.map((r) => [r.label, r.previous ?? null, r.amount ?? null]);
+    assert.equal(ie.inner, true, "a column for the members' working");
     assert.deepEqual(rows(ie.left), [
       ["To Repair & Maintenance", 15000, 20000],
       ["To Salary", 17000, 18000],
@@ -183,10 +197,16 @@ describe("income & expenditure", () => {
       ["To Provision", null, null],
       ["To Sinking fund", 1200, 1200],
     ]);
-    assert.deepEqual(rows(ie.right), [
-      ["By Maintenance", 30000, 50000],
-      ["By Bank Interest", 750, 800],
-      ["By Excess of expenditure over income", 5050, 9400],
+    // Received 49,400, last year's 400 in it: set right for what was owed and paid ahead at both ends.
+    assert.deepEqual(lines(ie.right), [
+      ["By Maintenance", 30000, null, null],
+      ["·Received from members", null, 49000, null],
+      ["·Previous year's dues received", null, 400, null],
+      ["·Add: Dues on 31/03/2026", null, 900, null],
+      ["·Add: Paid in advance last year", null, 100, null],
+      ["·Less: Dues on 31/03/2025", null, 400, 50000],
+      ["By Bank Interest", 750, null, 800],
+      ["By Excess of expenditure over income", 5050, null, 9400],
     ]);
     assert.deepEqual([ie.left.total, ie.left.previousTotal], [60200, 35800]);
     agrees(ie);
@@ -213,7 +233,7 @@ describe("income & expenditure", () => {
     }).accounts;
     const { ie } = yearOf({ previous: { label: "2024-2025", accounts: before } });
     assert.equal(ie.left.rows.find((r) => r.label === "To Salary").previous, 700, "from that year's books");
-    assert.deepEqual(ie.right.rows.map((r) => r.label), ["By Maintenance", "By Bank Interest", "By Scrap Sale", "By Excess of expenditure over income"]);
+    assert.deepEqual(ie.right.rows.filter((r) => !r.indent).map((r) => r.label), ["By Maintenance", "By Bank Interest", "By Scrap Sale", "By Excess of expenditure over income"]);
     assert.equal(ie.left.previousTotal, 700);
     agrees(ie);
   });
@@ -288,7 +308,9 @@ describe("balance sheet", () => {
       ["Land & building", 500000, null, 500000],
       ["Motor pump", 6000, 6000, null],
       ["·Less: Depreciation", null, 1800, 4200],
-      ["Members' dues", 400, null, 900],
+      ["Members' dues", 400, 400, null],
+      ["·Less: Received this year", null, 400, null],
+      ["·Add: This year's dues", null, 900, 900],
       ["Income & Expenditure A/c", null, null, null],
       ["·As per last balance sheet", 2200, 2200, null],
       ["·Add: Current year deficit", null, 9400, 11600],
@@ -381,7 +403,7 @@ describe("balance sheet", () => {
     agrees(only);
   });
 
-  it("lists what members owe by the charge it is for", () => {
+  it("takes what came in off last year's dues and adds this year's, by the charge they are for", () => {
     const demands = [...DEMANDS, { ...DEMANDS[0], id: "h2", name: "Shed contribution", frequency: "one-time", order: 1 }];
     const charge = (headId, debit) => ({ kind: "demand", headId, debit, credit: 0, upcoming: false });
     const paid = (credit) => ({ kind: "payment", debit: 0, credit, upcoming: false });
@@ -393,12 +415,16 @@ describe("balance sheet", () => {
     const { bs } = yearOf({ statements, demands });
     const at = bs.right.rows.findIndex((r) => r.label === "Members' dues");
     assert.deepEqual(lines(bs.right).slice(at, at + 4), [
-      ["Members' dues", 700, null, null],
-      ["·Earlier years", null, 300, null],
-      ["·Maintenance", null, 500, null],
-      ["·Shed contribution", null, 900, 1700],
+      ["Members' dues", 700, 700, null],
+      ["·Less: Received this year", null, 400, null],
+      ["·Add: Maintenance, this year", null, 500, null],
+      ["·Add: Shed contribution, this year", null, 900, 1700],
     ]);
     agrees(bs);
+    // Nothing was owed when the year began: only the charges.
+    const fresh = yearOf({ demands, statements: new Map([["b", { ...statements.get("b"), openingDue: 0, closingDue: 1000, dueAsOfToday: 1000 }]]) }).bs;
+    const from = fresh.right.rows.findIndex((r) => r.label === "Members' dues");
+    assert.deepEqual(lines(fresh.right).slice(from, from + 2), [["Members' dues", null, null, 1000], ["Income & Expenditure A/c", null, null, null]]);
     // One charge only: one line.
     const single = yearOf({ statements: new Map([["b", { openingDue: 0, closingDue: 900, dueAsOfToday: 900, rows: [charge("h1", 900)] }]]) }).bs;
     assert.deepEqual(lines(single.right).find(([label]) => label === "Members' dues"), ["Members' dues", null, null, 900]);

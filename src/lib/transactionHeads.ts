@@ -1,7 +1,15 @@
 /** Income and expense heads offered when recording transactions. */
 
+/** Money received for what last year's balance sheet shows as members' dues (previousDues.ts). */
+export const PREVIOUS_DUES_HEAD = "Previous Year Member Dues";
+/** Interest the bank paid into the bank account, or in cash. */
+export const FD_INTEREST_HEAD = "F.D. Interest Received";
+/** Interest left in the deposit when it was renewed: income, but no money comes in (fdRenewal.ts). */
+export const FD_RENEWAL_HEAD = "F.D. Interest on Renewal";
+
 export const incomeTypeOptions = [
   { value: "Member Contribution A/C", label: "Member Contribution A/C" },
+  { value: PREVIOUS_DUES_HEAD, label: PREVIOUS_DUES_HEAD },
   { value: "Bank Interest", label: "Bank Interest" },
   { value: "Transfer Fee", label: "Transfer Fee" },
   { value: "Entrance Fee", label: "Entrance Fee" },
@@ -10,6 +18,8 @@ export const incomeTypeOptions = [
   { value: "Dividend", label: "Dividend" },
   { value: "Tower Rent", label: "Tower Rent" },
   { value: "Other Income", label: "Other Income" },
+  { value: FD_INTEREST_HEAD, label: FD_INTEREST_HEAD },
+  { value: FD_RENEWAL_HEAD, label: FD_RENEWAL_HEAD },
   { value: "F.D.R. Interest", label: "F.D.R. Interest" },
   { value: "F.D. Closed", label: "F.D. Closed" },
   { value: "Scrap Sale", label: "Scrap Sale" },
@@ -20,6 +30,11 @@ export const incomeTypeOptions = [
   },
   { value: "Contra", label: "Contra" },
 ];
+
+/** Heads a member can be billed and pay under: not the ones that say where the money came from. */
+export const demandHeadOptions = incomeTypeOptions.filter(
+  (o) => !["Contra", PREVIOUS_DUES_HEAD, FD_INTEREST_HEAD, FD_RENEWAL_HEAD].includes(o.value),
+);
 
 export const expenseTypeOptions = [
   { value: "Repair & Maintenance", label: "Repair & Maintenance" },

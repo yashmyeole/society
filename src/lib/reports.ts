@@ -16,6 +16,7 @@ import {
   annualAmount,
   billDueDate,
   countedIncomeHeads,
+  entriesInLedgers,
   formatMemberLocation,
   getFinancialYearRange,
   isDuesReceipt,
@@ -691,10 +692,11 @@ export function buildDuesControl({
   });
 
   const counted = countedIncomeHeads(demands);
+  const inLedgers = entriesInLedgers(statements);
   const unallocated: DuesTransaction[] = [];
   let cashbookReceipts = 0;
   transactions.forEach((t) => {
-    if (t.date > asOf || t.type === "debit" || !isDuesReceipt(t, counted)) return;
+    if (t.date > asOf || t.type === "debit" || !(isDuesReceipt(t, counted) || inLedgers.has(t.id))) return;
     cashbookReceipts += Number(t.amount) || 0;
     if (!members.some((m) => isIncomeFromMember(t, m))) unallocated.push(t);
   });
