@@ -27,6 +27,7 @@ import {
   reserveAccount,
 } from "@/lib/accounts";
 import { neverWearsOut } from "@/lib/assetNames";
+import { BAD_DEBTS_FUND } from "@/lib/badDebts";
 import { type BankAccount, bankLedger, bankOpeningPath } from "@/lib/banks";
 import { expenseTypeOptions } from "@/lib/transactionHeads";
 
@@ -259,6 +260,7 @@ export const STANDARD_FUNDS: Array<{ name: string; kind: NonNullable<FundDef["ki
   { name: "Repairs and maintenance fund", kind: "repair" },
   { name: "Major repairs fund", kind: "other" },
   { name: "Education and training fund", kind: "other" },
+  { name: BAD_DEBTS_FUND, kind: "other" },
 ];
 
 const same = (a: string, b: string) => a.trim().toLowerCase().replace(/\s+/g, " ") === b.trim().toLowerCase().replace(/\s+/g, " ");

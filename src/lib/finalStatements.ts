@@ -37,6 +37,7 @@ import {
   bankOpenings,
   bankTotal,
 } from "@/lib/banks";
+import { BAD_DEBTS, isBadDebts } from "@/lib/badDebts";
 import { formatDate } from "@/lib/dateFormat";
 import { formatMoneyShort } from "@/lib/format";
 import {
@@ -138,8 +139,8 @@ const chargedAccounts = (accounts?: AccountsResult | null) =>
 
 /**
  * What members are charged comes first, then the heads in the order the
- * entry forms list them, then the society's own heads by name. Depreciation
- * and what is set aside for funds close the list.
+ * entry forms list them, then the society's own heads by name. Bad debts,
+ * depreciation and what is set aside for funds close the list.
  */
 function headRank(account: string, charged: Set<string>): number {
   const name = account.slice(4);
@@ -149,6 +150,7 @@ function headRank(account: string, charged: Set<string>): number {
   }
   if (name.startsWith(TRANSFER)) return 1000;
   if (account === DEPRECIATION) return 900;
+  if (isBadDebts(name)) return 850;
   return EXPENSE_ORDER.get(name.trim().toLowerCase()) ?? 500;
 }
 
@@ -759,8 +761,10 @@ export function lastYearHeads({ accounts, previous, year, demands, chart }: Stat
         ...(previous?.accounts.expenditure || []).map((l) => l.key),
         ...typed.expenditure.map((l) => l.key),
         ...expenseTypeOptions.map((o) => headAccount(chart, "expense", o.value, duesHeads)),
+        `exp:${BAD_DEBTS}`,
         DEPRECIATION,
-        ...Object.values(chart.funds || {}).map((f) => `exp:${TRANSFER}${f.name}`),
+        // What is added to the reserve for bad debts has the line above.
+        ...Object.values(chart.funds || {}).filter((f) => !isBadDebts(f.name)).map((f) => `exp:${TRANSFER}${f.name}`),
       ],
       "exp:",
     ),

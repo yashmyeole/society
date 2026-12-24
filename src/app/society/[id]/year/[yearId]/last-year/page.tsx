@@ -30,6 +30,7 @@ import {
 } from "@/lib/accounts";
 import { assetRegister, ratesChangedSince, ratesOf } from "@/lib/assets";
 import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
+import { isBadDebts } from "@/lib/badDebts";
 import { bankAccounts, bankAccountsOf, bankBalances, bankLedger, bankOpeningPath, bankOpenings, openingsFromLastYear } from "@/lib/banks";
 import { cashBalances } from "@/lib/cash";
 import { formatDate } from "@/lib/dateFormat";
@@ -604,7 +605,7 @@ export default function LastYearPage() {
   /** Heads an amount outstanding or paid in advance can be for. */
   const heads = lastYearHeads(statementsInput);
   const accrualHeads = {
-    expenditure: heads.expenditure.filter((h) => h !== "Depreciation" && !h.startsWith("Transfer to ")),
+    expenditure: heads.expenditure.filter((h) => h !== "Depreciation" && !h.startsWith("Transfer to ") && !isBadDebts(h)),
     income: heads.income,
   };
   const authorised = Number(chart.capital?.shares) > 0 && Number(chart.capital?.shareValue) > 0 ? chart.capital : null;
@@ -1154,7 +1155,10 @@ export default function LastYearPage() {
             {canEditSociety && (
               <div className="flex flex-wrap gap-2">
                 {STANDARD_FUNDS.filter(
-                  (s) => !Object.values(chart.funds || {}).some((f) => f.name.toLowerCase() === s.name.toLowerCase()),
+                  (s) =>
+                    !Object.values(chart.funds || {}).some(
+                      (f) => f.name.toLowerCase() === s.name.toLowerCase() || (isBadDebts(s.name) && isBadDebts(f.name)),
+                    ),
                 ).map((s) => (
                   <button
                     key={s.name}

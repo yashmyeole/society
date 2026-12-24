@@ -29,6 +29,7 @@ import {
   openingsFromLastYear,
 } from "@/lib/banks";
 import { neverWearsOut } from "@/lib/assetNames";
+import { isBadDebts } from "@/lib/badDebts";
 import { expenseTypeOptions, incomeTypeOptions } from "@/lib/transactionHeads";
 import {
   ADVANCE_REFUND_EXPENSE_TYPE,
@@ -421,7 +422,8 @@ export function unpaidOfLastYear<T extends AccountsTransaction>({
     if (!o.account || !(amount > 0)) return;
     const forHead = staysUntilPaid(chart, o) ? (o.head as string) : null;
     const custom = o.account.startsWith("custom:") ? chart?.custom?.[o.account.slice(7)] : undefined;
-    const own = custom?.side === "liability" && customGroup(custom) === "Current liabilities";
+    // A reserve for bad debts can stand there too, but nobody is paid for it.
+    const own = custom?.side === "liability" && customGroup(custom) === "Current liabilities" && !isBadDebts(custom.name);
     if (!forHead && !own && !(o.account === "payables" && !o.head)) return;
     const key = own ? o.account : `payables|${forHead || ""}`;
     const head = own ? custom.name.trim() : forHead ? forHead.slice(4) : OTHER_UNPAID;

@@ -342,7 +342,7 @@ export function LastYearSheetDialog({
             {nameInput}
             <p className="text-xs text-slate-500">
               When it is paid, choose this name as the expense head in “Add expense”: it is then not counted as this
-              year&apos;s expense. Money kept aside for repairs still to come goes under Other funds.
+              year&apos;s expense. Money kept aside, for repairs still to come or for bad debts, goes under Other funds.
             </p>
           </>
         )}

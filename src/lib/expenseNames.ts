@@ -5,6 +5,7 @@
  * year's figure; under another head it would make a line of its own.
  */
 import { type AccountsResult, type ChartConfig, type UnpaidItem, chartOfYear, headAccount } from "@/lib/accounts";
+import { isBadDebts } from "@/lib/badDebts";
 import type { DuesMember } from "@/lib/memberDues";
 import { isProvisionName, paidUnder, usualPlace } from "@/lib/provisions";
 import { expenseTypeOptions } from "@/lib/transactionHeads";
@@ -16,7 +17,7 @@ const same = (a: string, b: string) => tidy(a).toLowerCase() === tidy(b).toLower
 const isUsual = (name: string) => expenseTypeOptions.some((o) => same(o.value, name) || same(o.label, name));
 
 /** Lines of the account that nobody is paid for. */
-const NOT_PAID = /^(depreciation|excess of|surplus)\b/i;
+const isNotPaid = (name: string) => /^(depreciation|excess of|surplus)\b/i.test(name.trim()) || isBadDebts(name);
 
 /**
  * Last year's own names, in the order of its account, then those this year's
@@ -40,7 +41,7 @@ export function ownExpenseNames({
   };
   lastYear
     .map((l) => l.label)
-    .filter((name) => !isProvisionName(name) && !NOT_PAID.test(name.trim()) && headAccount(chart, "expense", name, []) === `exp:${name}`)
+    .filter((name) => !isProvisionName(name) && !isNotPaid(name) && headAccount(chart, "expense", name, []) === `exp:${name}`)
     .forEach(add);
   used.forEach(add);
   return names;

@@ -4,6 +4,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { accountInfo, buildAccounts, closingAsOpening, headKey, unpaidOfLastYear } from "../../src/lib/accounts.ts";
+import { BAD_DEBTS, BAD_DEBTS_FUND } from "../../src/lib/badDebts.ts";
 import { buildFinalStatements, lastYearExpenditure } from "../../src/lib/finalStatements.ts";
 import {
   alreadyThisYear,
@@ -19,6 +20,7 @@ import {
 const at = (d, m, y) => new Date(y, m - 1, d).getTime();
 const AUDIT = "Audit Fee & A/C Fee";
 const TO_AUDIT = `payables|exp:${AUDIT}`;
+const NEW_RESERVE = `new:${BAD_DEBTS_FUND}`;
 const CHART = {
   funds: { sf: { name: "Sinking fund", kind: "sinking" } },
   custom: { tank: { name: "Water tanker bill", side: "liability", group: "Current liabilities" }, loan: { name: "Loan", side: "liability" } },
@@ -74,15 +76,17 @@ describe("the form of this year's provisions", () => {
       ["Provision Audit Fee", 610, 0, TO_AUDIT],
       ["Provision Education", 70, 0, "payables|exp:Education Fund"],
       ["Provision Sinking Fund", 2200, 0, "fund:sf"],
+      [BAD_DEBTS, 0, 0, NEW_RESERVE],
     ]);
   });
 
-  it("offers the audit fee, education fund and sinking fund when last year had none", () => {
+  it("offers the audit fee, education fund, sinking fund and bad debts when last year had none", () => {
     const rows = rowsOf(books({ figures: null }), {}, {});
     assert.deepEqual(rows.map((r) => [r.name, r.place]), [
       [AUDIT, TO_AUDIT],
       ["Education Fund", "payables|exp:Education Fund"],
       ["Transfer to Sinking fund", "new:Sinking fund"],
+      [BAD_DEBTS, NEW_RESERVE],
     ]);
   });
 
@@ -99,6 +103,7 @@ describe("the form of this year's provisions", () => {
       ["b", "Transfer to Sinking fund", 40, "fund:sf"],
       ["", AUDIT, 0, TO_AUDIT],
       ["", "Education Fund", 0, "payables|exp:Education Fund"],
+      ["", BAD_DEBTS, 0, NEW_RESERVE],
     ]);
   });
 
@@ -247,7 +252,7 @@ describe("so that nothing counts twice", () => {
     assert.equal(alreadyThisYear(row, b.accounts, CHART), 250, "without last year's part");
     const chart = { ...CHART, heads: { [headKey("income", "Other Income")]: "fund:sf" } };
     const received = books({ chart, transactions: [{ id: "r", date: at(1, 6, 2020), amount: 500, incomeType: "Other Income", transactionType: "income", type: "credit", paymentMethod: "bank" }] });
-    assert.equal(alreadyThisYear(rowsOf(received, {}, chart).at(-1), received.accounts, chart), 500);
+    assert.equal(alreadyThisYear(rowsOf(received, {}, chart).find((r) => /sinking/i.test(r.name)), received.accounts, chart), 500);
   });
 
   it("asks for last year's provisions until this year has them", () => {

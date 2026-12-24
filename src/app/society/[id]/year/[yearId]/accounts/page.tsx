@@ -569,7 +569,7 @@ export default function FinalAccountsPage() {
           )}
           {canEdit && (
             <p className="no-print mt-1 text-sm text-slate-600">
-              This year&apos;s provisions (audit fee, education fund, sinking fund …) are entered in Adjustments.{" "}
+              This year&apos;s provisions (audit fee, education fund, sinking fund, bad debts …) are entered in Adjustments.{" "}
               <Link href={`${base}/adjustments?add=provisions`} className="link">
                 Add or change them
               </Link>

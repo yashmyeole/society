@@ -19,6 +19,7 @@ import {
   headAccount,
 } from "@/lib/accounts";
 import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
+import { BAD_DEBTS, BAD_DEBTS_WRITTEN_OFF, isBadDebts } from "@/lib/badDebts";
 import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
 import { lastYearExpenditure, yearLabelBefore } from "@/lib/finalStatements";
 import { formatMoney } from "@/lib/format";
@@ -67,6 +68,10 @@ interface PresetFields {
 const dr = (account: string, amount: number): JournalLine => ({ account, debit: amount, credit: 0 });
 const cr = (account: string, amount: number): JournalLine => ({ account, debit: 0, credit: amount });
 const nameOf = (account: string, chart: ChartConfig) => accountInfo(account, chart).name;
+
+/** The expense a contribution to a fund is booked under: bad debts have a line of their own. */
+const setAsideFor = (fund: string, chart: ChartConfig) =>
+  isBadDebts(nameOf(fund, chart)) ? `exp:${BAD_DEBTS}` : `exp:Transfer to ${nameOf(fund, chart)}`;
 
 const PRESETS: Preset[] = [
   {
@@ -140,7 +145,7 @@ const PRESETS: Preset[] = [
     title: "Transfer to a fund",
     hint: "Set aside part of the year's surplus, as decided in the general body meeting.",
     needs: ["fund"],
-    lines: (f, c) => [dr(`exp:Transfer to ${nameOf(f.fund, c)}`, f.amount), cr(f.fund, f.amount)],
+    lines: (f, c) => [dr(setAsideFor(f.fund, c), f.amount), cr(f.fund, f.amount)],
     narration: (f, c) => `Transfer to ${nameOf(f.fund, c)}`,
   },
   {
@@ -436,9 +441,11 @@ export default function AdjustmentsPage() {
     </select>
   );
 
+  // Only here: with the auditor's own debit and credit lines.
+  const freeExpenses = [...expenseHeads, `exp:${BAD_DEBTS_WRITTEN_OFF}`];
   const allAccounts = [
     ...incomeHeads,
-    ...expenseHeads,
+    ...freeExpenses,
     ...bsChoices.map((c) => c.id),
   ];
   const preview = form ? formLines(form) : [];
@@ -447,7 +454,7 @@ export default function AdjustmentsPage() {
     <div className="page">
       <PageHeader
         title="Adjustments"
-        description="Year-end entries that aren't receipts or payments: provisions and bills not yet paid, income earned but not received, depreciation, interest added to FDs, transfers to funds. They go into the final accounts only."
+        description="Year-end entries that aren't receipts or payments: provisions, bills not yet paid, bad and doubtful debts, income earned but not received, depreciation, interest added to FDs, transfers to funds. They go into the final accounts only."
         actions={
           canEdit && (
             <>
@@ -466,7 +473,7 @@ export default function AdjustmentsPage() {
           <EmptyState
             icon="file"
             title="No adjustments"
-            description="Add them when closing the year, as the auditor advises. For the audit fee, education fund and sinking fund, press “Add provisions”."
+            description="Add them when closing the year, as the auditor advises. For the audit fee, education fund, sinking fund and bad debts, press “Add provisions”."
           />
         ) : (
           <ul className="divide-y divide-slate-100">
@@ -645,7 +652,7 @@ export default function AdjustmentsPage() {
                             ))}
                           </optgroup>
                           <optgroup label="Expenditure">
-                            {expenseHeads.map((h) => (
+                            {freeExpenses.map((h) => (
                               <option key={h} value={h}>
                                 {nameOf(h, chart)}
                               </option>

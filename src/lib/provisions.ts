@@ -23,6 +23,7 @@ import {
   isOwnReserveFund,
 } from "@/lib/accounts";
 import { DEPRECIATION } from "@/lib/assets";
+import { BAD_DEBTS, BAD_DEBTS_FUND, isBadDebtProvision, isBadDebts } from "@/lib/badDebts";
 import { STANDARD_FUNDS } from "@/lib/lastYearSheet";
 import { expenseTypeOptions } from "@/lib/transactionHeads";
 
@@ -51,9 +52,12 @@ export type Place = string;
 const TO_PAY = "payables|";
 const NEW_FUND = "new:";
 export const toPayUnder = (head: string): Place => `${TO_PAY}exp:${tidy(head)}`;
-/** The expense head its payment is entered under; "" for a fund. */
-export const paidUnder = (place: Place, chart?: ChartConfig): string =>
-  place.startsWith(TO_PAY) ? place.slice(TO_PAY.length + 4) : place.startsWith("custom:") ? accountInfo(place, chart).name : "";
+/** The expense head its payment is entered under; "" for a fund, and for a reserve for bad debts of the society's own. */
+export const paidUnder = (place: Place, chart?: ChartConfig): string => {
+  if (place.startsWith(TO_PAY)) return place.slice(TO_PAY.length + 4);
+  const name = place.startsWith("custom:") ? accountInfo(place, chart).name : "";
+  return isBadDebts(name) ? "" : name;
+};
 
 export interface ProvisionRow {
   /** The adjustment that holds it; "" when it isn't entered. */
@@ -73,7 +77,8 @@ const plain = (name: string) =>
     .replace(/^(provision|prov\.?|outstanding|unpaid)(\s+(for|of))?[\s:–-]+/i, "")
     .replace(/[\s(–-]+(provision|prov\.?|payable|outstanding|unpaid)\)?$/i, "");
 /** As it is shown: "Transfer to Sinking fund" is the sinking fund's provision. */
-export const provisionLabel = (name: string) => (name.startsWith(TRANSFER) ? name.slice(TRANSFER.length) : name);
+export const provisionLabel = (name: string) =>
+  name === BAD_DEBTS ? "Bad and doubtful debts" : name.startsWith(TRANSFER) ? name.slice(TRANSFER.length) : name;
 
 /** Heads that have a place of their own in the balance sheet, or a page of their own. */
 const NOT_EXPENSES = ["Contra", "Fixed Deposit", "Advance Return", "Electric Deposit", "TDS Paid"];
@@ -83,13 +88,13 @@ export const provisionHeads = (chart: ChartConfig): string[] =>
     .map((o) => o.value)
     .filter((name) => !NOT_EXPENSES.includes(name) && headAccount(chart, "expense", name, []) === `exp:${name}`);
 
-/** The society's own items under "Outstanding liabilities & provision". */
+/** The society's own items under "Outstanding liabilities & provision", and a reserve for bad debts under another heading. */
 const ownItems = (chart: ChartConfig): string[] =>
   Object.keys(chart.custom || {})
     .map((id) => `custom:${id}`)
     .filter((account) => {
       const info = accountInfo(account, chart);
-      return info.type === "liability" && info.group === "Current liabilities";
+      return info.type === "liability" && (info.group === "Current liabilities" || isBadDebts(info.name));
     });
 
 const fundLike = (chart: ChartConfig, test: (name: string, kind?: string) => boolean): Place | undefined => {
@@ -104,6 +109,9 @@ export function usualPlace(name: string, chart: ChartConfig, opening?: Record<st
   const what = plain(name);
   const fund = fundLike(chart, (n) => same(n, what));
   if (fund) return fund;
+  if (isBadDebtProvision(what)) {
+    return fundLike(chart, isBadDebts) || ownItems(chart).find((account) => isBadDebts(accountInfo(account, chart).name)) || `${NEW_FUND}${BAD_DEBTS_FUND}`;
+  }
   if (/sinking/i.test(what)) return fundLike(chart, (n, kind) => kind === "sinking" || /sinking/i.test(n)) || `${NEW_FUND}${STANDARD_FUNDS[0].name}`;
   if (/reserve fund/i.test(what)) return fundLike(chart, (n) => isOwnReserveFund({ name: n })) || "reserveFund";
   if (/repair.*fund|fund.*repair/i.test(what)) {
@@ -134,7 +142,10 @@ export interface PlaceGroup {
 
 /** Everywhere a provision can stand. `now` is where it stands. */
 export function provisionPlaces(name: string, chart: ChartConfig, usual: Place, now: Place): PlaceGroup[] {
-  const toPay = Array.from(new Set([usual, now, ...(name.trim() ? [toPayUnder(name)] : [])])).filter((p) => p.startsWith(TO_PAY));
+  // Nobody is paid for a bad debt; every other provision has nothing to do with its reserve.
+  const badDebt = isBadDebtProvision(name);
+  const toPay = Array.from(new Set([usual, now, ...(name.trim() && !badDebt ? [toPayUnder(name)] : [])])).filter((p) => p.startsWith(TO_PAY));
+  const own = ownItems(chart).map((place) => ({ place, name: accountInfo(place, chart).name, reserve: isBadDebts(accountInfo(place, chart).name) }));
   const funds = Object.entries(chart.funds || {});
   const hasReserve = funds.some(([, f]) => isOwnReserveFund(f));
   return [
@@ -142,7 +153,7 @@ export function provisionPlaces(name: string, chart: ChartConfig, usual: Place, 
       title: "Still to be paid: Outstanding liabilities & provision",
       places: [
         ...toPay.map((place) => ({ place, label: `To be paid as “${paidUnder(place)}”` })),
-        ...ownItems(chart).map((place) => ({ place, label: `To be paid as “${accountInfo(place, chart).name}”` })),
+        ...own.filter((o) => !o.reserve && (!badDebt || o.place === now)).map((o) => ({ place: o.place, label: `To be paid as “${o.name}”` })),
       ],
     },
     {
@@ -150,13 +161,15 @@ export function provisionPlaces(name: string, chart: ChartConfig, usual: Place, 
       places: [
         ...funds.map(([id, f]) => ({ place: `fund:${id}`, label: f.name })),
         ...(hasReserve ? [] : [{ place: "reserveFund", label: accountInfo("reserveFund", chart).name }]),
-        ...STANDARD_FUNDS.filter((s) => !funds.some(([, f]) => same(f.name, s.name) || (f.kind === s.kind && s.kind !== "other"))).map((s) => ({
-          place: `${NEW_FUND}${s.name}`,
-          label: `${s.name} (new)`,
-        })),
+        ...own.filter((o) => o.reserve && (badDebt || o.place === now)).map((o) => ({ place: o.place, label: o.name })),
+        ...STANDARD_FUNDS.filter((s) =>
+          s.name === BAD_DEBTS_FUND
+            ? badDebt && !funds.some(([, f]) => isBadDebts(f.name))
+            : !funds.some(([, f]) => same(f.name, s.name) || (f.kind === s.kind && s.kind !== "other")),
+        ).map((s) => ({ place: `${NEW_FUND}${s.name}`, label: `${s.name} (new)` })),
       ],
     },
-  ];
+  ].filter((group) => group.places.length);
 }
 
 /** An adjustment read as a provision: one expense against what is owed or a fund. null when it is something else. */
@@ -177,14 +190,14 @@ export function provisionOf(journal: StoredJournal | null | undefined, chart: Ch
 
 const WAS_PROVISION = /\bprov(ision)?\b|^transfer to /i;
 /** Last year's lines that were provisions by their name. */
-export const isProvisionName = (name: string) => WAS_PROVISION.test(name);
+export const isProvisionName = (name: string) => WAS_PROVISION.test(name) || isBadDebtProvision(name);
 /** … and those that usually are one: nobody has billed them yet when the year ends. */
 const USUALLY = /audit|education|sinking/i;
 
 /**
  * The lines of the form: last year's provisions with this year's amount, the
- * others entered this year, then the audit fee, education fund and sinking
- * fund when they are not among them.
+ * others entered this year, then the audit fee, education fund, sinking fund
+ * and bad debts when they are not among them.
  */
 export function provisionRows({
   chart,
@@ -219,7 +232,16 @@ export function provisionRows({
     const place = usualPlace("Sinking fund", chart);
     rows.push(empty(`${TRANSFER}${place.startsWith(NEW_FUND) ? place.slice(NEW_FUND.length) : accountInfo(place, chart).name}`));
   }
+  if (!rows.some((r) => isBadDebtProvision(r.name))) rows.push(empty(BAD_DEBTS));
   return rows;
+}
+
+/** What a fund holds without this provision: a reserve for bad debts is only made up to what is needed. */
+export function keptAlready(row: ProvisionRow, accounts: AccountsResult): number {
+  const moved = accounts.postings
+    .filter((p) => !row.id || p.ref !== row.id)
+    .reduce((total, p) => total + p.lines.reduce((x, l) => (l.account === row.place ? x + l.amount : x), 0), 0);
+  return round2(-((accounts.balances.get(row.place)?.opening || 0) + moved));
 }
 
 /**
@@ -246,6 +268,8 @@ export function missingProvisions(input: Parameters<typeof provisionRows>[0], ac
       !row.id &&
       row.lastYear > 0 &&
       isProvisionName(row.name) &&
+      // The reserve for bad debts goes on from year to year: it may well be enough.
+      !(isBadDebtProvision(row.name) && keptAlready(row, accounts) > 0.004) &&
       // Entered under another name than last year's.
       !rows.some((other) => other.id && !other.lastYear && other.place === row.place) &&
       !accounts.expenditure.some((l) => same(l.label, row.name)) &&

@@ -2833,7 +2833,7 @@ export default function TransactionsPage() {
               options={expenseHeadOptions()}
               placeholder="Select expense head"
               searchPlaceholder="Search expense heads..."
-              emptyText="No expense heads found"
+              emptyText="Not in the list. Bad debts and other provisions are entered in Adjustments."
             />
           </Field>
 
@@ -3274,7 +3274,7 @@ export default function TransactionsPage() {
                 options={expenseHeadOptions(true)}
                 placeholder="Select expense head"
                 searchPlaceholder="Search expense heads..."
-                emptyText="No expense heads found"
+                emptyText="Not in the list. Bad debts and other provisions are entered in Adjustments."
               />
             </Field>
           )}

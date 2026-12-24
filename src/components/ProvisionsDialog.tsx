@@ -6,11 +6,13 @@ import { Modal } from "@/components/Modal";
 import { Alert } from "@/components/ui";
 import { type AccountsResult, type ChartConfig, type Journal, type OpeningBalanceItem, accountInfo } from "@/lib/accounts";
 import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
+import { isBadDebtProvision } from "@/lib/badDebts";
 import { formatDate } from "@/lib/dateFormat";
 import { formatMoney } from "@/lib/format";
 import {
   type ProvisionRow,
   alreadyThisYear,
+  keptAlready,
   paidUnder,
   provisionHeads,
   provisionLabel,
@@ -172,13 +174,27 @@ export function ProvisionsDialog({
     );
   };
 
+  /** Bad debts: what to go by. How much is doubtful is for the committee and the auditor to say. */
+  const doubtful = (row: Row) => {
+    if (!isBadDebtProvision(row.name)) return null;
+    const { dues } = accounts.members;
+    const kept = row.place && !paidUnder(row.place, chart) ? keptAlready(row, accounts) : 0;
+    return (
+      <p className="text-xs text-slate-500">
+        Money owed to the society that may never come.
+        {dues > 0.004 && ` Members owe ${formatMoney(dues)} on ${formatDate(accounts.asOf)}.`}
+        {kept > 0.004 && ` ${formatMoney(kept)} is kept for it already: enter only what is needed above that.`}
+      </p>
+    );
+  };
+
   return (
     <Modal
       isOpen
       onClose={close}
       size="lg"
       title={`Provisions for ${label}`}
-      description={`What ${label} has to bear but hasn't paid by ${formatDate(date)}, and what it sets aside for a fund. Leave a line empty if there is none.`}
+      description={`What ${label} has to bear but hasn't paid by ${formatDate(date)}, and what it sets aside for a fund or for bad debts. Leave a line empty if there is none.`}
     >
       <form onSubmit={save} className="space-y-4">
         <div>
@@ -250,6 +266,7 @@ export function ProvisionsDialog({
                     onChange={(e) => change(row.key, { text: e.target.value })}
                   />
                 </div>
+                {doubtful(row)}
                 {already(row)}
                 {placeOf(row)}
               </li>
