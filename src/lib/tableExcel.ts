@@ -7,6 +7,8 @@ export interface ExcelColumn {
   width?: number;
   /** Amount column: number format with 2 decimals, right aligned. */
   money?: boolean;
+  /** Kept on one line in print, like a flat number. */
+  nowrap?: boolean;
 }
 
 export type ExcelCell = string | number | null;

@@ -152,7 +152,7 @@ export function addMemberStatementSheet(
     "Receipt No",
     "Particulars",
     "Demand (₹)",
-    "Paid (₹)",
+    statement.writtenOff > 0 ? "Paid / written off (₹)" : "Paid (₹)",
     "Balance (₹)",
     "Status",
   ]);
@@ -209,6 +209,7 @@ export function addMemberStatementSheet(
     [charged.length > 1 ? "Total demand" : "Demand", statement.demandTotal],
     ["Paid (net of reversals/refunds)", statement.netPaid],
   );
+  if (statement.writtenOff > 0) summary.push(["Dues written off", statement.writtenOff]);
   if (statement.transferNet !== 0) {
     summary.push([
       "Balance moved on flat transfer",
@@ -277,10 +278,11 @@ export function addDuesSummarySheet(
   const showHeads = heads.length > 1;
   const headCols = showHeads ? heads.length : 0;
   // Column numbers (1-based)
+  const writtenOff = statements.reduce((sum, st) => sum + st.writtenOff, 0);
   const demandCol = 6 + headCols;
   const paidCol = demandCol + 1;
-  const closingCol = demandCol + 2;
-  const lastCol = demandCol + 3;
+  const closingCol = paidCol + (writtenOff ? 2 : 1);
+  const lastCol = closingCol + 1;
 
   sheet.columns = [
     { width: 12 },
@@ -291,6 +293,7 @@ export function addDuesSummarySheet(
     ...Array.from({ length: headCols }, () => ({ width: 14 })),
     { width: 14 },
     { width: 14 },
+    ...(writtenOff ? [{ width: 14 }] : []),
     { width: 14 },
     { width: 20 },
   ];
@@ -308,11 +311,12 @@ export function addDuesSummarySheet(
     ...(showHeads ? heads.map((h) => `${h.name} (₹)`) : []),
     showHeads ? "Total Demand (₹)" : "Demand (₹)",
     "Paid (₹)",
+    ...(writtenOff ? ["Written off (₹)"] : []),
     "Closing (₹)",
     "Status",
   ]);
 
-  const moneyCols = [4, ...Array.from({ length: headCols }, (_, i) => 6 + i), demandCol, paidCol, closingCol];
+  const moneyCols = [4, ...Array.from({ length: headCols }, (_, i) => 6 + i), demandCol, paidCol, ...(writtenOff ? [paidCol + 1] : []), closingCol];
   const headTotals = heads.map(() => 0);
   let demand = 0;
   let paid = 0;
@@ -337,6 +341,7 @@ export function addDuesSummarySheet(
       ...(showHeads ? perHead : []),
       s.demandTotal,
       s.netPaid,
+      ...(writtenOff ? [s.writtenOff || ""] : []),
       Math.abs(s.closingDue),
       balanceStatusLabel(s.closingDue, s.closingPaidUpTo),
     ]);
@@ -354,6 +359,7 @@ export function addDuesSummarySheet(
     ...(showHeads ? headTotals : []),
     demand,
     paid,
+    ...(writtenOff ? [writtenOff] : []),
   ]);
   setMoneyFormat(totalRow, moneyCols.slice(1, -1));
   styleTotalRow(totalRow);
@@ -407,7 +413,7 @@ export function addFlatStatementSheet(
     "Receipt No",
     "Particulars",
     "Demand (₹)",
-    "Paid (₹)",
+    flat.writtenOff > 0 ? "Paid / written off (₹)" : "Paid (₹)",
     "Balance (₹)",
     "Status",
   ]);
@@ -554,10 +560,11 @@ export function addFlatSummarySheet(
   }));
   const showHeads = heads.length > 1;
   const headCols = showHeads ? heads.length : 0;
+  const writtenOff = flats.reduce((sum, f) => sum + f.writtenOff, 0);
   const demandCol = 5 + headCols;
   const paidCol = demandCol + 1;
-  const closingCol = demandCol + 2;
-  const lastCol = demandCol + 4;
+  const closingCol = paidCol + (writtenOff ? 2 : 1);
+  const lastCol = closingCol + 2;
 
   sheet.columns = [
     { width: 12 },
@@ -567,6 +574,7 @@ export function addFlatSummarySheet(
     ...Array.from({ length: headCols }, () => ({ width: 14 })),
     { width: 14 },
     { width: 14 },
+    ...(writtenOff ? [{ width: 14 }] : []),
     { width: 14 },
     { width: 20 },
     { width: 44 },
@@ -584,6 +592,7 @@ export function addFlatSummarySheet(
     ...(showHeads ? heads.map((h) => `${h.name} (₹)`) : []),
     showHeads ? "Total Demand (₹)" : "Demand (₹)",
     "Paid (₹)",
+    ...(writtenOff ? ["Written off (₹)"] : []),
     "Closing (₹)",
     "Status",
     "Owner balances",
@@ -594,6 +603,7 @@ export function addFlatSummarySheet(
     ...Array.from({ length: headCols }, (_, i) => 5 + i),
     demandCol,
     paidCol,
+    ...(writtenOff ? [paidCol + 1] : []),
     closingCol,
   ];
   const headTotals = heads.map(() => 0);
@@ -631,6 +641,7 @@ export function addFlatSummarySheet(
       ...(showHeads ? perHead : []),
       f.demandTotal,
       f.netPaid,
+      ...(writtenOff ? [f.writtenOff || ""] : []),
       Math.abs(f.closingDue),
       balanceStatusLabel(f.closingDue, f.closingPaidUpTo),
       ownerBalances,
@@ -649,6 +660,7 @@ export function addFlatSummarySheet(
     ...(showHeads ? headTotals : []),
     demand,
     paid,
+    ...(writtenOff ? [writtenOff] : []),
   ]);
   setMoneyFormat(totalRow, moneyCols.slice(1, -1));
   styleTotalRow(totalRow);

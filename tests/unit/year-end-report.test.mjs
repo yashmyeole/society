@@ -256,9 +256,9 @@ describe("members' dues", () => {
 
   it("gives each member one line that adds up, and totals that are the balance sheet's", () => {
     assert.deepEqual(memberDuesLines(shown, true), [
-      { flat: "A - 2", name: "Asha Demo", opening: 0, charged: 13200, received: 13200, moved: 0, closing: 0 },
-      { flat: "A - 10", name: "Bharat Demo", opening: 300, charged: 13200, received: 1500, moved: 0, closing: 12000 },
-      { flat: "B - 1", name: "Chitra Demo", opening: -200, charged: 13200, received: 14000, moved: 0, closing: -1000 },
+      { flat: "A - 2", name: "Asha Demo", opening: 0, charged: 13200, received: 13200, writtenOff: 0, moved: 0, closing: 0 },
+      { flat: "A - 10", name: "Bharat Demo", opening: 300, charged: 13200, received: 1500, writtenOff: 0, moved: 0, closing: 12000 },
+      { flat: "B - 1", name: "Chitra Demo", opening: -200, charged: 13200, received: 14000, writtenOff: 0, moved: 0, closing: -1000 },
     ]);
     memberDuesLines(shown, true).forEach((l) => assert.equal(l.opening + l.charged - l.received + l.moved, l.closing, l.name));
 

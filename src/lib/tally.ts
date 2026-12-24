@@ -198,12 +198,14 @@ export function buildTallyBooks(input: {
       });
       return;
     }
-    // Adjustments and last year's accruals turning around.
+    // Dues written off, adjustments and last year's accruals turning around.
     vouchers.push({
       type: "Journal",
       date: p.date,
       narration: p.narration,
       lines: p.lines.map((l) => {
+        const ledger = p.memberId ? memberLedgers.get(p.memberId) : null;
+        if (l.account === "members" && ledger) return { ledger: ledger.name, amount: r2(l.amount) };
         if (l.account === "members") {
           journalMembers++;
           return { ledger: unlinkedLedger().name, amount: r2(l.amount) };

@@ -39,6 +39,7 @@ import {
   type DuesTransaction,
   type MemberStatement,
   countedIncomeHeads,
+  formatMemberLocation,
   isDuesReceipt,
 } from "@/lib/memberDues";
 
@@ -494,7 +495,7 @@ export interface PostingLine {
   head?: string;
 }
 
-export type PostingSource = "entry" | "charge" | "opening-reversal" | "journal";
+export type PostingSource = "entry" | "charge" | "opening-reversal" | "journal" | "write-off";
 
 export interface Posting {
   date: number;
@@ -503,6 +504,8 @@ export interface Posting {
   narration: string;
   /** Entries: the income or expense head they were recorded under. */
   head?: string;
+  /** Write-offs: whose dues. */
+  memberId?: string;
   lines: PostingLine[];
 }
 
@@ -724,6 +727,22 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
     });
   });
 
+  // Members' dues written off, as in their own ledgers: neither cash nor bank -------
+  input.statements.forEach((st, memberId) => {
+    st.rows.forEach((r) => {
+      if (r.kind !== "write-off" || !r.writeOff || r.date === null) return;
+      if (!yearOver && r.upcoming) return;
+      postings.push({
+        date: r.date,
+        source: "write-off",
+        ref: r.writeOff.id,
+        memberId,
+        narration: `Dues written off – ${[formatMemberLocation(st.member), st.member.name].filter(Boolean).join(" ")}`,
+        lines: [...r.writeOff.lines.map((l) => ({ account: l.account, amount: round2(Number(l.amount)) })), { account: "members", amount: -r.credit }],
+      });
+    });
+  });
+
   // Adjustments ----------------------------------------------------------------------
   Object.entries(input.journals || {}).forEach(([id, j]) => {
     const lines: PostingLine[] = [];
@@ -942,6 +961,13 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
           : isBankLedger(account) && banks.length > 1
             ? `${r.info.name} comes to ${formatSigned(r.closing)}. Its opening balance may be missing (Cash & bank), or an entry may be in the wrong bank account.`
             : `${r.info.name} comes to ${formatSigned(r.closing)}. An opening balance is probably missing (Last year's figures).`,
+    });
+  });
+  funds.forEach((f) => {
+    if (!isBadDebts(f.name) || f.closing > -0.005) return;
+    checks.push({
+      tone: "warning",
+      text: `${formatSigned(-f.closing)} more was taken out of “${f.name}” than it holds. Enter that amount as a provision for bad and doubtful debts in Adjustments, or undo the write-off in the member's ledger and enter it again.`,
     });
   });
   // A head that comes to less than nothing: usually last year's outstanding

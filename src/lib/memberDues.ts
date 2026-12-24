@@ -15,7 +15,8 @@
  *
  * Storage (Firebase Realtime Database):
  *   financialYears/{yearId}/demands/{headId}      -> DemandHead (without id)
- *   financialYears/{yearId}/memberDues/{memberId} -> { openingDue }
+ *   financialYears/{yearId}/memberDues/{memberId} -> { openingDue,
+ *     writeOffs/{id} -> WriteOffRecord }
  *   members/{memberId}.joinDate / exitDate / previousMemberId /
  *     nextMemberId / transferBalance              -> flat transfers
  *
@@ -34,6 +35,7 @@
  *   owed TO the member) -> opening balance fallback.
  */
 
+import { formatDate } from "./dateFormat";
 import { formatMoney } from "./format";
 import { incomeTypeOptions } from "./transactionHeads";
 
@@ -78,7 +80,27 @@ export interface MemberDuesRecord {
   monthlyCharge?: number | null;
   /** Part of a positive openingDue that is unpaid interest (never earns interest). */
   openingInterest?: number | null;
+  /** Dues given up for good during the year (see writeOffs.ts). */
+  writeOffs?: Record<string, WriteOffRecord> | null;
 }
+
+/** financialYears/{yearId}/memberDues/{memberId}/writeOffs/{id} */
+export interface WriteOffRecord {
+  date: number;
+  /** What it is taken from (accounts.ts); together they are the amount written off. */
+  lines: Array<{ account: string; amount: number }>;
+  /** The general body meeting that agreed to it, and its resolution. */
+  meetingDate: number;
+  resolution?: string | null;
+  /** The auditor's certificate that it can't be recovered. */
+  certificate: string;
+  /** The Registrar's approval, where one was needed. */
+  approval?: string | null;
+  createdAt?: number;
+  byEmail?: string;
+}
+
+export type WriteOff = WriteOffRecord & { id: string };
 
 export interface DuesMember {
   id: string;
@@ -131,6 +153,7 @@ export type StatementRowKind =
   | "payment"
   | "reversal"
   | "refund"
+  | "write-off"
   | "transfer-out";
 
 /** One month's part of a bill for several months. */
@@ -151,7 +174,7 @@ export interface StatementRow {
   headId?: string;
   /** Increases the member's due (demand, reversal, refund of advance). */
   debit: number;
-  /** Reduces the member's due (payment received). */
+  /** Reduces the member's due (payment received, dues written off). */
   credit: number;
   /** Running balance after this row (+ due, - advance). */
   balance: number;
@@ -161,6 +184,8 @@ export interface StatementRow {
   monthParts?: MonthPart[];
   /** Set when the balance is only for months still to come: the last month that is paid (its first day). */
   paidUpTo?: number;
+  /** Write-off rows: who agreed to it, and what it was taken from. */
+  writeOff?: WriteOff;
 }
 
 export type ChargeSource = "member" | "inherited" | "default" | "none";
@@ -217,6 +242,8 @@ export interface MemberStatement {
   reversalTotal: number;
   /** Payments net of reversals and refunds. */
   netPaid: number;
+  /** Dues written off: no longer owed, though never paid. */
+  writtenOff: number;
   /** Net balance moved by a flat transfer (+ taken over, - handed over). */
   transferNet: number;
   /** Total of the Demand (Dr) column. */
@@ -335,14 +362,16 @@ const MONTHS = [
 // Order of entries that share a date: the ownership change is recorded
 // first for the buyer and last for the seller (so the seller's same-day
 // payment still counts towards their own account), and a demand is raised
-// before reversals/refunds and payments.
+// before reversals/refunds and payments. What is written off is what they
+// leave unpaid.
 const KIND_ORDER: Record<StatementRowKind, number> = {
   "transfer-in": -1,
   demand: 0,
   reversal: 1,
   refund: 1,
   payment: 2,
-  "transfer-out": 3,
+  "write-off": 3,
+  "transfer-out": 4,
 };
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
@@ -926,6 +955,15 @@ export function isExpenseToMember(
   );
 }
 
+/** "Dues written off (general body meeting 12/08/2025; auditor's certificate 7/2025)" */
+function describeWriteOff(w: WriteOffRecord): string {
+  const by = [
+    isValidDate(w.meetingDate) ? `general body meeting ${formatDate(w.meetingDate)}${w.resolution ? `, resolution ${w.resolution}` : ""}` : "",
+    w.certificate ? `auditor's certificate ${w.certificate}` : "",
+  ].filter(Boolean);
+  return `Dues written off${by.length ? ` (${by.join("; ")})` : ""}`;
+}
+
 function describePayment(t: DuesTransaction): string {
   const method = (t.paymentMethod || "").toUpperCase();
   const cheque =
@@ -973,6 +1011,9 @@ export type PaymentOrder = "dues-first" | "interest-first";
  *   earns interest,
  * - a bounced cheque (reversal with the same receipt number) cancels the
  *   payment as if it had never been made,
+ * - dues written off earn no interest from the next day on. When all that
+ *   was charged so far is written off, the interest of that month that isn't
+ *   charged yet is given up with it,
  * - interest stops on the day the member's ownership ends.
  */
 export interface InterestSettings {
@@ -1139,10 +1180,15 @@ function buildInterest({
     }
   });
 
+  /** Day → what is written off at the end of it. */
+  const givenUp = new Map<number, number>();
+
   drafts.forEach((d) => {
     if (d.date === null || cancelled.has(d.key)) return;
     const date = startOfDay(d.date);
-    if (d.kind === "demand") {
+    if (d.kind === "write-off") {
+      givenUp.set(date, round2((givenUp.get(date) || 0) + d.credit));
+    } else if (d.kind === "demand") {
       if (d.debit > 0) {
         events.push({
           date,
@@ -1240,6 +1286,14 @@ function buildInterest({
     if (final) bucket = 0;
   };
 
+  const owed = () => positionTotal({ lots, interestDue, advance });
+  const giveUp = (day: number) => {
+    const amount = givenUp.get(day);
+    if (!amount) return;
+    applyCredit(amount);
+    if (owed() < 0.005) bucket = 0;
+  };
+
   for (let day = range.start; day < until; day = addDays(day, 1)) {
     while (eventIndex < events.length && events[eventIndex].date <= day) {
       apply(events[eventIndex++]);
@@ -1251,15 +1305,21 @@ function buildInterest({
       }
       bucket += (overdue * rate) / 100 / 365;
     }
+    // All that was charged so far is written off today: no more is charged for
+    // the month. (Written off with this month's interest in it, that is charged first.)
+    const amount = givenUp.get(day) || 0;
+    if (amount && amount > owed() - 0.005 && amount < owed() + Math.round(bucket) - 0.004) bucket = 0;
     const next = addDays(day, 1);
     if (next >= range.end) post(day, true);
     else if (new Date(next).getDate() === 1) post(day, false);
     else if (next >= until && until === exit) post(day, true); // ownership ended
+    giveUp(day);
   }
   // Entries on the last day (payments on the transfer date) belong to it.
   while (eventIndex < events.length && events[eventIndex].date <= until) {
     apply(events[eventIndex++]);
   }
+  if (until < range.end) giveUp(until);
 
   return {
     drafts: result,
@@ -1434,6 +1494,21 @@ export function buildMemberStatement({
     }
   });
 
+  Object.entries(dues?.writeOffs || {}).forEach(([id, w]) => {
+    const lines = (w?.lines || []).filter((l) => l?.account && Number(l.amount) > 0);
+    const amount = round2(lines.reduce((sum, l) => sum + Number(l.amount), 0));
+    if (!(amount > 0) || !isValidDate(w.date)) return;
+    drafts.push({
+      key: `write-off-${id}`,
+      date: startOfDay(w.date),
+      particulars: describeWriteOff(w),
+      kind: "write-off",
+      debit: 0,
+      credit: amount,
+      writeOff: { ...w, lines, id },
+    });
+  });
+
   if (transferOut) {
     // Amount is filled in below from the running balance on that date.
     drafts.push({
@@ -1492,6 +1567,7 @@ export function buildMemberStatement({
   let demandTotal = 0;
   let paymentTotal = 0;
   let reversalTotal = 0;
+  let writtenOff = 0;
   let transferNet = 0;
   let debitTotal = 0;
   let creditTotal = 0;
@@ -1536,6 +1612,7 @@ export function buildMemberStatement({
 
     if (row.kind === "demand") demandTotal += row.debit;
     if (row.kind === "payment") paymentTotal += row.credit;
+    if (row.kind === "write-off") writtenOff += row.credit;
     if (row.kind === "reversal" || row.kind === "refund")
       reversalTotal += row.debit;
     if (row.kind === "transfer-in" || row.kind === "transfer-out")
@@ -1570,6 +1647,7 @@ export function buildMemberStatement({
     })),
     reversalTotal: round2(reversalTotal),
     netPaid: round2(paymentTotal - reversalTotal),
+    writtenOff: round2(writtenOff),
     transferNet: round2(transferNet),
     debitTotal: round2(debitTotal),
     creditTotal: round2(creditTotal),
@@ -1785,6 +1863,7 @@ export interface FlatStatement {
   paymentTotal: number;
   reversalTotal: number;
   netPaid: number;
+  writtenOff: number;
   /** Balance moved by a transfer to/from a different flat record (normally 0). */
   transferNet: number;
   debitTotal: number;
@@ -1985,6 +2064,7 @@ export function buildFlatStatements(
       paymentTotal: round2(paymentTotal),
       reversalTotal: round2(reversalTotal),
       netPaid: round2(paymentTotal - reversalTotal),
+      writtenOff: round2(owners.reduce((sum, o) => sum + o.writtenOff, 0)),
       transferNet: round2(transferNet),
       debitTotal: round2(debitTotal),
       creditTotal: round2(creditTotal),

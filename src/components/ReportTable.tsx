@@ -18,7 +18,7 @@ export function ReportTable({
   const cell = (value: ExcelCell, i: number, key: number) => {
     const money = !!columns[i]?.money;
     return (
-      <td key={key} className={money ? "num" : ""}>
+      <td key={key} className={money ? "num" : columns[i]?.nowrap ? "whitespace-nowrap" : ""}>
         {value === null ? "" : typeof value === "number" && money ? formatAmount(value) : value}
       </td>
     );

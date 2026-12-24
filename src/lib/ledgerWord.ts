@@ -64,7 +64,7 @@ export function memberStatementTable(s: MemberStatement, societyName: string, ye
       { header: "Receipt no.", width: 10 },
       { header: "Details", width: 33 },
       { header: "Charged (₹)", money: true, width: 13 },
-      { header: "Paid (₹)", money: true, width: 13 },
+      { header: s.writtenOff > 0 ? "Paid / written off (₹)" : "Paid (₹)", money: true, width: 13 },
       { header: "Balance (₹)", money: true, width: 13 },
       { header: "Status", width: 13 },
     ],
@@ -76,6 +76,7 @@ export function memberStatementTable(s: MemberStatement, societyName: string, ye
 
 /** One line per member: opening, charged, paid, closing. */
 export function duesSummaryTable(statements: MemberStatement[], societyName: string, yearLabel: string): ExcelTable {
+  const writtenOff = statements.reduce((sum, s) => sum + s.writtenOff, 0);
   let opening = 0;
   let demand = 0;
   let paid = 0;
@@ -87,7 +88,7 @@ export function duesSummaryTable(statements: MemberStatement[], societyName: str
     paid += s.netPaid;
     if (s.closingDue > 0) due += s.closingDue;
     else advance += -s.closingDue;
-    return [formatMemberLocation(s.member), s.member.name, s.openingDue, s.demandTotal, s.netPaid, Math.abs(s.closingDue), status(s.closingDue, s.closingPaidUpTo)];
+    return [formatMemberLocation(s.member), s.member.name, s.openingDue, s.demandTotal, s.netPaid, ...(writtenOff ? [s.writtenOff || null] : []), Math.abs(s.closingDue), status(s.closingDue, s.closingPaidUpTo)];
   });
   return {
     sheet: "Summary",
@@ -98,14 +99,15 @@ export function duesSummaryTable(statements: MemberStatement[], societyName: str
       { header: "Opening (₹) (- = advance)", money: true, width: 14 },
       { header: "Charged (₹)", money: true, width: 13 },
       { header: "Paid (₹)", money: true, width: 13 },
+      ...(writtenOff ? [{ header: "Written off (₹)", money: true, width: 13 }] : []),
       { header: "Closing (₹)", money: true, width: 13 },
       { header: "Due / advance", width: 10 },
     ],
     rows,
     footer: [
-      ["", "Total", opening, demand, paid, null, ""],
-      ["", "Still to be received (dues)", null, null, null, due, "Due"],
-      ["", "Paid in advance", null, null, null, advance, "Advance"],
+      ["", "Total", opening, demand, paid, ...(writtenOff ? [writtenOff] : []), null, ""],
+      ["", "Still to be received (dues)", null, null, null, ...(writtenOff ? [null] : []), due, "Due"],
+      ["", "Paid in advance", null, null, null, ...(writtenOff ? [null] : []), advance, "Advance"],
     ],
   };
 }
@@ -135,7 +137,7 @@ export function flatStatementTable(flat: FlatStatement, societyName: string, yea
       { header: "Receipt no.", width: 10 },
       { header: "Details", width: 28 },
       { header: "Charged (₹)", money: true, width: 13 },
-      { header: "Paid (₹)", money: true, width: 13 },
+      { header: flat.writtenOff > 0 ? "Paid / written off (₹)" : "Paid (₹)", money: true, width: 13 },
       { header: "Balance (₹)", money: true, width: 13 },
       { header: "Status", width: 13 },
     ],
@@ -147,6 +149,7 @@ export function flatStatementTable(flat: FlatStatement, societyName: string, yea
 
 /** One line per flat (owners of the year added together). */
 export function flatSummaryTable(flats: FlatStatement[], societyName: string, yearLabel: string): ExcelTable {
+  const writtenOff = flats.reduce((sum, f) => sum + f.writtenOff, 0);
   let demand = 0;
   let paid = 0;
   let due = 0;
@@ -156,7 +159,7 @@ export function flatSummaryTable(flats: FlatStatement[], societyName: string, ye
     paid += f.netPaid;
     if (f.closingDue > 0) due += f.closingDue;
     else advance += -f.closingDue;
-    return [f.location, flatOwnersLabel(f), f.openingDue, f.demandTotal, f.netPaid, Math.abs(f.closingDue), status(f.closingDue, f.closingPaidUpTo)];
+    return [f.location, flatOwnersLabel(f), f.openingDue, f.demandTotal, f.netPaid, ...(writtenOff ? [f.writtenOff || null] : []), Math.abs(f.closingDue), status(f.closingDue, f.closingPaidUpTo)];
   });
   return {
     sheet: "Summary",
@@ -167,14 +170,15 @@ export function flatSummaryTable(flats: FlatStatement[], societyName: string, ye
       { header: "Opening (₹) (- = advance)", money: true, width: 14 },
       { header: "Charged (₹)", money: true, width: 13 },
       { header: "Paid (₹)", money: true, width: 13 },
+      ...(writtenOff ? [{ header: "Written off (₹)", money: true, width: 13 }] : []),
       { header: "Closing (₹)", money: true, width: 13 },
       { header: "Due / advance", width: 10 },
     ],
     rows,
     footer: [
-      ["", "Total", null, demand, paid, null, ""],
-      ["", "Still to be received (dues)", null, null, null, due, "Due"],
-      ["", "Paid in advance", null, null, null, advance, "Advance"],
+      ["", "Total", null, demand, paid, ...(writtenOff ? [writtenOff] : []), null, ""],
+      ["", "Still to be received (dues)", null, null, null, ...(writtenOff ? [null] : []), due, "Due"],
+      ["", "Paid in advance", null, null, null, ...(writtenOff ? [null] : []), advance, "Advance"],
     ],
   };
 }

@@ -34,6 +34,7 @@ export type AuditEntity =
   | "demands"
   | "interest"
   | "opening"
+  | "write-off"
   | "bills"
   | "access"
   | "bank"
@@ -73,6 +74,7 @@ export const AUDIT_ENTITY_LABELS: Record<AuditEntity, string> = {
   demands: "Demands",
   interest: "Interest",
   opening: "Opening balances",
+  "write-off": "Dues written off",
   bills: "Bills",
   access: "Access",
   bank: "Bank reconciliation",

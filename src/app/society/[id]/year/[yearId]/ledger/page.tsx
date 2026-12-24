@@ -12,6 +12,7 @@ import { saveChanges, saveErrorMessage } from "@/lib/audit";
 import { activeEntries } from "@/lib/entries";
 import { SearchableSelect } from "@/components/SearchableSelect";
 import { StatementShare } from "@/components/StatementShare";
+import { WriteOffDialog } from "@/components/WriteOffDialog";
 import type { StatementLink } from "@/lib/publicStatement";
 import {
   Alert,
@@ -33,6 +34,8 @@ import {
   type MemberCharge,
   type MemberDuesRecord,
   type MemberStatement,
+  type WriteOff,
+  type WriteOffRecord,
   ADVANCE_REFUND_EXPENSE_TYPE,
   annualAmount,
   balanceStatus,
@@ -70,6 +73,7 @@ import {
 } from "@/lib/ledgerExcel";
 import { downloadWord } from "@/lib/docx";
 import { duesSummaryTable, flatStatementTable, flatSummaryTable, memberStatementTable } from "@/lib/ledgerWord";
+import { writeOffPath } from "@/lib/writeOffs";
 import { AutoDownload } from "@/components/AutoDownload";
 
 interface LedgerTransaction extends DuesTransaction {
@@ -232,6 +236,9 @@ export default function LedgerPage() {
     openingType: "arrears" as "arrears" | "advance",
   });
 
+  /** The member whose dues are being written off. */
+  const [writingOff, setWritingOff] = useState("");
+
   // Non-member opening balance editor
   const [editingOpeningBalance, setEditingOpeningBalance] = useState(false);
   const [tempOpeningBalance, setTempOpeningBalance] = useState<string>("");
@@ -374,15 +381,17 @@ export default function LedgerPage() {
   const summaryTotals = useMemo(() => {
     let demand = 0;
     let paid = 0;
+    let writtenOff = 0;
     let due = 0;
     let advance = 0;
     summaryStatements.forEach((s) => {
       demand += s.demandTotal;
       paid += s.netPaid;
+      writtenOff += s.writtenOff;
       if (s.closingDue > 0) due += s.closingDue;
       else advance += -s.closingDue;
     });
-    return { demand, paid, due, advance };
+    return { demand, paid, writtenOff, due, advance };
   }, [summaryStatements]);
 
   // Year total of each demand head over all members.
@@ -664,6 +673,45 @@ export default function LedgerPage() {
       setEditingDues(false);
     } catch (error) {
       console.error("Error saving member dues:", error);
+      alert(saveErrorMessage(error));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  /** The year as it is after a write-off was saved, or undone (null). */
+  const keepWriteOff = (memberId: string, id: string, record: WriteOffRecord | null) =>
+    setYear((prev) => {
+      if (!prev) return prev;
+      const dues = prev.memberDues?.[memberId] || {};
+      const { [id]: _was, ...others } = dues.writeOffs || {};
+      void _was;
+      return {
+        ...prev,
+        memberDues: { ...prev.memberDues, [memberId]: { ...dues, writeOffs: record ? { ...others, [id]: record } : others } },
+      };
+    });
+
+  const undoWriteOff = async (member: DuesMember, writeOff: WriteOff, amount: number) => {
+    const { id, ...record } = writeOff;
+    if (!window.confirm(`Undo this write-off? ${member.name} will owe the ${formatMoney(amount)} again from ${formatDate(writeOff.date)}.`)) return;
+    setSaving(true);
+    try {
+      await saveChanges(
+        { [writeOffPath(yearId, member.id, id)]: null },
+        {
+          societyId,
+          yearId,
+          action: "delete",
+          entity: "write-off",
+          entityId: id,
+          summary: `Write-off undone: ${member.name} owes ${formatMoney(amount)} of ${formatDate(writeOff.date)} again`,
+          before: record,
+        },
+      );
+      keepWriteOff(member.id, id, null);
+    } catch (error) {
+      console.error("Error undoing the write-off:", error);
       alert(saveErrorMessage(error));
     } finally {
       setSaving(false);
@@ -1012,6 +1060,13 @@ export default function LedgerPage() {
     );
   };
 
+  /** Why opening + demand − paid isn't the closing balance. */
+  const writtenOffNote = (amount: number) =>
+    amount > 0 && <span className="mt-1 block text-xs font-normal text-slate-500">After {formatMoney(amount)} written off</span>;
+
+  /** The column of what reduces the balance. */
+  const paidHeading = (writtenOff: number) => (writtenOff > 0 ? "Paid / written off" : "Paid");
+
   const renderMemberLedger = (statement: MemberStatement) => {
     const { member } = statement;
     const seller = members.find((m) => m.id === member.previousMemberId);
@@ -1156,7 +1211,9 @@ export default function LedgerPage() {
                   ? "Member owes the society"
                   : closingStatus === "advance"
                     ? "Paid more than demand – adjusted next year"
-                    : "Fully settled"
+                    : statement.writtenOff > 0
+                      ? "Nothing more is owed"
+                      : "Fully settled"
             }
           >
             {statement.hasUpcomingDemand && (
@@ -1169,6 +1226,7 @@ export default function LedgerPage() {
                 </span>
               </p>
             )}
+            {writtenOffNote(statement.writtenOff)}
             {statement.transferNet !== 0 && (
               <p className="mt-1 text-xs text-slate-500">
                 Includes {formatMoney(Math.abs(statement.transferNet))}{" "}
@@ -1202,6 +1260,11 @@ export default function LedgerPage() {
                   onChanged={fetchData}
                 />
                 {downloadButton}
+                {canEdit && balanceStatus(statement.dueAsOfToday) === "due" && statement.todayPaidUpTo === undefined && (
+                  <button type="button" className="btn btn-ghost btn-sm" onClick={() => setWritingOff(member.id)}>
+                    Write off dues
+                  </button>
+                )}
               </div>
             }
           >
@@ -1213,7 +1276,7 @@ export default function LedgerPage() {
                     <th>Particulars</th>
                     <th>Receipt</th>
                     <th className="num">Demand</th>
-                    <th className="num">Paid</th>
+                    <th className="num">{paidHeading(statement.writtenOff)}</th>
                     <th className="num">Balance</th>
                   </tr>
                 </thead>
@@ -1247,6 +1310,16 @@ export default function LedgerPage() {
                       </td>
                       <td>
                         {row.particulars}
+                        {row.writeOff && canEdit && (
+                          <button
+                            type="button"
+                            className="link ml-2"
+                            disabled={saving}
+                            onClick={() => row.writeOff && undoWriteOff(member, row.writeOff, row.credit)}
+                          >
+                            Undo
+                          </button>
+                        )}
                         {row.upcoming && (
                           <span className="ml-2 align-middle">
                             <Badge tone="slate">Upcoming</Badge>
@@ -1267,7 +1340,7 @@ export default function LedgerPage() {
                       </td>
                       <td className="num">
                         {row.credit ? (
-                          <span className="text-in">
+                          <span className={row.kind === "write-off" ? "text-slate-600" : "text-in"}>
                             {formatMoney(row.credit)}
                           </span>
                         ) : (
@@ -1459,7 +1532,9 @@ export default function LedgerPage() {
                     ? "Owed to the society"
                     : closingStatus === "advance"
                       ? "Paid more than demand"
-                      : "Fully settled"
+                      : flat.writtenOff > 0
+                        ? "Nothing more is owed"
+                        : "Fully settled"
             }
           >
             {flat.hasUpcomingDemand && (
@@ -1472,6 +1547,7 @@ export default function LedgerPage() {
                 </span>
               </p>
             )}
+            {writtenOffNote(flat.writtenOff)}
           </StatCard>
         </div>
 
@@ -1532,6 +1608,7 @@ export default function LedgerPage() {
                           className={`num font-semibold ${balanceClass(o.closingDue, o.closingPaidUpTo)}`}
                         >
                           <Balance amount={o.closingDue} paidUpTo={o.closingPaidUpTo} />
+                          {writtenOffNote(o.writtenOff)}
                           {settle && (
                             <span className="block text-xs font-normal text-slate-500">
                               to settle with this member
@@ -1563,7 +1640,7 @@ export default function LedgerPage() {
                     <th>Particulars</th>
                     <th>Receipt</th>
                     <th className="num">Demand</th>
-                    <th className="num">Paid</th>
+                    <th className="num">{paidHeading(flat.writtenOff)}</th>
                     <th className="num">Balance</th>
                   </tr>
                 </thead>
@@ -1620,7 +1697,7 @@ export default function LedgerPage() {
                       </td>
                       <td className="num">
                         {row.credit ? (
-                          <span className="text-in">
+                          <span className={row.kind === "write-off" ? "text-slate-600" : "text-in"}>
                             {formatMoney(row.credit)}
                           </span>
                         ) : (
@@ -2258,6 +2335,7 @@ export default function LedgerPage() {
                             className={`num font-semibold ${balanceClass(f.closingDue, f.closingPaidUpTo)}`}
                           >
                             <Balance amount={f.closingDue} paidUpTo={f.closingPaidUpTo} />
+                            {writtenOffNote(f.writtenOff)}
                             {multi &&
                               f.owners
                                 .filter(
@@ -2293,6 +2371,7 @@ export default function LedgerPage() {
                         <span className="block text-in">
                           {formatMoney(flatTotals.advance)} Advance
                         </span>
+                        {writtenOffNote(summaryTotals.writtenOff)}
                       </td>
                     </tr>
                   </tfoot>
@@ -2376,6 +2455,7 @@ export default function LedgerPage() {
                             className={`num font-semibold ${balanceClass(s.closingDue, s.closingPaidUpTo)}`}
                           >
                             <Balance amount={s.closingDue} paidUpTo={s.closingPaidUpTo} />
+                            {writtenOffNote(s.writtenOff)}
                           </td>
                         </tr>
                       );
@@ -2397,6 +2477,7 @@ export default function LedgerPage() {
                         <span className="block text-in">
                           {formatMoney(summaryTotals.advance)} Advance
                         </span>
+                        {writtenOffNote(summaryTotals.writtenOff)}
                       </td>
                     </tr>
                   </tfoot>
@@ -2518,6 +2599,19 @@ export default function LedgerPage() {
           </div>
         </Section>
       </div>
+
+      {writingOff && (
+        <WriteOffDialog
+          societyId={societyId}
+          yearId={yearId}
+          memberId={writingOff}
+          onClose={() => setWritingOff("")}
+          onSaved={(id, record) => {
+            keepWriteOff(writingOff, id, record);
+            setWritingOff("");
+          }}
+        />
+      )}
     </div>
   );
 }

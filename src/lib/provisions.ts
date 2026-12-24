@@ -50,7 +50,7 @@ type Journals = Record<string, StoredJournal> | null | undefined;
  */
 export type Place = string;
 const TO_PAY = "payables|";
-const NEW_FUND = "new:";
+export const NEW_FUND = "new:";
 export const toPayUnder = (head: string): Place => `${TO_PAY}exp:${tidy(head)}`;
 /** The expense head its payment is entered under; "" for a fund, and for a reserve for bad debts of the society's own. */
 export const paidUnder = (place: Place, chart?: ChartConfig): string => {

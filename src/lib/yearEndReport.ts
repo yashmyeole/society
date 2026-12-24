@@ -82,6 +82,8 @@ export interface MemberDuesLine {
   charged: number;
   /** Money received, less cheques returned and advances refunded. */
   received: number;
+  /** Dues given up for good, which nobody paid. */
+  writtenOff: number;
   /** Arrears or advance taken over or handed over with the flat. */
   moved: number;
   /** + owed, − paid ahead. */
@@ -97,11 +99,13 @@ export function memberDuesLines(statements: MemberStatement[], wholeYear: boolea
   return statements.map((s) => {
     let charged = 0;
     let received = 0;
+    let writtenOff = 0;
     let moved = 0;
     s.rows.forEach((r) => {
       if (!wholeYear && r.upcoming) return;
       if (r.kind === "demand") charged += r.debit - r.credit;
       else if (r.kind === "transfer-in" || r.kind === "transfer-out") moved += r.debit - r.credit;
+      else if (r.kind === "write-off") writtenOff += r.credit;
       else received += r.credit - r.debit;
     });
     return {
@@ -110,6 +114,7 @@ export function memberDuesLines(statements: MemberStatement[], wholeYear: boolea
       opening: round2(s.openingDue),
       charged: round2(charged),
       received: round2(received),
+      writtenOff: round2(writtenOff),
       moved: round2(moved),
       closing: round2(wholeYear ? s.closingDue : s.dueAsOfToday),
     };
@@ -128,6 +133,7 @@ interface Heading {
 export function membersDuesTable(statements: MemberStatement[], wholeYear: boolean, h: Heading): ExcelTable {
   const lines = memberDuesLines(statements, wholeYear);
   const withMoved = lines.some((l) => Math.abs(l.moved) > 0.004);
+  const withWrittenOff = lines.some((l) => l.writtenOff > 0.004);
   const sum = (pick: (l: MemberDuesLine) => number) => round2(lines.reduce((s, l) => s + pick(l), 0));
   const dues = (l: MemberDuesLine) => Math.max(l.closing, 0);
   const advance = (l: MemberDuesLine) => Math.max(-l.closing, 0);
@@ -137,6 +143,7 @@ export function membersDuesTable(statements: MemberStatement[], wholeYear: boole
     orNone(l.opening),
     orNone(l.charged),
     orNone(l.received),
+    ...(withWrittenOff ? [orNone(l.writtenOff)] : []),
     ...(withMoved ? [orNone(l.moved)] : []),
     orNone(dues(l)),
     orNone(advance(l)),
@@ -145,11 +152,12 @@ export function membersDuesTable(statements: MemberStatement[], wholeYear: boole
     sheet: "Members dues",
     title: [h.society, "Members' dues", `Financial year ${h.yearLabel} · as on ${formatDate(h.asOf)}`],
     columns: [
-      { header: "Flat", width: 10 },
+      { header: "Flat", width: 10, nowrap: true },
       { header: "Member", width: 28 },
       { header: `Due on ${formatDate(h.start)} (₹)`, money: true, width: 14 },
       { header: "Charged (₹)", money: true, width: 13 },
       { header: "Received (₹)", money: true, width: 13 },
+      ...(withWrittenOff ? [{ header: "Written off (₹)", money: true, width: 13 }] : []),
       ...(withMoved ? [{ header: "Taken over with the flat (₹)", money: true, width: 14 }] : []),
       { header: `Due on ${formatDate(h.asOf)} (₹)`, money: true, width: 14 },
       { header: "Paid in advance (₹)", money: true, width: 14 },
@@ -162,6 +170,7 @@ export function membersDuesTable(statements: MemberStatement[], wholeYear: boole
         sum((l) => l.opening),
         sum((l) => l.charged),
         sum((l) => l.received),
+        ...(withWrittenOff ? [sum((l) => l.writtenOff)] : []),
         ...(withMoved ? [sum((l) => l.moved)] : []),
         sum(dues),
         sum(advance),
@@ -201,6 +210,7 @@ export function membersContributionTable(
     [`Paid in advance on ${last}`, -sum((l) => Math.max(-l.closing, 0))],
     [`Dues on ${first}`, -sum((l) => Math.max(l.opening, 0))],
     [`Dues on ${last}`, sum((l) => Math.max(l.closing, 0))],
+    ["Dues written off, which nobody paid", sum((l) => l.writtenOff)],
     ["Dues and advances taken over with a flat", -sum((l) => l.moved)],
   ];
   const worked = round2(received + steps.reduce((s, [, amount]) => s + amount, 0));

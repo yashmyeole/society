@@ -206,6 +206,9 @@ export default function AdjustmentsPage() {
     [data.year],
   );
 
+  /** Entered in the members' ledgers; here to be read with the rest. */
+  const writtenOff = useMemo(() => (accounts?.postings || []).filter((p) => p.source === "write-off"), [accounts]);
+
   const incomeHeads = useMemo(
     () =>
       Array.from(
@@ -530,12 +533,53 @@ export default function AdjustmentsPage() {
           </ul>
         )}
       </Section>
+      {writtenOff.length > 0 && (
+        <Section flush className="mt-4" title="Members' dues written off" description="Entered in the member's ledger, and undone there.">
+          <ul className="divide-y divide-slate-100">
+            {writtenOff.map((p) => (
+              <li key={p.ref} className="px-4 py-3 sm:px-5">
+                <div className="flex flex-wrap items-start gap-3">
+                  <div className="min-w-0 flex-1">
+                    <p className="font-medium text-slate-900">{p.narration}</p>
+                    <p className="text-xs text-slate-500">
+                      {formatDate(p.date)} ·{" "}
+                      <Link className="link" href={`${base}/ledger?member=${encodeURIComponent(p.memberId || "")}`}>
+                        Open the ledger
+                      </Link>
+                    </p>
+                  </div>
+                  <span className="tabular font-semibold">{formatMoney(p.lines.reduce((s, l) => s + Math.max(l.amount, 0), 0))}</span>
+                </div>
+                <table className="mt-2 w-full text-sm">
+                  <tbody>
+                    {p.lines.map((l) => (
+                      <tr key={l.account} className="text-slate-600">
+                        <td className={l.amount < 0 ? "pl-6" : ""}>
+                          {l.amount < 0 ? "To " : ""}
+                          {nameOf(l.account, chart)}
+                          {l.amount > 0 ? " Dr" : ""}
+                        </td>
+                        <td className="num w-28">{l.amount > 0 ? formatMoney(l.amount) : ""}</td>
+                        <td className="num w-28">{l.amount < 0 ? formatMoney(-l.amount) : ""}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </li>
+            ))}
+          </ul>
+        </Section>
+      )}
       <p className="mt-3 text-xs text-slate-500">
         See the effect in{" "}
         <Link className="link" href={`${base}/accounts`}>
           Final accounts
         </Link>
-        .
+        . To write off a member&apos;s dues that can never be recovered, open the member in{" "}
+        <Link className="link" href={`${base}/ledger`}>
+          Each member&apos;s account
+        </Link>{" "}
+        and press “Write off dues”.
       </p>
 
       <Modal isOpen={form !== null} onClose={() => setForm(null)} title={form?.id ? "Edit adjustment" : "Add adjustment"} size="lg">

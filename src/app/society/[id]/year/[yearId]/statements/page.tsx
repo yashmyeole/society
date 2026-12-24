@@ -325,7 +325,7 @@ export default function ReportsPage() {
           subtitle={fy}
           note="What was charged to members each month, by head, and what they paid in that month."
         >
-          <RegisterTable register={report.register} />
+          <RegisterTable register={report.register} writtenOff={report.dues.writtenOff} />
         </ReportSheet>
       )}
 
@@ -522,6 +522,7 @@ function duesRows(d: ReturnType<typeof buildDuesControl>): Array<[string, number
   if (d.interest > 0) rows.push(["Add: interest on late payment", d.interest]);
   if (d.reversals > 0) rows.push(["Add: receipts reversed / advances refunded", d.reversals]);
   rows.push(["Less: received from members", neg(d.receipts)]);
+  if (d.writtenOff > 0) rows.push(["Less: dues written off", neg(d.writtenOff)]);
   if (Math.abs(d.transfersNet) > 0.004) rows.push(["Flat transfers (net)", d.transfersNet]);
   rows.push(
     ["Closing balance (net)", d.closingNet],
@@ -606,7 +607,7 @@ function DuesView({ dues }: { dues: ReturnType<typeof buildDuesControl> }) {
   );
 }
 
-function RegisterTable({ register }: { register: ReturnType<typeof buildDemandRegister> }) {
+function RegisterTable({ register, writtenOff }: { register: ReturnType<typeof buildDemandRegister>; writtenOff: number }) {
   const { heads, rows } = register;
   const total = (pick: (r: (typeof rows)[number]) => number) => rows.reduce((s, r) => s + pick(r), 0);
   const showInterest = rows.some((r) => r.interest > 0);
@@ -668,7 +669,7 @@ function RegisterTable({ register }: { register: ReturnType<typeof buildDemandRe
       </table>
       <p className="mt-2 text-xs text-slate-500">
         Dues at month end = opening balance {formatAmount(register.opening)} + everything charged so far − everything
-        received so far, for all members together (&ldquo;adv.&rdquo; = members have paid ahead).
+        received so far{writtenOff > 0 && ` − dues written off (${formatAmount(writtenOff)} in the year)`}, for all members together (&ldquo;adv.&rdquo; = members have paid ahead).
       </p>
     </div>
   );

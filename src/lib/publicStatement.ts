@@ -18,6 +18,8 @@ export interface PublicStatementRow {
   cr: number;
   /** Balance after the row (+ due, − advance). */
   b: number;
+  /** Dues written off, not paid. */
+  w?: boolean;
   /** Upcoming demand (dated after the day it was shared). */
   u?: boolean;
   /** The balance is only for months still to come: the last month that is paid (its first day). */
@@ -100,6 +102,7 @@ export function buildPublicStatement(input: {
     rows: st.rows.map((row) => {
       const out: PublicStatementRow = { d: row.date, p: row.particulars, dr: r2(row.debit), cr: r2(row.credit), b: r2(row.balance) };
       if (row.receiptNumber) out.r = row.receiptNumber;
+      if (row.kind === "write-off") out.w = true;
       if (row.upcoming) out.u = true;
       if (row.paidUpTo !== undefined) out.to = row.paidUpTo;
       return out;

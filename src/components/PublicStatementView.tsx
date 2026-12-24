@@ -100,7 +100,7 @@ export function StatementCopyView({ s }: { s: PublicStatement }) {
                 <th>Date</th>
                 <th>Particulars</th>
                 <th className="num">Bill</th>
-                <th className="num">Paid</th>
+                <th className="num">{rows.some((r) => r.w) ? "Paid / written off" : "Paid"}</th>
                 <th className="num">Balance</th>
               </tr>
             </thead>

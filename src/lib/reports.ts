@@ -627,6 +627,8 @@ export interface DuesControl {
   interest: number;
   reversals: number;
   receipts: number;
+  /** Dues given up for good: no longer owed, though never received. */
+  writtenOff: number;
   transfersNet: number;
   closingNet: number;
   closingArrears: number;
@@ -656,6 +658,7 @@ export function buildDuesControl({
   let interest = 0;
   let reversals = 0;
   let receipts = 0;
+  let writtenOff = 0;
   let transfersNet = 0;
   let closingArrears = 0;
   let closingAdvance = 0;
@@ -678,6 +681,7 @@ export function buildDuesControl({
           byHead.set(key, entry);
         }
       } else if (row.kind === "payment") receipts += row.credit;
+      else if (row.kind === "write-off") writtenOff += row.credit;
       else if (row.kind === "reversal" || row.kind === "refund") reversals += row.debit;
       else transfersNet += row.debit - row.credit;
     });
@@ -704,7 +708,8 @@ export function buildDuesControl({
       demandByHead.reduce((s, h) => s + h.amount, 0) +
       interest +
       reversals -
-      receipts +
+      receipts -
+      writtenOff +
       transfersNet,
   );
   const unallocatedTotal = unallocated.reduce((s, t) => s + (Number(t.amount) || 0), 0);
@@ -715,6 +720,7 @@ export function buildDuesControl({
     interest: round2(interest),
     reversals: round2(reversals),
     receipts: round2(receipts),
+    writtenOff: round2(writtenOff),
     transfersNet: round2(transfersNet),
     closingNet,
     closingArrears: round2(closingArrears),
@@ -737,7 +743,7 @@ export interface DemandRegisterRow {
   received: number;
   /** All members' dues at the end of the month (+ due, - advance). */
   closing: number;
-  /** Refunds and transfers in the month (net). */
+  /** Refunds, transfers and dues written off in the month (net). */
   other?: number;
   upcoming: boolean;
 }
@@ -783,7 +789,7 @@ export function buildDemandRegister(
       } else if (row.kind === "reversal") {
         target.received = round2(target.received - row.debit);
       } else {
-        // Refunds and flat transfers move the balance too.
+        // Refunds, flat transfers and dues written off move the balance too.
         target.other = round2((target.other || 0) + row.debit - row.credit);
       }
     }),
