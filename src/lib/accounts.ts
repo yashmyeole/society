@@ -7,15 +7,17 @@
  * Accounts:
  *   inc:<head>   income head (Income & Expenditure)
  *   exp:<head>   expense head (Income & Expenditure)
- *   fund:<id>    a fund (sinking, repairs, reserve …)
- *   custom:<id>  an asset or liability the society adds
+ *   fund:<id>    a fund (sinking, repairs …)
+ *   reserve:<head>  the part of the Reserve Fund built by a head (entrance fees, transfer fees …)
+ *   custom:<id>  an asset or liability the society adds; a fixed asset has a depreciation rate
  *   bank         the bank account; bank:<id> for each one added (banks.ts)
  *   cash, members, investments, … see SYSTEM_ACCOUNTS
  *
  * Where a head goes is set per society (Accounts → Setup); by default every
  * head is income or expenditure under its own name, except the heads that
  * move money between balance-sheet items (member dues, shares, fixed
- * deposits, deposits, contra).
+ * deposits, deposits, contra) and the heads the bye-laws send to the Reserve
+ * Fund (entrance fees, transfer fees, premium on transfer, donations).
  */
 import {
   type BankAccountDef,
@@ -24,7 +26,9 @@ import {
   bankIdOf,
   bankLedger,
   isBankLedger,
+  openingsFromLastYear,
 } from "@/lib/banks";
+import { incomeTypeOptions } from "@/lib/transactionHeads";
 import {
   ADVANCE_REFUND_EXPENSE_TYPE,
   INTEREST_HEAD_ID,
@@ -58,6 +62,7 @@ export const SYSTEM_ACCOUNTS: Record<string, Omit<AccountInfo, "id">> = {
   cash: { name: "Cash in hand", type: "asset", group: "Cash and bank" },
   contra: { name: "Contra (cash ↔ bank transfers)", type: "asset", group: "Suspense" },
   shareCapital: { name: "Share capital", type: "liability", group: "Capital" },
+  reserveFund: { name: "Reserve fund (general)", type: "fund", group: "Reserve fund" },
   depositsReceived: { name: "Deposits received", type: "liability", group: "Deposits received" },
   payables: { name: "Outstanding expenses and creditors", type: "liability", group: "Current liabilities" },
   tdsPayable: { name: "TDS payable to the government", type: "liability", group: "Current liabilities" },
@@ -75,11 +80,26 @@ export interface FundDef {
   createdAt?: number;
 }
 
+/** A fund the society set up itself as its reserve fund: it stands with the Reserve Fund's other parts. */
+export const isOwnReserveFund = (fund: FundDef | null | undefined): boolean =>
+  !!fund && (fund.kind === "reserve" || /^(statutory\s+)?reserve\s+fund$/i.test((fund.name || "").trim()));
+
 export interface CustomAccountDef {
   name: string;
   side: "asset" | "liability";
+  /** A fixed asset (pump, furniture, CCTV …): shown with its depreciation. */
+  fixed?: boolean | null;
+  /** Depreciation, % a year on the written-down value. */
+  rate?: number | null;
   note?: string;
   createdAt?: number;
+}
+
+/** societies/{id}/accounts/capital: what the bye-laws allow the society to issue. */
+export interface AuthorisedCapital {
+  shares?: number | null;
+  /** Face value of a share (₹). */
+  shareValue?: number | null;
 }
 
 /** societies/{id}/accounts */
@@ -90,15 +110,43 @@ export interface ChartConfig {
   custom?: Record<string, CustomAccountDef>;
   /** Only when the society has more than one bank account (see banks.ts). */
   banks?: Record<string, BankAccountDef>;
+  capital?: AuthorisedCapital | null;
+  /**
+   * Which defaults the heads follow. Missing: today's. 1: those before the
+   * Reserve Fund heads (a year locked back then keeps its audited figures).
+   */
+  defaults?: number;
 }
+
+/** Today's defaults; stored with the setup a locked year keeps. */
+export const CHART_DEFAULTS = 2;
+
+const NO_SETUP: ChartConfig = {};
+/** The same object for the same setup, so pages don't work the books out again on every draw. */
+const earlierDefaults = new WeakMap<ChartConfig, ChartConfig>();
 
 /** The setup a year's books use: frozen with the lock, else the society's. */
 export function chartOfYear(
   year: { lock?: unknown; chartSnapshot?: ChartConfig | null } | null | undefined,
   society: ChartConfig | null | undefined,
 ): ChartConfig {
-  return (year?.lock && year.chartSnapshot) || society || {};
+  if (!year?.lock) return society || NO_SETUP;
+  const frozen = year.chartSnapshot || society || NO_SETUP;
+  if (year.chartSnapshot?.defaults !== undefined) return frozen;
+  // Locked before the Reserve Fund heads existed: as it was audited.
+  let chart = earlierDefaults.get(frozen);
+  if (!chart) {
+    chart = { ...frozen, defaults: 1 };
+    earlierDefaults.set(frozen, chart);
+  }
+  return chart;
 }
+
+/** What is stored with a lock (see chartOfYear). */
+export const chartSnapshot = (society: ChartConfig | null | undefined): ChartConfig => ({
+  ...(society || {}),
+  defaults: CHART_DEFAULTS,
+});
 
 /** financialYears/{id}/openingBalances/{itemId} */
 export interface OpeningBalanceItem {
@@ -143,13 +191,46 @@ export const TDS_PAID_HEAD = "TDS Paid";
 export const SHARES_HEAD = "Shares Fee";
 const isSharesHead = (name: string) => name.trim().toLowerCase() === SHARES_HEAD.toLowerCase();
 
+/**
+ * Where a head goes when it builds the Reserve Fund: its own line there
+ * (reserve:<head>), like "ie" for income and expenditure.
+ */
+export const RESERVE = "reserve";
+const RESERVE_PREFIX = "reserve:";
+/**
+ * The bye-law's heads in one spelling each: a charge billed as "Transfer fee"
+ * and money received under "Transfer Fee" are one line of the Reserve Fund.
+ */
+const RESERVE_NAMES: Array<[RegExp, string]> = [
+  [/^entrance fees?$/i, "Entrance Fee"],
+  [/^transfer fees?$/i, "Transfer Fee"],
+  [/^(transfer premium|premium on transfer)$/i, "Transfer Premium"],
+  [/^donations?$/i, "Donation"],
+];
+export const reserveAccount = (head: string) => {
+  const name = head.trim();
+  return `${RESERVE_PREFIX}${RESERVE_NAMES.find(([like]) => like.test(name))?.[1] || name || "Other receipts"}`;
+};
+export const isReserveAccount = (account: string) => account === "reserveFund" || account.startsWith(RESERVE_PREFIX);
+
+/**
+ * Receipts the model bye-laws (no. 12) credit to the Reserve Fund and not to
+ * the year's income: entrance fees, transfer fees, the premium on a
+ * transfer, and donations that aren't for a particular purpose.
+ */
+const RESERVE_HEADS = /^(entrance fees?|transfer fees?|transfer premium|premium on transfer|donations?)$/i;
+/** The order the bye-law names them in. */
+const RESERVE_ORDER = [/^entrance/i, /^transfer fee/i, /premium/i, /^donation/i];
+export const isReserveHead = (name: string) => RESERVE_HEADS.test(name.trim());
+
 /** Default account of a head. */
-export function defaultHeadAccount(kind: HeadKind, name: string): string {
+export function defaultHeadAccount(kind: HeadKind, name: string, chart?: ChartConfig | null): string {
+  const reserve = (chart?.defaults ?? CHART_DEFAULTS) >= 2 && isReserveHead(name);
   if (kind === "income") {
     if (name === FD_HEADS.closed) return "investments";
     if (name === "Contra") return "contra";
     if (isSharesHead(name)) return "shareCapital";
-    return "ie";
+    return reserve ? RESERVE : "ie";
   }
   if (kind === "expense") {
     if (name === ADVANCE_REFUND_EXPENSE_TYPE) return "members";
@@ -159,8 +240,9 @@ export function defaultHeadAccount(kind: HeadKind, name: string): string {
     if (name === TDS_PAID_HEAD) return "tdsPayable";
     return "ie";
   }
-  // Charged to members as a demand first: still share capital.
-  return isSharesHead(name) ? "shareCapital" : "ie";
+  // Charged to members as a demand first: still share capital, or the Reserve Fund.
+  if (isSharesHead(name)) return "shareCapital";
+  return reserve ? RESERVE : "ie";
 }
 
 /** Heads whose account is fixed because the member ledger depends on it. */
@@ -177,17 +259,21 @@ export function headAccount(
   duesHeads: string[],
 ): string {
   if (isFixedHead(kind, name, duesHeads)) return "members";
-  const set = chart?.heads?.[headKey(kind, name)] || defaultHeadAccount(kind, name);
+  const set = chart?.heads?.[headKey(kind, name)] || defaultHeadAccount(kind, name, chart);
   if (set === "ie") return kind === "expense" ? `exp:${name || "Other expenses"}` : `inc:${name || "Other income"}`;
+  if (set === RESERVE) return reserveAccount(name);
   return set;
 }
 
 export function accountInfo(id: string, chart?: ChartConfig): AccountInfo {
   if (id.startsWith("inc:")) return { id, name: id.slice(4), type: "income", group: "Income" };
   if (id.startsWith("exp:")) return { id, name: id.slice(4), type: "expense", group: "Expenditure" };
+  if (id.startsWith(RESERVE_PREFIX)) {
+    return { id, name: `Reserve fund – ${id.slice(RESERVE_PREFIX.length)}`, type: "fund", group: "Reserve fund" };
+  }
   if (id.startsWith("fund:")) {
     const f = chart?.funds?.[id.slice(5)];
-    return { id, name: f?.name || "Fund (removed)", type: "fund", group: "Funds" };
+    return { id, name: f?.name || "Fund (removed)", type: "fund", group: isOwnReserveFund(f) ? "Reserve fund" : "Funds" };
   }
   if (id.startsWith("custom:")) {
     const c = chart?.custom?.[id.slice(7)];
@@ -195,7 +281,7 @@ export function accountInfo(id: string, chart?: ChartConfig): AccountInfo {
       id,
       name: c?.name || "Account (removed)",
       type: c?.side === "liability" ? "liability" : "asset",
-      group: c?.side === "liability" ? "Other liabilities" : "Other assets",
+      group: c?.side === "liability" ? "Other liabilities" : c?.fixed ? "Fixed assets" : "Other assets",
     };
   }
   if (isBankLedger(id)) {
@@ -212,12 +298,32 @@ export function accountInfo(id: string, chart?: ChartConfig): AccountInfo {
 /** Assets and expenses grow with debits; the rest with credits. */
 export const isDebitNature = (type: AccountType) => type === "asset" || type === "expense";
 
+/** The parts of the Reserve Fund: the usual heads, and any other head the society sends there. */
+export function reserveAccounts(chart?: ChartConfig | null, heads: string[] = []): string[] {
+  const names = new Set<string>();
+  [...incomeTypeOptions.map((o) => o.value), ...heads].forEach((name) => {
+    if (name && headAccount(chart || undefined, "income", name, []) === reserveAccount(name)) names.add(name.trim());
+  });
+  Object.entries(chart?.heads || {}).forEach(([key, target]) => {
+    const [, name] = decodeURIComponent(key).match(/^(?:income|demand):([\s\S]+)$/) || [];
+    if (name && target === RESERVE) names.add(name.trim());
+  });
+  return Array.from(new Set(Array.from(names).map(reserveAccount)));
+}
+
 /** Every account a head, adjustment or opening item can use. */
 export function accountChoices(chart?: ChartConfig, opts: { members?: boolean } = {}): AccountInfo[] {
   const list: AccountInfo[] = [];
+  // A society with a reserve fund of its own keeps to that one.
+  const ownReserve = Object.values(chart?.funds || {}).some(isOwnReserveFund);
   Object.keys(SYSTEM_ACCOUNTS).forEach((id) => {
     if (id === "generalFund" || id === "bank" || id === "cash") return;
     if (id === "members" && !opts.members) return;
+    if (id === "reserveFund") {
+      if (!ownReserve) list.push(accountInfo(id, chart));
+      reserveAccounts(chart).forEach((account) => list.push(accountInfo(account, chart)));
+      return;
+    }
     list.push(accountInfo(id, chart));
   });
   Object.keys(chart?.funds || {}).forEach((id) => list.push(accountInfo(`fund:${id}`, chart)));
@@ -242,6 +348,8 @@ export interface Posting {
   source: PostingSource;
   ref: string;
   narration: string;
+  /** Entries: the income or expense head they were recorded under. */
+  head?: string;
   lines: PostingLine[];
 }
 
@@ -302,7 +410,8 @@ export interface AccountsResult {
   totalAssets: number;
   openingGeneralFund: number;
   members: { dues: number; advances: number; booksNet: number; statementsNet: number; unlinked: number };
-  funds: Array<{ id: string; name: string; opening: number; added: number; used: number; closing: number }>;
+  /** The Reserve Fund's parts, then the society's funds. `account`: its ledger. */
+  funds: Array<{ id: string; account: string; name: string; opening: number; added: number; used: number; closing: number }>;
   trial: Array<{ info: AccountInfo; debit: number; credit: number }>;
   checks: Array<{ tone: "warning" | "info"; text: string }>;
 }
@@ -377,6 +486,7 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
         narration: `${reversal ? "Reversal" : "Receipt"}${t.receiptNumber ? ` ${t.receiptNumber}` : ""} – ${
           t.memberName || t.incomeType || "income"
         }`,
+        head: t.incomeType || "",
         lines: reversal
           ? [
               { account, amount },
@@ -400,6 +510,7 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
         source: "entry",
         ref: t.id,
         narration: `${t.expenseType || "Payment"}${t.reason ? ` – ${t.reason}` : ""}`,
+        head: t.expenseType || "",
         lines,
       });
     }
@@ -509,17 +620,33 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
   const assets: StatementLineOut[] = [];
   const order = Object.keys(SYSTEM_ACCOUNTS);
   const banks = bankAccounts(chart).map((b) => bankLedger(b.id));
+  const reserveAt = order.indexOf("reserveFund");
   const rank = (id: string) => {
-    if (id.startsWith("fund:")) return order.indexOf("shareCapital") + 0.5;
+    // The Reserve Fund's parts together: general first, then in the order of the bye-law.
+    if (id.startsWith(RESERVE_PREFIX)) {
+      const at = RESERVE_ORDER.findIndex((name) => name.test(id.slice(RESERVE_PREFIX.length)));
+      return reserveAt + 0.2 + (at < 0 ? RESERVE_ORDER.length : at) / 100;
+    }
+    // Then the other funds: sinking, repairs, the rest.
+    if (id.startsWith("fund:")) {
+      const fund = chart?.funds?.[id.slice(5)];
+      if (isOwnReserveFund(fund)) return reserveAt + 0.1;
+      return reserveAt + 0.5 + (fund?.kind === "sinking" ? 0 : fund?.kind === "repair" ? 0.01 : 0.02);
+    }
     // Bank accounts together, in the order they were added.
     if (id.startsWith("bank:")) return order.indexOf("bank") + (banks.includes(id) ? banks.indexOf(id) / 1000 : 0.5);
     if (id.startsWith("custom:")) return 100;
     const i = order.indexOf(id);
     return i < 0 ? 200 : i;
   };
+  // The society's own funds and accounts in the order they were added, like the list of assets.
+  const added = (id: string) =>
+    (id.startsWith("fund:") ? chart?.funds?.[id.slice(5)]?.createdAt : id.startsWith("custom:") ? chart?.custom?.[id.slice(7)]?.createdAt : undefined) ??
+    Number.MAX_SAFE_INTEGER;
+  const inOrder = (a: string, b: string) => rank(a) - rank(b) || added(a) - added(b);
   Array.from(balances.entries())
     .filter(([, r]) => r.info.type !== "income" && r.info.type !== "expense")
-    .sort((a, b) => rank(a[0]) - rank(b[0]) || a[1].info.name.localeCompare(b[1].info.name))
+    .sort((a, b) => inOrder(a[0], b[0]) || a[1].info.name.localeCompare(b[1].info.name))
     .forEach(([account, r]) => {
       if (account === "members" || account === "generalFund") return;
       if (Math.abs(r.closing) < 0.005 && Math.abs(r.opening) < 0.005) return;
@@ -569,17 +696,27 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
   const totalAssets = round2(assets.reduce((s, l) => s + l.amount, 0));
 
   // Funds ------------------------------------------------------------------------------------
-  const funds = Object.entries(chart?.funds || {}).map(([id, f]) => {
-    const r = balances.get(`fund:${id}`);
+  const fundLine = (id: string, account: string, name: string) => {
+    const r = balances.get(account);
     return {
       id,
-      name: f.name,
+      account,
+      name,
       opening: round2(-(r?.opening || 0)),
       added: round2(r?.credit || 0),
       used: round2(r?.debit || 0),
       closing: round2(-(r?.closing || 0)),
     };
-  });
+  };
+  const funds = [
+    ...Array.from(balances.keys())
+      .filter(isReserveAccount)
+      .sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))
+      .map((account) => fundLine(account, account, accountInfo(account, chart).name)),
+    ...Object.entries(chart?.funds || {})
+      .sort(([a], [b]) => inOrder(`fund:${a}`, `fund:${b}`))
+      .map(([id, f]) => fundLine(id, `fund:${id}`, f.name)),
+  ];
 
   // Trial balance -------------------------------------------------------------------------------
   const trial = Array.from(balances.values())
@@ -617,6 +754,34 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
             ? `${r.info.name} comes to ${formatSigned(r.closing)}. Its opening balance may be missing (Cash & bank), or an entry may be in the wrong bank account.`
             : `${r.info.name} comes to ${formatSigned(r.closing)}. An opening balance is probably missing (Setup).`,
     });
+  });
+  // A head that comes to less than nothing: usually last year's outstanding
+  // amount, turned around on the first day and not settled under the head since.
+  balances.forEach((r, account) => {
+    const expense = r.info.type === "expense";
+    if (!expense && r.info.type !== "income") return;
+    const amount = expense ? r.closing : -r.closing;
+    if (amount > -0.005) return;
+    const turned = postings
+      .filter((p) => p.source === "opening-reversal")
+      .reduce((sum, p) => sum + p.lines.filter((l) => l.account === account).reduce((x, l) => x + l.amount, 0), 0);
+    const broughtIn = round2(expense ? -turned : turned);
+    const shows = `“${r.info.name}” comes to ${formatSigned(amount)} ${yearOver ? "for the year" : "so far"}.`;
+    checks.push(
+      broughtIn > 0.004
+        ? {
+            tone: yearOver ? "warning" : "info",
+            text: `${shows} Last year's ${expense ? "unpaid" : "not yet received"} ${formatSigned(broughtIn)} was brought into this year, and less than that ${
+              yearOver ? "was" : "has been"
+            } ${expense ? "paid" : "received"} under this head. Enter the ${expense ? "payment" : "receipt"} under “${r.info.name}”; if it is still ${
+              expense ? "unpaid" : "not received"
+            } on the last day, add it again in Adjustments.`,
+          }
+        : {
+            tone: "warning",
+            text: `${shows} More was taken off this head (a refund, a reversed entry or an adjustment) than was entered under it. Check its ledger.`,
+          },
+    );
   });
   const cash = balances.get("cash")?.closing || 0;
   if (cash < -0.004) checks.push({ tone: "warning", text: `Cash in hand is negative (${formatSigned(cash)}). Some cash entries are missing or recorded as cash by mistake.` });
@@ -661,6 +826,117 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
     checks,
   };
 }
+
+/**
+ * Last year's closing balance sheet as this year's opening items. Cash, bank
+ * and members aren't among them: they come from the cash book and the
+ * members' ledgers. Outstanding, prepaid and accrued amounts are listed by
+ * the adjustment that made them, so each turns around on the first day.
+ */
+export function closingAsOpening(
+  previous: AccountsResult,
+  journals?: Record<string, Omit<Journal, "id">> | null,
+): OpeningBalanceItem[] {
+  const items: OpeningBalanceItem[] = [];
+  const skip = new Set(["cash", "members", "contra", "generalFund"]);
+  previous.balances.forEach((row, account) => {
+    if (skip.has(account) || isBankLedger(account)) return;
+    if (row.info.type === "income" || row.info.type === "expense") return;
+    const natural = isDebitNature(row.info.type) ? row.closing : -row.closing;
+    if (Math.abs(natural) < 0.005) return;
+    let rest = natural;
+    if ((ACCRUAL_ACCOUNTS as readonly string[]).includes(account)) {
+      Object.values(journals || {}).forEach((j) => {
+        if (!j.reverseNextYear) return;
+        const lines = j.lines || [];
+        const other = lines.find((l) => l.account.startsWith("inc:") || l.account.startsWith("exp:"));
+        lines
+          .filter((l) => l.account === account)
+          .forEach((l) => {
+            const amount = isDebitNature(row.info.type)
+              ? (Number(l.debit) || 0) - (Number(l.credit) || 0)
+              : (Number(l.credit) || 0) - (Number(l.debit) || 0);
+            if (Math.abs(amount) < 0.005) return;
+            items.push({ account, amount: round2(amount), head: other?.account || null, note: j.narration || "" });
+            rest -= amount;
+          });
+      });
+    }
+    if (Math.abs(rest) >= 0.005) items.push({ account, amount: round2(rest), head: null, note: "" });
+  });
+  return items;
+}
+
+/** Accounts whose opening balance isn't what last year's books closed with. */
+export function openingDifferences(
+  previous: AccountsResult,
+  opening: Record<string, OpeningBalanceItem> | null | undefined,
+  chart?: ChartConfig,
+): Array<{ account: string; name: string; opening: number; lastClosing: number }> {
+  const sum = (items: OpeningBalanceItem[]) => {
+    const totals = new Map<string, number>();
+    items.forEach((o) => o.account && totals.set(o.account, round2((totals.get(o.account) || 0) + (Number(o.amount) || 0))));
+    return totals;
+  };
+  const last = sum(closingAsOpening(previous));
+  const now = sum(Object.values(opening || {}));
+  return Array.from(new Set([...last.keys(), ...now.keys()]))
+    .map((account) => ({
+      account,
+      name: accountInfo(account, chart).name,
+      opening: now.get(account) || 0,
+      lastClosing: last.get(account) || 0,
+    }))
+    .filter((d) => Math.abs(d.opening - d.lastClosing) > 0.004);
+}
+
+/**
+ * Cash, each bank account and the members (dues less advances): what this
+ * year started with against what last year's books closed with. They aren't
+ * opening balance items (see openingDifferences) but come from the cash
+ * book and the members' ledgers. While one of them differs, the balance of
+ * the Income & Expenditure account brought forward isn't last year's.
+ */
+export function openingBookDifferences(
+  previous: AccountsResult,
+  current: AccountsResult,
+  chart?: ChartConfig,
+): Array<{ account: string; name: string; opening: number; lastClosing: number }> {
+  const fromBooks = (account: string) => account === "cash" || account === "members" || isBankLedger(account);
+  const accounts = new Set([...previous.balances.keys(), ...current.balances.keys()].filter(fromBooks));
+  // As the cash book has it: last year kept as one bank account, and this
+  // year's openings share its closing between several, is no difference.
+  const lastBanks: Record<string, number> = { bank: 0 };
+  previous.balances.forEach((b, account) => {
+    if (isBankLedger(account)) lastBanks[account] = b.closing;
+  });
+  const nowBanks: Record<string, number> = { bank: 0 };
+  current.balances.forEach((b, account) => {
+    if (isBankLedger(account) && (account === "bank" || Math.abs(b.opening) > 0.004)) nowBanks[account] = b.opening;
+  });
+  const shared = !Object.keys(openingsFromLastYear(nowBanks, lastBanks)).length;
+  return Array.from(accounts)
+    .filter((account) => !(shared && isBankLedger(account)))
+    .map((account) => ({
+      account,
+      name: account === "members" ? "Members' dues less advances" : accountInfo(account, chart).name,
+      opening: current.balances.get(account)?.opening || 0,
+      lastClosing: previous.balances.get(account)?.closing || 0,
+    }))
+    .filter((d) => Math.abs(d.opening - d.lastClosing) > 0.004);
+}
+
+/**
+ * A year's books are kept in the app: it has income or expenditure of its
+ * own. A year that was only created, or holds nothing but opening figures,
+ * has no closing balances to bring forward and no figures to compare with.
+ */
+export const hasBooks = (result: AccountsResult | null | undefined): result is AccountsResult =>
+  !!result && result.income.length + result.expenditure.length > 0;
+
+/** The balance of the Income & Expenditure account a year closed with (as in its balance sheet). */
+export const closingGeneralFund = (result: AccountsResult): number =>
+  result.liabilities.find((l) => l.key === "generalFund")?.amount || 0;
 
 function formatSigned(n: number) {
   const value = Math.round(n * 100) / 100;
@@ -716,6 +992,12 @@ export function fdValue(fd: Pick<FixedDeposit, "principal" | "rate" | "startDate
   const compounded = fd.principal * Math.pow(1 + fd.rate / 400, quarters);
   return round2(compounded * (1 + (fd.rate / 100) * (rest / 365)));
 }
+
+/** The deposits the society held on a date. */
+export const fdsHeldOn = (fds: FixedDeposit[], date: number): FixedDeposit[] =>
+  fds
+    .filter((f) => f.startDate <= date && !(f.status === "closed" && (f.closedOn ?? 0) <= date))
+    .sort((a, b) => a.startDate - b.startDate);
 
 /** Interest that built up on a cumulative deposit between two dates. */
 export function fdInterestBetween(fd: FixedDeposit, from: number, to: number): number {

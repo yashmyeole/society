@@ -532,12 +532,21 @@ export function getFinancialYearRange(
 
 /**
  * The financial year before `current` among a society's years: the year
- * whose label starts one calendar year earlier, else the latest one created
- * before it.
+ * whose label starts one calendar year earlier. Years are entered in any
+ * order (old ones often last), so no other year stands in for it: when the
+ * year just before isn't in the app, there is none, and nothing is brought
+ * forward or compared.
+ *
+ * Only when the label can't be read, or with `nearest` (to copy a setup
+ * from, where any year will do), is it the latest year created before it.
  */
 export function findPreviousYear<
   T extends { id: string; year: string; createdAt?: number },
->(years: T[], current: { id: string; year?: string; createdAt?: number }) {
+>(
+  years: T[],
+  current: { id: string; year?: string; createdAt?: number },
+  options: { nearest?: boolean } = {},
+): T | undefined {
   const others = years.filter((y) => y.id !== current.id);
   const currentStart = getFinancialYearStart(current.year);
   if (currentStart) {
@@ -546,7 +555,7 @@ export function findPreviousYear<
         getFinancialYearStart(y.year)?.getFullYear() ===
         currentStart.getFullYear() - 1,
     );
-    if (match) return match;
+    if (match || !options.nearest) return match;
   }
   const currentCreated = current.createdAt ?? Number.POSITIVE_INFINITY;
   return others

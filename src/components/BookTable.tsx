@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { type Book, entryDetails, isMoneyOut } from "@/lib/books";
 import { formatDate } from "@/lib/dateFormat";
 import { formatMoney } from "@/lib/format";
@@ -24,7 +25,7 @@ export function BookTable({
   book: Book;
   emptyText: string;
   /** Name of the book, repeated on every page it takes in print. */
-  title?: string;
+  title?: ReactNode;
   /** Headings of the amounts paid and received. */
   moneyOut?: string;
   moneyIn?: string;
@@ -111,23 +112,26 @@ export function BookTable({
               );
             })
           )}
-        </tbody>
-        <tfoot>
+          {/*
+           * The totals are lines of the same body, not a <tfoot>: only so
+           * does a browser keep them with the last entries when the book
+           * runs over to another page.
+           */}
           {entries.length > 0 && (
-            <tr>
+            <tr className="closing table-total">
               <td colSpan={4}>Total</td>
               <td className="num text-out">{formatMoney(book.expense)}</td>
               <td className="num text-in">{formatMoney(book.income)}</td>
               <td className="num">{formatMoney(closing)}</td>
             </tr>
           )}
-          <tr>
+          <tr className="closing table-total">
             <td colSpan={6}>Closing balance</td>
             <td className={`num ${closing < 0 ? "text-out" : ""}`}>
               {formatMoney(closing)}
             </td>
           </tr>
-        </tfoot>
+        </tbody>
       </table>
     </div>
   );

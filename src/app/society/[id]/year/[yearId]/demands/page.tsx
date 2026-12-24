@@ -204,13 +204,14 @@ export default function DemandsPage() {
     return totals;
   }, [heads, statements]);
 
+  // To copy the charges from: last year, else the year entered before this one.
   const previousYear = useMemo(
     () =>
-      findPreviousYear(societyYears, {
-        id: yearId,
-        year: yearLabel,
-        createdAt: year?.createdAt,
-      }),
+      findPreviousYear(
+        societyYears,
+        { id: yearId, year: yearLabel, createdAt: year?.createdAt },
+        { nearest: true },
+      ),
     [societyYears, yearId, yearLabel, year],
   );
   const previousHeads = useMemo(

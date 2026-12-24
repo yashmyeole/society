@@ -125,6 +125,8 @@ export function useYearData(societyId: string, yearId: string) {
   const [members, setMembers] = useState<YearMember[]>([]);
   const [allTransactions, setAllTransactions] = useState<YearTransaction[]>([]);
   const [legacyOpening, setLegacyOpening] = useState<Record<string, number>>({});
+  /** The same for the year before, so that its books close with what its ledger carries forward. */
+  const [previousLegacyOpening, setPreviousLegacyOpening] = useState<Record<string, number>>({});
   const [version, setVersion] = useState(0);
 
   const reload = useCallback(() => setVersion((v) => v + 1), []);
@@ -182,17 +184,25 @@ export function useYearData(societyId: string, yearId: string) {
         list.sort((a, b) => a.date - b.date);
         setAllTransactions(list);
 
-        try {
-          const legacySnap = await get(ref(db, `personOpeningBalances/${societyId}/${yearId}`));
+        const legacyOf = async (id: string | undefined): Promise<Record<string, number>> => {
           const legacy: Record<string, number> = {};
-          if (legacySnap.exists()) {
-            Object.entries(legacySnap.val() as Record<string, number>).forEach(([name, value]) => {
-              legacy[decodeDbKey(name)] = Number(value) || 0;
-            });
+          if (!id) return legacy;
+          try {
+            const legacySnap = await get(ref(db, `personOpeningBalances/${societyId}/${id}`));
+            if (legacySnap.exists()) {
+              Object.entries(legacySnap.val() as Record<string, number>).forEach(([name, value]) => {
+                legacy[decodeDbKey(name)] = Number(value) || 0;
+              });
+            }
+          } catch {
+            // Not readable with the current rules: nothing to use.
           }
-          if (!cancelled) setLegacyOpening(legacy);
-        } catch {
-          // Not readable with the current rules: nothing to use.
+          return legacy;
+        };
+        const [legacy, previousLegacy] = await Promise.all([legacyOf(yearId), legacyOf(previous?.id)]);
+        if (!cancelled) {
+          setLegacyOpening(legacy);
+          setPreviousLegacyOpening(previousLegacy);
         }
       } catch (e) {
         console.error("Error loading year data:", e);
@@ -283,6 +293,7 @@ export function useYearData(societyId: string, yearId: string) {
     yearEntries,
     previousTransactions,
     legacyOpening,
+    previousLegacyOpening,
     demands,
     interest,
     statements,

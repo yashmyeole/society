@@ -346,8 +346,8 @@ export default function FundsPage() {
           {funds.length === 0 ? (
             <EmptyState
               icon="wallet"
-              title="No funds set up"
-              description="Add the sinking fund, repairs fund or others in Setup, and choose which charges or heads build them up."
+              title="No funds yet"
+              description="The Reserve Fund appears here once entrance fees, transfer fees or donations are received. Add the sinking fund, repairs fund or others in Setup, and choose which charges or heads build them up."
               action={
                 <Link href={`${base}/setup`} className="btn btn-primary">
                   Go to setup
@@ -370,7 +370,7 @@ export default function FundsPage() {
                   {funds.map((f) => (
                     <tr key={f.id}>
                       <td>
-                        <Link className="link font-medium" href={`${base}/accounts?view=ledger&account=fund:${f.id}`}>
+                        <Link className="link font-medium" href={`${base}/accounts?view=ledger&account=${encodeURIComponent(f.account)}`}>
                           {f.name}
                         </Link>
                       </td>

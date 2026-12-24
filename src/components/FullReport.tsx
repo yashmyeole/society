@@ -1,27 +1,80 @@
 "use client";
 
-import { useLayoutEffect } from "react";
+import { type ReactNode, useLayoutEffect } from "react";
 import { BookTable } from "@/components/BookTable";
 import { DocumentHeader } from "@/components/DocumentHeader";
 import { type LedgerLine, LedgerTable, TrialBalanceTable, ledgerOf } from "@/components/LedgerTable";
+import { ReportTable } from "@/components/ReportTable";
 import { StatementSheet } from "@/components/StatementSheet";
 import type { AccountsResult, ChartConfig } from "@/lib/accounts";
 import { bankLedger, isBankLedger } from "@/lib/banks";
-import { type Book, type MonthBooks, monthEnd, monthStart } from "@/lib/books";
+import { type MonthBooks, monthEnd, monthStart } from "@/lib/books";
 import { formatDate } from "@/lib/dateFormat";
 import { type Statement, type StatementId, accountsToPrint } from "@/lib/finalStatements";
 import { formatMoney, monthName } from "@/lib/format";
 import type { SocietyProfile } from "@/lib/society";
+import type { ExcelTable } from "@/lib/tableExcel";
+import { type ReportOptions, pageFootText } from "@/lib/yearEndReport";
 
-/** Up to this many lines a ledger or book is kept on one page. */
+/**
+ * Up to this many lines a ledger, book or list stays in one piece when it
+ * follows another on the same page.
+ */
 const KEEP_TOGETHER = 15;
 
 const hasEntries = (m: MonthBooks) => m.cash.entries.length > 0 || m.banks.some((b) => b.book.entries.length > 0);
 
 /**
+ * A ledger, book, schedule or account: one piece of a part of the report.
+ * `head`: whose page it is and of which part, printed on top when the piece
+ * starts a page of its own, so that a sheet taken out of the file still says
+ * where it belongs.
+ */
+function Unit({ lines, head, children }: { lines: number; head?: [society: string, part: string]; children: ReactNode }) {
+  return (
+    <section className={`print-unit ${lines <= KEEP_TOGETHER ? "print-keep" : ""}`}>
+      {head && (
+        <p className="unit-head" aria-hidden="true">
+          <span>{head[0]}</span>
+          <span>{head[1]}</span>
+        </p>
+      )}
+      {children}
+    </section>
+  );
+}
+
+/**
+ * A part of the report: starts on a new page, under the society's name.
+ * `paged`: each of its pieces can start on a new page too (ledgers, books).
+ */
+function Part({
+  society,
+  title,
+  subtitle,
+  paged,
+  children,
+}: {
+  society: SocietyProfile;
+  title: string;
+  subtitle: string;
+  paged?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <article className={`card print-part p-4 sm:p-6 ${paged ? "print-paged" : ""}`}>
+      <div className="print-head">
+        <DocumentHeader society={society} title={title} subtitle={subtitle} />
+      </div>
+      <div className="mt-4 space-y-6">{children}</div>
+    </article>
+  );
+}
+
+/**
  * Everything of a year in one document, for the auditor and the file: the
- * three statements, the trial balance, the ledger of every account, and the
- * bank and cash books month by month.
+ * three statements, the trial balance, the schedules, the members' dues,
+ * the ledger of every account, and the bank and cash books month by month.
  */
 export function FullReport({
   society,
@@ -30,6 +83,11 @@ export function FullReport({
   chart,
   statements,
   books,
+  schedules,
+  dues,
+  contribution,
+  memberAccounts,
+  options,
 }: {
   society: SocietyProfile;
   yearLabel: string;
@@ -37,6 +95,13 @@ export function FullReport({
   chart: ChartConfig;
   statements: Record<StatementId, Statement>;
   books: MonthBooks[];
+  /** Fixed assets, fixed deposits, funds. */
+  schedules: ExcelTable[];
+  /** The list of members' dues, how the year's contribution is worked out from it, and each member's own account. */
+  dues: ExcelTable;
+  contribution: ExcelTable | null;
+  memberAccounts: ExcelTable[];
+  options: ReportOptions;
 }) {
   // "Save as PDF" suggests the page's title as the file's name.
   useLayoutEffect(() => {
@@ -47,7 +112,10 @@ export function FullReport({
     };
   }, [society.name, yearLabel]);
 
+  const { parts } = options;
+  const name = society.name || "Society";
   const fy = `FY ${yearLabel}`;
+  const asOn = `as on ${formatDate(accounts.asOf)}`;
   const several = books.some((m) => m.banks.length > 1);
 
   // Every bank and cash entry is in the monthly books, so their ledgers only give each month's total.
@@ -63,37 +131,80 @@ export function FullReport({
         balance: book.closing,
       };
     });
-  const ledgers = accountsToPrint(accounts).map((info) => {
-    const ledger = ledgerOf(accounts, info.id, chart);
-    const monthly = info.id === "cash" || isBankLedger(info.id);
-    return {
-      id: info.id,
-      name: info.name,
-      note: monthly
-        ? `received (debit) and paid (credit) in each month; the entries are in the ${info.id === "cash" ? "cash" : "bank"} book`
-        : info.group,
-      ledger: monthly ? { ...ledger, lines: monthTotals(info.id) } : ledger,
-    };
-  });
+  const ledgers = parts.ledgers
+    ? accountsToPrint(accounts).map((info) => {
+        const ledger = ledgerOf(accounts, info.id, chart);
+        const monthly = info.id === "cash" || isBankLedger(info.id);
+        return {
+          id: info.id,
+          name: info.name,
+          note: monthly
+            ? `received (debit) and paid (credit) in each month; the entries are in the ${info.id === "cash" ? "cash" : "bank"} book`
+            : info.group,
+          ledger: monthly ? { ...ledger, lines: monthTotals(info.id) } : ledger,
+        };
+      })
+    : [];
+
+  // Foot of every page: whose report it is (the page number is in globals.css).
+  const foot = pageFootText([society.name, `Year-end report ${fy}`].filter(Boolean).join(" · "));
+  const footRule = `@bottom-left { content: "${foot}"; font-family: sans-serif; font-size: 8pt; color: #475569; }`;
 
   return (
-    <div className="report space-y-6">
-      <StatementSheet society={society} statement={statements.rp} />
-      <StatementSheet society={society} statement={statements.ie} />
-      <StatementSheet society={society} statement={statements.bs} />
+    <div className={`report space-y-6 ${options.newPages ? "report-new-pages" : ""}`}>
+      {parts.statements && (
+        <>
+          <StatementSheet society={society} statement={statements.rp} />
+          <StatementSheet society={society} statement={statements.ie} />
+          <StatementSheet society={society} statement={statements.bs} />
+        </>
+      )}
 
-      <article className="card print-part p-4 sm:p-6">
-        <DocumentHeader society={society} title="Trial balance" subtitle={`${fy} · as on ${formatDate(accounts.asOf)}`} />
-        <div className="mt-4">
+      {parts.trial && (
+        <Part society={society} title="Trial balance" subtitle={`${fy} · ${asOn}`}>
           <TrialBalanceTable trial={accounts.trial} />
-        </div>
-      </article>
+        </Part>
+      )}
 
-      <article className="card print-part p-4 sm:p-6">
-        <DocumentHeader society={society} title="Account ledgers" subtitle={`${fy} · ${ledgers.length} accounts`} />
-        <div className="mt-4 space-y-6">
+      {parts.schedules && schedules.length > 0 && (
+        <Part society={society} title="Schedules" subtitle={`To the balance sheet · ${fy}`}>
+          {schedules.map((table) => (
+            <Unit key={table.sheet} lines={table.rows.length + 2}>
+              <ReportTable table={table} title={table.title[1]} />
+            </Unit>
+          ))}
+        </Part>
+      )}
+
+      {parts.dues && dues.rows.length > 0 && (
+        <Part society={society} title="Members' dues" subtitle={`${fy} · ${asOn}`}>
+          <Unit lines={dues.rows.length + 3}>
+            <ReportTable table={dues} />
+          </Unit>
+          {contribution && (
+            <Unit lines={contribution.rows.length + 4}>
+              <div className="max-w-xl">
+                <ReportTable table={contribution} title={contribution.title[1]} />
+              </div>
+            </Unit>
+          )}
+        </Part>
+      )}
+
+      {parts.members && memberAccounts.length > 0 && (
+        <Part society={society} title="Members' accounts" subtitle={`${fy} · ${memberAccounts.length} members`} paged>
+          {memberAccounts.map((table, i) => (
+            <Unit key={i} lines={table.rows.length + 1} head={[name, `Members' accounts · ${fy}`]}>
+              <ReportTable table={table} title={table.title[1].replace(/^Member's account – /, "")} />
+            </Unit>
+          ))}
+        </Part>
+      )}
+
+      {ledgers.length > 0 && (
+        <Part society={society} title="Account ledgers" subtitle={`${fy} · ${ledgers.length} accounts`} paged>
           {ledgers.map((l) => (
-            <section key={l.id} className={l.ledger.lines.length <= KEEP_TOGETHER ? "print-keep" : ""}>
+            <Unit key={l.id} lines={l.ledger.lines.length + 2} head={[name, `Account ledgers · ${fy}`]}>
               <LedgerTable
                 title={
                   <>
@@ -102,38 +213,55 @@ export function FullReport({
                 }
                 ledger={l.ledger}
               />
-            </section>
+            </Unit>
           ))}
-        </div>
-      </article>
+        </Part>
+      )}
 
-      {books.filter(hasEntries).map((m) => (
-        <article key={m.month} className="card print-part p-4 sm:p-6">
-          <DocumentHeader society={society} title={monthName(monthStart(m.month))} subtitle={`Bank and cash books · ${fy}`} />
-          <div className="mt-4 space-y-6">
-            {m.banks.map(({ bank, book }) => (
-              <MonthBook key={bank.id} title={several ? `Bank book – ${bank.name}` : "Bank book"} book={book} />
-            ))}
-            <MonthBook title="Cash book" book={m.cash} />
-          </div>
-        </article>
-      ))}
+      {parts.books &&
+        books.filter(hasEntries).map((m) => {
+          const all = [
+            ...m.banks.map(({ bank, book }) => ({ id: bank.id, title: several ? `Bank book – ${bank.name}` : "Bank book", book })),
+            { id: "cash", title: "Cash book", book: m.cash },
+          ];
+          const idle = all.filter((b) => !b.book.entries.length);
+          const month = monthName(monthStart(m.month));
+          return (
+            <Part key={m.month} society={society} title={month} subtitle={`Bank and cash books · ${fy}`} paged>
+              {idle.length > 0 && (
+                <div className="space-y-1 text-sm text-slate-700">
+                  {idle.map((b) => (
+                    <p key={b.id}>
+                      <span className="font-semibold text-slate-900">{b.title}:</span> no entries this month, balance{" "}
+                      {formatMoney(b.book.closing)}.
+                    </p>
+                  ))}
+                </div>
+              )}
+              {all
+                .filter((b) => b.book.entries.length > 0)
+                .map((b) => (
+                  <Unit key={b.id} lines={b.book.entries.length + 3} head={[name, `Bank and cash books · ${fy}`]}>
+                    {/* Not "debit" and "credit": the ledgers before it use them the other way round. */}
+                    <BookTable
+                      // With the month: a book can start a page of its own, or run over to the next.
+                      title={
+                        <>
+                          {b.title} <span className="text-xs font-normal text-slate-500">– {month}</span>
+                        </>
+                      }
+                      book={b.book}
+                      emptyText=""
+                      moneyOut="Paid"
+                      moneyIn="Received"
+                    />
+                  </Unit>
+                ))}
+            </Part>
+          );
+        })}
+
+      <style>{`@media print { @page report { ${footRule} } @page report-wide { ${footRule} } }`}</style>
     </div>
-  );
-}
-
-function MonthBook({ title, book }: { title: string; book: Book }) {
-  if (!book.entries.length) {
-    return (
-      <p className="text-sm text-slate-700">
-        <span className="font-semibold text-slate-900">{title}:</span> no entries this month, balance {formatMoney(book.closing)}.
-      </p>
-    );
-  }
-  return (
-    <section className={book.entries.length <= KEEP_TOGETHER ? "print-keep" : ""}>
-      {/* Not "debit" and "credit": the ledgers before it use them the other way round. */}
-      <BookTable title={title} book={book} emptyText="" moneyOut="Paid" moneyIn="Received" />
-    </section>
   );
 }

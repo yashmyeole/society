@@ -32,6 +32,7 @@ export function LastYearDialog({
   label,
   heads,
   figures,
+  booksLabel,
   onClose,
   onSaved,
 }: {
@@ -39,6 +40,8 @@ export function LastYearDialog({
   yearId: string;
   /** The year before, e.g. "2024-2025". */
   label: string;
+  /** That year when its own books are kept in the app, e.g. "FY 2024-2025": used when nothing is typed. */
+  booksLabel?: string;
   /** Heads to offer, in the order of the account. */
   heads: LastYearHeads;
   figures: LastYearFigures | null | undefined;
@@ -61,18 +64,7 @@ export function LastYearDialog({
   const total = (side: Side) => lines[side].reduce((s, l) => s + (Number(l.amount) || 0), 0);
   const excess = total("income") - total("expenditure");
 
-  const save = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (SIDES.some(({ id }) => lines[id].some((l) => Number(l.amount) && !l.name.trim()))) {
-      setError("Write the name of each head you added.");
-      return;
-    }
-    const amounts = (side: Side) => {
-      const out: Record<string, number> = {};
-      lines[side].forEach((l) => (out[l.name.trim()] = (out[l.name.trim()] || 0) + (Number(l.amount) || 0)));
-      return out;
-    };
-    const after = lastYearFigures(amounts("expenditure"), amounts("income"));
+  const write = async (after: LastYearFigures | null) => {
     setBusy(true);
     setError("");
     try {
@@ -94,6 +86,25 @@ export function LastYearDialog({
       setError(saveErrorMessage(err));
       setBusy(false);
     }
+  };
+
+  const save = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (SIDES.some(({ id }) => lines[id].some((l) => Number(l.amount) && !l.name.trim()))) {
+      setError("Write the name of each head you added.");
+      return;
+    }
+    const amounts = (side: Side) => {
+      const out: Record<string, number> = {};
+      lines[side].forEach((l) => (out[l.name.trim()] = (out[l.name.trim()] || 0) + (Number(l.amount) || 0)));
+      return out;
+    };
+    void write(lastYearFigures(amounts("expenditure"), amounts("income")));
+  };
+
+  const remove = () => {
+    if (!window.confirm(`Remove the typed figures of ${label}?${booksLabel ? ` The books of ${booksLabel} kept in the app are used then.` : " The column stays empty then."}`)) return;
+    void write(null);
   };
 
   return (
@@ -158,6 +169,11 @@ export function LastYearDialog({
         </div>
         {error && <Alert tone="danger">{error}</Alert>}
         <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+          {figures && Object.keys(figures).length > 0 && (
+            <button type="button" className="btn btn-danger-ghost sm:mr-auto" disabled={busy} onClick={remove}>
+              Remove these figures
+            </button>
+          )}
           <button type="button" className="btn btn-secondary" onClick={onClose}>
             Cancel
           </button>

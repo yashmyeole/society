@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { flushSync } from "react-dom";
 import Link from "next/link";
 import { useParams } from "next/navigation";
@@ -13,7 +13,17 @@ import { StatementSheet } from "@/components/StatementSheet";
 import { TallyExport } from "@/components/TallyExport";
 import { Alert, PageHeader, PageLoader } from "@/components/ui";
 import { useYearAccess } from "@/context/SocietyAccess";
-import { accountInfo, isDebitNature } from "@/lib/accounts";
+import {
+  accountInfo,
+  closingGeneralFund,
+  hasBooks,
+  headKey,
+  isDebitNature,
+  isReserveHead,
+  openingBookDifferences,
+  openingDifferences,
+} from "@/lib/accounts";
+import { assetRegister, purchasesInExpenses } from "@/lib/assets";
 import { bankAccountsOf, bankIdOf, bankOpenings } from "@/lib/banks";
 import { monthlyBooks } from "@/lib/books";
 import { formatDate } from "@/lib/dateFormat";
@@ -31,6 +41,58 @@ import { type FileKind, saveTables } from "@/lib/reportFiles";
 import { AutoDownload } from "@/components/AutoDownload";
 import { chartFor, useAccounts, usePreviousAccounts } from "@/lib/useAccounts";
 import { useYearData } from "@/lib/useYearData";
+import {
+  REPORT_PARTS,
+  type ReportOptions,
+  chargesToMembers,
+  defaultReportOptions,
+  memberAccountTables,
+  membersContributionTable,
+  membersDuesTable,
+  membersOfYear,
+  readReportOptions,
+  scheduleTables,
+} from "@/lib/yearEndReport";
+
+/** The choices of the full report, kept in this browser. */
+const OPTIONS_KEY = "fullReportOptions";
+
+/**
+ * The print rules are written for Chrome and Edge. Safari, and every browser
+ * on an iPhone or iPad (all of them are Safari inside), prints each page
+ * upright and without page numbers, so the statements with last year's
+ * column come out cramped. Firefox has no page numbers either and doesn't
+ * keep a total with its last lines. Said on the page, because the print
+ * rules cannot change it.
+ */
+const never = () => () => {};
+const printsAs = (): "apple" | "other" | "" => {
+  const vendor = navigator.vendor || "";
+  // Chrome, Edge and the other browsers built on Chrome.
+  return /^Google/.test(vendor) ? "" : /^Apple/.test(vendor) ? "apple" : "other";
+};
+
+function PrintHint({ className = "" }: { className?: string }) {
+  const browser = useSyncExternalStore(never, printsAs, () => "" as const);
+  if (!browser) return null;
+  return (
+    <p className={`no-print text-xs text-slate-600 ${className}`}>
+      {browser === "apple" ? (
+        <>
+          <span className="font-medium text-slate-900">Printing from Safari, an iPhone or an iPad?</span> They print every
+          page upright and leave out the page numbers. Choose “Landscape” in the print window, or print from Chrome or
+          Edge on a computer: there the wide statements turn sideways by themselves and every page is numbered.
+        </>
+      ) : (
+        <>
+          <span className="font-medium text-slate-900">Printing from this browser?</span> It may leave out the page
+          numbers and put a total on the page after its last lines. Chrome or Edge on a computer print the report as
+          it is laid out here.
+        </>
+      )}
+    </p>
+  );
+}
 
 /** "all": every part under each other, for one print. */
 type View = "rp" | "ie" | "bs" | "tb" | "ledger" | "all";
@@ -64,6 +126,17 @@ export default function FinalAccountsPage() {
   const [view, setView] = useState<View>(viewFromUrl);
   const [account, setAccount] = useState<string>(() => fromUrl("account") || "bank");
   const [typingLastYear, setTypingLastYear] = useState(false);
+  const [options, setOptions] = useState<ReportOptions>(() =>
+    typeof window === "undefined" ? defaultReportOptions() : readReportOptions(window.localStorage.getItem(OPTIONS_KEY)),
+  );
+  const choose = (next: ReportOptions) => {
+    setOptions(next);
+    try {
+      window.localStorage.setItem(OPTIONS_KEY, JSON.stringify(next));
+    } catch {
+      // Private browsing: the choice holds for this visit only.
+    }
+  };
 
   // The view is kept in the address, so the browser's Back leaves the full report.
   useEffect(() => {
@@ -99,11 +172,26 @@ export default function FinalAccountsPage() {
             demands: data.demands,
             chart,
             members: data.members,
+            fds: data.fds,
           }
         : null,
-    [accounts, previousAccounts, data.previousYear, data.year, data.transactions, data.statements, data.demands, data.members, chart],
+    [accounts, previousAccounts, data.previousYear, data.year, data.transactions, data.statements, data.demands, data.members, data.fds, chart],
   );
   const statements = useMemo(() => (input ? buildFinalStatements(input) : null), [input]);
+
+  /** What goes with the statements: the schedules, the members' dues and each member's account. */
+  const lists = useMemo(() => {
+    const range = getFinancialYearRange(data.year?.year);
+    if (!accounts || !range || !data.year) return null;
+    const heading = { society: data.society.name || "Society", yearLabel: data.year.year, start: range.start, asOf: accounts.asOf };
+    const members = membersOfYear(data.statements.values(), data.year.year);
+    return {
+      schedules: scheduleTables({ accounts, chart, fds: data.fds, ...heading }),
+      dues: membersDuesTable(members, accounts.yearOver, heading),
+      contribution: membersContributionTable(members, accounts.yearOver, heading, chargesToMembers(accounts, chart)),
+      memberAccounts: view === "all" && options.parts.members ? memberAccountTables(members, heading) : [],
+    };
+  }, [accounts, chart, data.year, data.society.name, data.statements, data.fds, view, options.parts.members]);
 
   /** The bank and cash books of every month, for the full report. */
   const books = useMemo(() => {
@@ -134,7 +222,7 @@ export default function FinalAccountsPage() {
   );
 
   if (data.loading) return <div className="page"><PageLoader /></div>;
-  if (data.error || !accounts || !input || !statements) {
+  if (data.error || !accounts || !input || !statements || !lists) {
     return (
       <div className="page">
         <Alert tone="danger">{data.error || "This financial year's dates couldn't be read."}</Alert>
@@ -147,9 +235,23 @@ export default function FinalAccountsPage() {
   const societyName = data.society.name || "Society";
   const difference = statements.bs.right.total - statements.bs.left.total;
   const lastYear = statements.ie.previous || "last year";
-  const lastYearInApp = !!previousAccounts && previousAccounts.income.length + previousAccounts.expenditure.length > 0;
+  const lastYearInApp = hasBooks(previousAccounts);
+  const lastYearTyped = Object.keys(data.year?.lastYearFigures || {}).length > 0;
   const tbDebit = accounts.trial.reduce((s, t) => s + t.debit, 0);
   const tbCredit = accounts.trial.reduce((s, t) => s + t.credit, 0);
+  // Locked before entrance fees and the like went to the Reserve Fund: still income here, as audited.
+  const asAudited =
+    chart.defaults === 1 && accounts.income.filter((l) => isReserveHead(l.label) && !chart.heads?.[headKey("income", l.label)]);
+  const notDepreciated = accounts.yearOver ? assetRegister(accounts, chart).filter((a) => a.worked > 0 && a.depreciation < 0.005) : [];
+  const maybeBought = purchasesInExpenses(accounts, chart);
+  // Only once last year is over: until then it has no closing balances to start from.
+  const lastYearClosed = lastYearInApp && !!previousAccounts?.yearOver;
+  const notBroughtForward =
+    previousAccounts && lastYearClosed ? openingDifferences(previousAccounts, data.year?.openingBalances, chart) : [];
+  const hasOpening = Object.keys(data.year?.openingBalances || {}).length > 0;
+  // Cash, bank and members: from the cash book and the members' ledgers, not from Setup.
+  const booksDiffer = previousAccounts && lastYearClosed ? openingBookDifferences(previousAccounts, accounts, chart) : [];
+  const lastClosingFund = previousAccounts ? closingGeneralFund(previousAccounts) : 0;
 
   const exportExcel = (kind: FileKind = "excel") => {
     const tables: ExcelTable[] = [
@@ -166,6 +268,9 @@ export default function FinalAccountsPage() {
         rows: accounts.trial.map((t) => [t.info.name, t.info.group, t.debit || null, t.credit || null]),
         footer: [["Total", "", Math.round(tbDebit * 100) / 100, Math.round(tbCredit * 100) / 100]],
       },
+      ...lists.schedules,
+      ...(lists.dues.rows.length ? [lists.dues] : []),
+      ...(lists.contribution ? [lists.contribution] : []),
     ];
     saveTables(kind, tables, fileName("Final accounts", data.society.name || "society", data.year?.year || ""));
   };
@@ -185,7 +290,7 @@ export default function FinalAccountsPage() {
         <div className="no-print">
           <PageHeader
             title={`Full report – ${fy}`}
-            description="The three statements, the trial balance, the ledger of every account, and the bank and cash books month by month. To keep it as a file, choose “Save as PDF” in the print window."
+            description="The three statements, the trial balance, the schedules, the members' dues, the ledger of every account, and the bank and cash books month by month. To keep it as a file, choose “Save as PDF” in the print window."
             actions={
               <>
                 <button type="button" className="btn btn-secondary" onClick={() => show("rp")}>
@@ -197,6 +302,47 @@ export default function FinalAccountsPage() {
               </>
             }
           />
+          <section className="card mb-6 p-4 sm:p-5" aria-label="What to print">
+            <h2 className="text-base font-semibold text-slate-900">What to print</h2>
+            <div className="mt-3 grid gap-x-6 gap-y-2 sm:grid-cols-2">
+              {REPORT_PARTS.map((part) => (
+                <label key={part.id} className="flex items-start gap-2 text-sm text-slate-800">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5 h-4 w-4"
+                    checked={options.parts[part.id]}
+                    onChange={(e) => choose({ ...options, parts: { ...options.parts, [part.id]: e.target.checked } })}
+                  />
+                  <span>
+                    {part.label}
+                    {part.id === "members" && (
+                      <span className="block text-xs text-slate-500">
+                        The members&apos; own ledger, one account after the other: many pages.
+                      </span>
+                    )}
+                  </span>
+                </label>
+              ))}
+            </div>
+            <label className="mt-4 flex items-start gap-2 border-t border-slate-200 pt-4 text-sm text-slate-800">
+              <input
+                type="checkbox"
+                className="mt-0.5 h-4 w-4"
+                checked={options.newPages}
+                onChange={(e) => choose({ ...options, newPages: e.target.checked })}
+              />
+              <span>
+                <span className="font-medium text-slate-900">Start every ledger and every book on a new page</span>
+                <span className="block text-xs text-slate-500">
+                  Each account and each month&apos;s bank or cash book opens its own page, with the society&apos;s name
+                  on top, the way a book of accounts is kept. Untick to save paper: they then follow each other on a
+                  page, and none is cut off from its heading or its total. The statements, the trial balance, the
+                  schedules and the members&apos; dues start a new page either way.
+                </span>
+              </span>
+            </label>
+            <PrintHint className="mt-4 border-t border-slate-200 pt-4" />
+          </section>
         </div>
         <FullReport
           society={data.society}
@@ -205,6 +351,11 @@ export default function FinalAccountsPage() {
           chart={chart}
           statements={statements}
           books={books}
+          schedules={lists.schedules}
+          dues={lists.dues}
+          contribution={lists.contribution}
+          memberAccounts={lists.memberAccounts}
+          options={options}
         />
       </div>
     );
@@ -257,11 +408,106 @@ export default function FinalAccountsPage() {
           }
         />
         <div className="mb-5 space-y-3">
-          {accounts.checks.map((c, i) => (
-            <Alert key={i} tone={c.tone}>
-              {c.text}
+          {accounts.checks
+            // Said more exactly below, when last year's books are in the app.
+            .filter((c) => !(notBroughtForward.length > 0 && !hasOpening && c.text.startsWith("No opening balances")))
+            .map((c, i) => (
+              <Alert key={i} tone={c.tone}>
+                {c.text}
+              </Alert>
+            ))}
+          {notBroughtForward.length > 0 && (
+            <Alert
+              tone="warning"
+              title={
+                hasOpening
+                  ? `The opening balances aren't what FY ${data.previousYear?.year} closed with`
+                  : `FY ${data.previousYear?.year}'s closing balances aren't brought forward yet`
+              }
+              action={
+                <Link href={`${base}/setup`} className="btn btn-secondary btn-sm">
+                  Opening balances
+                </Link>
+              }
+            >
+              {hasOpening ? (
+                <>
+                  {notBroughtForward
+                    .slice(0, 3)
+                    .map((d) => `${d.name}: ${formatMoney(d.opening)} now, ${formatMoney(d.lastClosing)} at the end of last year`)
+                    .join("; ")}
+                  {notBroughtForward.length > 3 ? `; and ${notBroughtForward.length - 3} more` : ""}. In Setup, bring the
+                  balances forward again.
+                </>
+              ) : (
+                <>
+                  Last year closed with {notBroughtForward.length} balance{notBroughtForward.length === 1 ? "" : "s"}{" "}
+                  (funds, deposits, assets …) that this year doesn&apos;t start with yet, so the balance sheet below is
+                  incomplete. In Setup, press “Bring forward”.
+                </>
+              )}
             </Alert>
-          ))}
+          )}
+          {booksDiffer.length > 0 && (
+            <Alert
+              tone="warning"
+              title={`This year doesn't start where FY ${data.previousYear?.year} ended`}
+              action={
+                <Link href={`${base}/${booksDiffer.some((d) => d.account !== "members") ? "cashbook" : "ledger"}`} className="btn btn-secondary btn-sm">
+                  {booksDiffer.some((d) => d.account !== "members") ? "Cash & bank" : "Member ledger"}
+                </Link>
+              }
+            >
+              {booksDiffer
+                .slice(0, 4)
+                .map((d) => `${d.name}: ${formatMoney(d.opening)} on the first day, ${formatMoney(d.lastClosing)} at the end of last year`)
+                .join("; ")}
+              {booksDiffer.length > 4 ? `; and ${booksDiffer.length - 4} more` : ""}.
+              {Math.abs(accounts.openingGeneralFund - lastClosingFund) > 0.004 &&
+                notBroughtForward.length === 0 &&
+                ` So the Income & Expenditure balance “as per last balance sheet” is ${formatMoney(accounts.openingGeneralFund)} here, but last year closed with ${formatMoney(lastClosingFund)}.`}{" "}
+              The opening cash and bank balances are set in Cash &amp; bank (“Use last year&apos;s closing”), the
+              members&apos; opening dues in the Member ledger (“Carry forward”).
+            </Alert>
+          )}
+          {maybeBought.length > 0 && (
+            <Alert
+              tone="info"
+              title="Was an asset bought this year?"
+              action={
+                <Link href={`${base}/assets`} className="btn btn-secondary btn-sm">
+                  Assets &amp; depreciation
+                </Link>
+              }
+            >
+              {maybeBought.map((p) => `${formatMoney(p.amount)} under “${p.head}”`).join(", ")}{" "}
+              {maybeBought.length === 1 ? "is" : "are"} in this year&apos;s expenses, and {maybeBought.length === 1 ? "that is" : "those are"}{" "}
+              also the name{maybeBought.length === 1 ? "" : "s"} of {maybeBought.length === 1 ? "a fixed asset" : "fixed assets"}. If
+              the money bought something new (not a repair), choose “Bought this year” there: the cost then goes to the
+              balance sheet, and only its depreciation is an expense.
+            </Alert>
+          )}
+          {notDepreciated.length > 0 && (
+            <Alert
+              tone="info"
+              title="Depreciation isn't charged yet"
+              action={
+                <Link href={`${base}/assets`} className="btn btn-secondary btn-sm">
+                  Assets &amp; depreciation
+                </Link>
+              }
+            >
+              {notDepreciated.map((a) => `${a.name} (${a.rate}%)`).join(", ")}: the year&apos;s depreciation is worked out
+              and waiting to be charged.
+            </Alert>
+          )}
+          {asAudited && asAudited.length > 0 && (
+            <Alert tone="info" title="Shown as it was audited">
+              This year was locked when {asAudited.map((l) => l.label).join(", ")} still counted as income. In years that
+              aren&apos;t locked they go to the Reserve Fund in the balance sheet. To change this year too, unlock it and
+              lock it again.
+            </Alert>
+          )}
         </div>
         <div className="mb-5 grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1 sm:flex" role="tablist" aria-label="Statement">
           {VIEWS.map((v) => (
@@ -285,18 +531,19 @@ export default function FinalAccountsPage() {
 
       {view === "ie" && (
         <StatementSheet society={data.society} statement={statements.ie} onOpen={openLedger}>
-          {!lastYearInApp && (
+          {(lastYearTyped || !lastYearInApp) && (
             <p className="no-print mt-3 text-sm text-slate-600">
-              {data.year?.lastYearFigures
-                ? `The figures of ${lastYear} were typed in. `
+              {lastYearTyped
+                ? `The figures of ${lastYear} were typed in from its printed account. `
                 : `The ${lastYear} column is empty because that year's entries aren't in the app. `}
               {canEdit && (
                 <button type="button" className="link" onClick={() => setTypingLastYear(true)}>
-                  {data.year?.lastYearFigures ? "Change them" : `Enter the figures of ${lastYear}`}
+                  {lastYearTyped ? "Change them" : `Enter the figures of ${lastYear}`}
                 </button>
               )}
             </p>
           )}
+          <PrintHint className="mt-3" />
         </StatementSheet>
       )}
 
@@ -307,6 +554,18 @@ export default function FinalAccountsPage() {
               ? "Both sides agree."
               : `The two sides differ by ${formatMoney(difference)}. Check the adjustments.`}
           </p>
+          <p className="no-print mt-1 text-sm text-slate-600">
+            The {statements.bs.previous} column is the opening balances: last year&apos;s balance sheet as entered in{" "}
+            <Link href={`${base}/setup`} className="link">
+              Setup
+            </Link>
+            . Assets and their depreciation are in{" "}
+            <Link href={`${base}/assets`} className="link">
+              Assets &amp; depreciation
+            </Link>
+            .
+          </p>
+          <PrintHint className="mt-3" />
         </StatementSheet>
       )}
 
@@ -345,6 +604,7 @@ export default function FinalAccountsPage() {
           label={lastYear}
           heads={lastYearHeads(input)}
           figures={data.year?.lastYearFigures}
+          booksLabel={lastYearInApp ? `FY ${data.previousYear?.year}` : undefined}
           onClose={() => setTypingLastYear(false)}
           onSaved={() => {
             setTypingLastYear(false);

@@ -431,11 +431,27 @@ input[type="date"]::-webkit-outer-spin-button {
   .table tbody tr:hover td {
     background: #f8fafc;
   }
-  .table tfoot td {
+  /* Totals: a <tfoot>, or the last lines of the body (tables of the year-end report) */
+  .table tfoot td,
+  .table tbody tr.table-total td {
     padding: 0.75rem 1rem;
     border-top: 2px solid var(--border);
+    border-bottom: none;
     background: var(--surface-muted);
     font-weight: 700;
+  }
+  /* Remarks under a table: its last line, without the look of one */
+  .table tbody tr.table-notes td {
+    padding: 0.5rem 0 0;
+    border: 0;
+    background: none;
+    color: #475569;
+    font-size: 0.75rem;
+    line-height: 1.4;
+    white-space: normal;
+  }
+  .table tbody tr.table-notes p + p {
+    margin-top: 0.25rem;
   }
   /* Name of the account or book above its columns */
   .table thead th.table-title {
@@ -446,13 +462,24 @@ input[type="date"]::-webkit-outer-spin-button {
     white-space: normal;
   }
 
+  /* Whose page it is: only on paper, where a ledger or book starts a page of its own. */
+  .unit-head {
+    display: none;
+  }
+
+  /* Lists with long column names (members' dues, schedules) */
+  .table.report-table thead th {
+    white-space: normal;
+    vertical-align: bottom;
+  }
+
   /*
    * Year-end statements with two sides, ruled like the paper ones: lines
    * between the columns, none between the rows.
    */
   .statement {
     width: 100%;
-    border: 1px solid #64748b;
+    /* The cells draw the frame: on paper the signatures are a last line below it. */
     border-collapse: collapse;
     font-size: 0.8125rem;
     line-height: 1.4;
@@ -465,6 +492,7 @@ input[type="date"]::-webkit-outer-spin-button {
     vertical-align: top;
   }
   .statement th {
+    border-top: 1px solid #64748b;
     border-bottom: 1px solid #64748b;
     font-weight: 700;
     text-align: center;
@@ -479,7 +507,16 @@ input[type="date"]::-webkit-outer-spin-button {
   }
   .statement .total td {
     border-top: 1px solid #64748b;
+    border-bottom: 1px solid #64748b;
     font-weight: 700;
+  }
+  /* The signatures as the table's last line: on paper only (StatementSheet). */
+  .statement .signature-row {
+    display: none;
+  }
+  .statement .signature-row td {
+    padding: 0;
+    border: 0;
   }
 
   /* ------------------------------------------------------------------ */
@@ -634,10 +671,34 @@ input[type="date"]::-webkit-outer-spin-button {
     border-radius: 0 !important;
     box-shadow: none !important;
   }
+  /*
+   * A statement printed on its own. Its margins are named, though empty:
+   * Chrome then leaves out its own date, page title and web address, which
+   * have no place on a sheet that gets signed.
+   */
+  @page statement {
+    size: A4;
+    margin: 12mm;
+    @top-left {
+      content: "";
+    }
+    @bottom-left {
+      content: "";
+    }
+  }
   /* Statements with last year's figures need the paper sideways. */
   @page wide {
     size: A4 landscape;
     margin: 12mm;
+    @top-left {
+      content: "";
+    }
+    @bottom-left {
+      content: "";
+    }
+  }
+  .print-part {
+    page: statement;
   }
   .print-wide {
     page: wide;
@@ -646,23 +707,66 @@ input[type="date"]::-webkit-outer-spin-button {
     /* A little narrower than the page, which would cut off the border. */
     width: calc(100% - 2px);
     margin-inline: 1px;
-    font-size: 9pt;
-    line-height: 1.25;
+    font-size: 8.5pt;
+    line-height: 1.2;
   }
   .statement th,
   .statement td {
-    padding-top: 0.125rem;
-    padding-bottom: 0.125rem;
+    padding-top: 0.3mm;
+    padding-bottom: 0.3mm;
+  }
+  /*
+   * Close-set on paper, so that a balance sheet with its signatures keeps
+   * to one sheet whenever it can: a few lines alone on a second sheet are
+   * hard to sign and easy to lose.
+   */
+  .statement-head {
+    margin-bottom: 3mm !important;
+  }
+  .signatures {
+    margin-top: 5mm !important;
+  }
+  .signature-space {
+    margin-top: 13mm !important;
+  }
+  /*
+   * Where a page may end. A row is never cut in two; the title of a group
+   * stays with the line below it, and the line with a group's total with
+   * the line above it; the last two lines, the total and the signatures go
+   * to the next sheet together. The signatures are a line of
+   * the table for that: Chrome keeps lines of one table body together on
+   * every page, but cuts a block that follows a table through the middle
+   * once the table has run over a page.
+   */
+  .statement tr {
+    break-inside: avoid;
+  }
+  .statement tr.keep-next {
+    break-after: avoid;
+  }
+  .statement tr.keep-prev,
+  .statement tr.total,
+  .statement tr.signature-row {
+    break-before: avoid;
+  }
+  .statement tr:has(+ tr.total) {
+    break-before: avoid;
+  }
+  .statement .signature-row {
+    display: table-row;
   }
   .signatures {
     break-inside: avoid;
-    break-before: avoid;
   }
 
   /* The full report (Final accounts → Print all): numbered pages, each part on a new one. */
   @page report {
     size: A4;
     margin: 12mm;
+    /* Declared, though empty: Chrome then leaves its own date and title line off the top. */
+    @top-left {
+      content: "";
+    }
     @bottom-right {
       content: "Page " counter(page) " of " counter(pages);
       font-family: sans-serif;
@@ -672,20 +776,88 @@ input[type="date"]::-webkit-outer-spin-button {
   @page report-wide {
     size: A4 landscape;
     margin: 12mm;
+    /* Declared, though empty: Chrome then leaves its own date and title line off the top. */
+    @top-left {
+      content: "";
+    }
     @bottom-right {
       content: "Page " counter(page) " of " counter(pages);
       font-family: sans-serif;
       font-size: 8pt;
     }
   }
-  .report > * {
+  .report > .print-part {
     page: report;
   }
   .report > .print-wide {
     page: report-wide;
   }
-  .report > * + * {
+  .report > .print-part + .print-part {
     break-before: page;
+  }
+  /*
+   * Every ledger, book and member's account on a page of its own (a choice
+   * on the page). The schedules are short and read together: they follow
+   * each other, each in one piece.
+   */
+  .report-new-pages .print-paged .print-unit + .print-unit {
+    break-before: page;
+  }
+  /* Such a page says on top whose it is and of which part of the report. */
+  .report-new-pages .print-paged .print-unit + .print-unit > .unit-head {
+    display: flex;
+    justify-content: space-between;
+    gap: 6mm;
+    margin-bottom: 4mm;
+    padding-bottom: 1mm;
+    border-bottom: 1px solid #94a3b8;
+    color: #0f172a;
+    font-size: 8.5pt;
+    font-weight: 600;
+    break-after: avoid;
+  }
+  .report .unit-head > :first-child {
+    text-transform: uppercase;
+    letter-spacing: 0.02em;
+  }
+  .report .unit-head > :last-child {
+    font-weight: 400;
+    text-align: right;
+  }
+  /*
+   * No heading left alone at the foot of a page, no total alone at the top
+   * of the next: the name of a part stays with what follows it, the column
+   * headings with the first two lines, and the lines that close a table
+   * (totals, closing balance, remarks) with the two lines before them.
+   * Chrome keeps lines together on every page only within one table body,
+   * which is why the closing lines are part of it (ReportTable, BookTable).
+   */
+  .report .print-head {
+    break-after: avoid;
+  }
+  .report .table thead,
+  .report .table tbody tr:first-child {
+    break-after: avoid;
+  }
+  .report .table tbody tr:last-child,
+  .report .table tbody tr.closing {
+    break-before: avoid;
+  }
+  .report .table tbody tr:has(+ tr.closing) {
+    break-before: avoid;
+  }
+  /*
+   * A ledger or book that follows another on the same page starts there only
+   * if its name, its column headings and three lines have room; otherwise on
+   * the next page. An empty block of that height which takes no room itself
+   * does this in every browser (Safari knows no "keep with the next line").
+   */
+  .report .print-unit::before {
+    content: "";
+    display: block;
+    height: 28mm;
+    margin-bottom: -28mm;
+    break-inside: avoid;
   }
   .report .table {
     font-size: 8.5pt;
@@ -700,6 +872,10 @@ input[type="date"]::-webkit-outer-spin-button {
   }
   .report .table th.table-title {
     font-size: 10pt;
+  }
+  .report .table tbody tr.table-notes td {
+    padding: 1.5mm 0 0 !important;
+    font-size: 7.5pt;
   }
   .report .table tr {
     break-inside: avoid;

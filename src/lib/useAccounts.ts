@@ -55,7 +55,7 @@ export function usePreviousAccounts(data: YearDataResult): AccountsResult | null
       yearLabel: prev.year,
       demands,
       memberDues: prev.memberDues || {},
-      legacyOpeningByName: {},
+      legacyOpeningByName: data.previousLegacyOpening,
       transactions: data.previousTransactions,
       interest: normaliseInterest(prev.interest),
     });
@@ -73,5 +73,5 @@ export function usePreviousAccounts(data: YearDataResult): AccountsResult | null
       opening: prev.openingBalances,
       journals: prev.journals,
     });
-  }, [data.previousYear, data.members, data.previousTransactions, chart, now]);
+  }, [data.previousYear, data.members, data.previousTransactions, data.previousLegacyOpening, chart, now]);
 }

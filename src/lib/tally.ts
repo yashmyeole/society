@@ -69,6 +69,8 @@ function tallyGroup(account: string, chart?: ChartConfig): string {
   if (isBankLedger(account)) return GROUPS.bank;
   if (GROUPS[account]) return GROUPS[account];
   const info = accountInfo(account, chart);
+  // The society's own assets kept for years (pump, furniture, CCTV …).
+  if (info.group === "Fixed assets") return GROUPS.fixedAssets;
   switch (info.type) {
     case "income":
       return "Indirect Incomes";
@@ -116,7 +118,8 @@ export function buildTallyBooks(input: {
     taken.add(name.toLowerCase());
     return name;
   };
-  const KIND: Record<string, string> = { income: "income", expense: "expense", fund: "fund" };
+  // An asset is often named like the expense head it was bought under ("Water Pump").
+  const KIND: Record<string, string> = { income: "income", expense: "expense", fund: "fund", asset: "asset", liability: "liability" };
 
   // Ledgers ---------------------------------------------------------------------
   const ledgerOf = new Map<string, TallyLedger>();

@@ -3,7 +3,7 @@
 // amount is made up.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { accountLedger, buildAccounts, headKey } from "../../src/lib/accounts.ts";
+import { accountLedger, buildAccounts, hasBooks, headKey } from "../../src/lib/accounts.ts";
 import { bankAccountsOf, bankBalances, bankOpenings } from "../../src/lib/banks.ts";
 import { bookOf, entryDetails, monthlyBooks } from "../../src/lib/books.ts";
 import { cashBalances } from "../../src/lib/cash.ts";
@@ -14,7 +14,9 @@ import {
   lastYearFigures,
   lastYearHeads,
   pairedRows,
+  shownFigures,
   statementTable,
+  tiedLines,
   yearLabelBefore,
 } from "../../src/lib/finalStatements.ts";
 
@@ -207,13 +209,35 @@ describe("income & expenditure", () => {
 
     const before = yearOf({
       year: { year: "2024-2025", bankOpeningBalance: 9000 }, statements: new Map(), opening: {}, journals: {},
-      transactions: [expense("p", "05/05/2024", 700, "Salary", "bank"), income("q", "06/05/2024", 100, "Donation", "bank")],
+      transactions: [expense("p", "05/05/2024", 700, "Salary", "bank"), income("q", "06/05/2024", 100, "Scrap Sale", "bank")],
     }).accounts;
-    const { ie } = yearOf({ year: { ...YEAR, lastYearFigures: typed }, previous: { label: "2024-2025", accounts: before } });
-    assert.equal(ie.left.rows.find((r) => r.label === "To Salary").previous, 700, "from the books, not as typed");
-    assert.deepEqual(ie.right.rows.map((r) => r.label), ["By Maintenance", "By Bank Interest", "By Donation", "By Excess of expenditure over income"]);
+    const { ie } = yearOf({ previous: { label: "2024-2025", accounts: before } });
+    assert.equal(ie.left.rows.find((r) => r.label === "To Salary").previous, 700, "from that year's books");
+    assert.deepEqual(ie.right.rows.map((r) => r.label), ["By Maintenance", "By Bank Interest", "By Scrap Sale", "By Excess of expenditure over income"]);
     assert.equal(ie.left.previousTotal, 700);
     agrees(ie);
+  });
+
+  it("takes last year's figures as typed from its printed account, even when that year is partly in the app", () => {
+    // Only two entries of 2024-25 were put in the app; the printed account says more.
+    const before = yearOf({
+      year: { year: "2024-2025", bankOpeningBalance: 9000 }, statements: new Map(), opening: {}, journals: {},
+      transactions: [expense("p", "05/05/2024", 700, "Salary", "bank"), income("q", "06/05/2024", 100, "Scrap Sale", "bank")],
+    }).accounts;
+    const previous = { label: "2024-2025", accounts: before };
+    const both = yearOf({ year: { ...YEAR, lastYearFigures: typed }, previous });
+    assert.equal(both.ie.left.rows.find((r) => r.label === "To Salary").previous, 17000, "as typed, not the 700 entered here");
+    assert.ok(!both.ie.right.rows.some((r) => r.label === "By Scrap Sale"), "nothing is mixed in from the books");
+    assert.deepEqual(both.ie.left.previousTotal, yearOf({ year: { ...YEAR, lastYearFigures: typed } }).ie.left.previousTotal);
+    agrees(both.ie);
+    // The heads of that year's books are offered for typing too.
+    assert.ok(lastYearHeads(both.input).income.includes("Scrap Sale"));
+    // A year that was only created has no books: the typed figures, or nothing.
+    const empty = yearOf({ year: { year: "2024-2025" }, statements: new Map(), opening: {}, journals: {}, transactions: [], demands: [] }).accounts;
+    assert.equal(hasBooks(empty), false);
+    assert.equal(hasBooks(before), true);
+    assert.equal(hasBooks(null), false);
+    assert.equal(yearOf({ previous: { label: "2024-2025", accounts: empty } }).ie.left.previousTotal, undefined);
   });
 
   it("offers every income and expense head for last year's figures", () => {
@@ -243,13 +267,14 @@ describe("balance sheet", () => {
     assert.equal(bs.title, "Balance Sheet as on 31 March 2026");
     assert.deepEqual([bs.previous, bs.current], ["31/03/2025", "31/03/2026"]);
     assert.deepEqual(lines(bs.left), [
-      ["Share capital", 1000, null, 1000],
+      ["Share capital", null, null, null],
+      ["·Issued and paid up", 1000, null, 1000],
       ["Reserve fund", 3000, null, 3000],
       ["Sinking fund", 40000, 40000, null],
       ["·Add: Current year", null, 1200, 41200],
       ["Members' contribution to land & building", 500000, null, 500000],
       ["Current liabilities & provision", null, null, null],
-      ["·Outstanding expenses and creditors", 5000, 5500, null],
+      [`·${AUDIT} payable`, 5000, 5500, null],
       ["·Advances from members", 100, 0, 5500],
     ]);
     assert.deepEqual(lines(bs.right), [
@@ -263,8 +288,7 @@ describe("balance sheet", () => {
       ["Land & building", 500000, null, 500000],
       ["Motor pump", 6000, 6000, null],
       ["·Less: Depreciation", null, 1800, 4200],
-      ["Current assets", null, null, null],
-      ["·Members' dues", 400, null, 900],
+      ["Members' dues", 400, null, 900],
       ["Income & Expenditure A/c", null, null, null],
       ["·As per last balance sheet", 2200, 2200, null],
       ["·Add: Current year deficit", null, 9400, 11600],
@@ -275,7 +299,7 @@ describe("balance sheet", () => {
 
   it("moves the income & expenditure account to the side its balance is on", () => {
     // 11,800 more income: a deficit of 2,200 becomes a surplus of 200.
-    const extra = income("x", "01/02/2026", 11800, "Donation", "bank");
+    const extra = income("x", "01/02/2026", 11800, "Other Income", "bank");
     const up = yearOf({ transactions: [...ENTRIES, extra] }).bs;
     assert.deepEqual(lines(up.left).slice(-3), [
       ["Income & Expenditure A/c", null, null, null],
@@ -315,8 +339,133 @@ describe("balance sheet", () => {
       { exitDate: day("01/05/2025"), register: { shares: 10, shareValue: 500 } },
       { register: null },
     ];
-    assert.deepEqual(yearOf({ members }).bs.left.rows[1], { label: "20 shares of ₹50 each", indent: true });
-    assert.equal(yearOf({ members: members.slice(1) }).bs.left.rows[1].label, "Reserve fund");
+    const issued = (more) => yearOf(more).bs.left.rows.slice(0, 3).map((r) => [r.label, r.amount ?? null]);
+    assert.deepEqual(issued({ members }), [["Share capital", null], ["Issued and paid up: 20 shares of ₹50 each", 1000], ["Reserve fund", 3000]]);
+    assert.deepEqual(issued({ members: members.slice(1) })[1], ["Issued and paid up", 1000], "the register holds less than the books");
+    // What the bye-laws allow to be issued stands above it, with no amount.
+    const capital = { shares: 500, shareValue: 50 };
+    assert.deepEqual(issued({ members, chart: { ...CHART, capital } }), [
+      ["Share capital", null],
+      ["Authorised: 500 shares of ₹50 each", null],
+      ["Issued and paid up: 20 shares of ₹50 each", 1000],
+    ]);
+    agrees(yearOf({ members, chart: { ...CHART, capital } }).bs);
+    const none = yearOf({ chart: { ...CHART, capital }, opening: {}, journals: {} }).bs.left.rows.slice(0, 2);
+    assert.deepEqual(none, [{ label: "Share capital", heading: true }, { label: "Authorised: 500 shares of ₹50 each", indent: true }]);
+  });
+
+  it("shows the Reserve Fund by what built it, and never as income", () => {
+    const fees = [
+      income("f1", "02/02/2026", 100, "Entrance Fee", "cash", { memberName: "Asha Demo" }),
+      income("f2", "03/02/2026", 25000, "Transfer Fee", "bank", { memberName: "Bharat Demo" }),
+    ];
+    const opening = { ...OPENING, o9: { account: "reserve:Entrance Fee", amount: 900 } };
+    const { bs, ie, rp, accounts } = yearOf({ transactions: [...ENTRIES, ...fees], opening });
+    assert.deepEqual(lines(bs.left).slice(2, 7), [
+      ["Reserve fund", null, null, null],
+      ["·General", 3000, 3000, null],
+      ["·Entrance Fee", 900, 900, null],
+      ["·Add: Current year", null, 100, null],
+      ["·Transfer Fee", null, 25000, 29000],
+    ]);
+    assert.ok(!ie.right.rows.some((r) => /Entrance|Transfer/.test(r.label)), "not in income & expenditure");
+    assert.deepEqual(amounts(rp.left).filter(([label]) => /Entrance|Transfer/.test(label)), [["Transfer Fee", 25000], ["Entrance Fee", 100]], "received all the same");
+    assert.equal(bs.left.rows.find((r) => r.label === "Transfer Fee").account, "reserve:Transfer Fee", "opens its ledger");
+    assert.equal(accounts.surplus, yearOf({ opening }).accounts.surplus, "the result of the year is the same without them");
+    [bs, ie, rp].forEach((s) => agrees(s));
+
+    // Only fees, nothing general: the heading and the head under it.
+    const rest = Object.fromEntries(Object.entries(OPENING).filter(([key]) => key !== "o3"));
+    const only = yearOf({ transactions: [...ENTRIES, fees[0]], opening: rest, chart: { ...CHART, funds: { sf: CHART.funds.sf } } }).bs;
+    assert.deepEqual(lines(only.left).slice(2, 4), [["Reserve fund", null, null, null], ["·Entrance Fee", null, null, 100]]);
+    agrees(only);
+  });
+
+  it("lists what members owe by the charge it is for", () => {
+    const demands = [...DEMANDS, { ...DEMANDS[0], id: "h2", name: "Shed contribution", frequency: "one-time", order: 1 }];
+    const charge = (headId, debit) => ({ kind: "demand", headId, debit, credit: 0, upcoming: false });
+    const paid = (credit) => ({ kind: "payment", debit: 0, credit, upcoming: false });
+    const statements = new Map([
+      ["a", { openingDue: 400, closingDue: 0, dueAsOfToday: 0, rows: [charge("h1", 25000), paid(25400)] }],
+      ["b", { openingDue: -100, closingDue: 900, dueAsOfToday: 900, rows: [charge("h1", 24000), charge("h2", 1000), paid(24000)] }],
+      ["c", { openingDue: 300, closingDue: 800, dueAsOfToday: 800, rows: [charge("h1", 500)] }],
+    ]);
+    const { bs } = yearOf({ statements, demands });
+    const at = bs.right.rows.findIndex((r) => r.label === "Members' dues");
+    assert.deepEqual(lines(bs.right).slice(at, at + 4), [
+      ["Members' dues", 700, null, null],
+      ["·Earlier years", null, 300, null],
+      ["·Maintenance", null, 500, null],
+      ["·Shed contribution", null, 900, 1700],
+    ]);
+    agrees(bs);
+    // One charge only: one line.
+    const single = yearOf({ statements: new Map([["b", { openingDue: 0, closingDue: 900, dueAsOfToday: 900, rows: [charge("h1", 900)] }]]) }).bs;
+    assert.deepEqual(lines(single.right).find(([label]) => label === "Members' dues"), ["Members' dues", null, null, 900]);
+  });
+
+  it("names the rate of the depreciation when it is what was charged", () => {
+    const chart = { ...CHART, custom: { ...CHART.custom, pump: { ...CHART.custom.pump, fixed: true, rate: 30 }, cup: { ...CHART.custom.cup, fixed: true, rate: 15 } } };
+    const labels = yearOf({ chart }).bs.right.rows.filter((r) => r.label.startsWith("Less: Depreciation")).map((r) => [r.label, r.inner]);
+    assert.deepEqual(labels, [["Less: Depreciation", 200], ["Less: Depreciation @ 30%", 1800]], "the cupboard was charged another figure than its rate");
+    // Bought in the year: added before the depreciation.
+    const bought = { ...JOURNALS, j5: adjust("New pump", "custom:pump", "exp:Repair & Maintenance", 4000), j1: adjust("Depreciation", "exp:Depreciation", "custom:pump", 3000) };
+    const { bs, ie } = yearOf({ chart, journals: bought });
+    const at = bs.right.rows.findIndex((r) => r.label === "Motor pump");
+    assert.deepEqual(lines(bs.right).slice(at, at + 3), [
+      ["Motor pump", 6000, 6000, null],
+      ["·Add: Current year", null, 4000, null],
+      ["·Less: Depreciation @ 30%", null, 3000, 7000],
+    ]);
+    assert.equal(ie.left.rows.find((r) => r.label === "To Repair & Maintenance").amount, 16000, "what was bought isn't spent");
+    assert.equal(ie.left.rows.find((r) => r.label === "To Depreciation").amount, 3200);
+    agrees(bs);
+  });
+
+  it("lists the fixed deposits when the register comes to what the books hold", () => {
+    const fd = (id, principal, more = {}) => ({
+      id, bank: "First Bank", number: id, principal, rate: 7, startDate: day("01/07/2025"), maturityDate: day("01/07/2026"), payout: "payout", status: "active", ...more,
+    });
+    const placed = [expense("d1", "01/07/2025", 20000, "Fixed Deposit", "bank", { bankId: "b2" })];
+    const opening = { ...OPENING, o9: { account: "investments", amount: 10000 } };
+    const fds = [fd("102", 20000), fd("101", 10000, { startDate: day("01/01/2025") }), fd("099", 5000, { status: "closed", closedOn: day("01/03/2025"), startDate: day("01/01/2024") })];
+    const { bs } = yearOf({ transactions: [...ENTRIES, ...placed], opening, fds });
+    const at = bs.right.rows.findIndex((r) => r.label === "Fixed deposits");
+    assert.deepEqual(lines(bs.right).slice(at, at + 3), [
+      ["Fixed deposits", 10000, null, null],
+      ["·FD no. 101, 01/01/2025 to 01/07/2026", null, 10000, null],
+      ["·FD no. 102, 01/07/2025 to 01/07/2026", null, 20000, 30000],
+    ]);
+    agrees(bs);
+    // The register and the books differ: the books' one figure, with what changed it.
+    const differ = yearOf({ transactions: [...ENTRIES, ...placed], opening, fds: [fds[0]] }).bs;
+    assert.deepEqual(lines(differ.right).filter(([label]) => /deposit|Add: Current/i.test(label)), [
+      ["Investments (fixed deposits)", 10000, 10000, null],
+      ["·Add: Current year", null, 20000, 30000],
+    ]);
+  });
+
+  it("names what is outstanding, prepaid and receivable", () => {
+    const journals = {
+      ...JOURNALS,
+      j6: adjust("Insurance for next year", "prepaid", "exp:Insurance", 700),
+      j7: adjust("Interest on the deposit up to March", "accruedIncome", "inc:F.D.R. Interest", 450),
+      j8: adjust("Electricity bill of March", "exp:Electric Bill", "payables", 1300),
+    };
+    const { bs } = yearOf({ journals });
+    assert.deepEqual(lines(bs.left).slice(-4), [
+      ["Current liabilities & provision", null, null, null],
+      [`·${AUDIT} payable`, 5000, 5500, null],
+      ["·Electric Bill payable", null, 1300, null],
+      ["·Advances from members", 100, 0, 6800],
+    ]);
+    const at = bs.right.rows.findIndex((r) => r.label === "Current assets");
+    assert.deepEqual(lines(bs.right).slice(at, at + 3), [
+      ["Current assets", null, null, null],
+      ["·F.D.R. Interest receivable", null, 450, null],
+      ["·Prepaid Insurance", null, 700, 1150],
+    ]);
+    agrees(bs);
   });
 });
 
@@ -339,7 +488,9 @@ describe("Word and Excel", () => {
     const table = statementTable(bs, "Sample Society");
     assert.deepEqual(table.columns.map((c) => c.header), ["31/03/2025", "Liabilities", "", "31/03/2026", "31/03/2025", "Assets", "", "31/03/2026"]);
     assert.equal(table.rows.length, pairedRows(bs).length);
-    assert.deepEqual(table.rows[1], [3000, "Reserve fund", null, 3000, 1500, "   Cash in hand", 2000, null]);
+    assert.deepEqual(table.rows[1], [1000, "   Issued and paid up", null, 1000, 1500, "   Cash in hand", 2000, null]);
+    assert.deepEqual(table.rows[2], [3000, "Reserve fund", null, 3000, 5000, "   First Bank", 4400, null]);
+    assert.match(table.notes.at(-1), /^Auditor\s+Chairman\s+Secretary\s+Treasurer$/, "a place for each signature");
     assert.deepEqual(table.footer, [[549100, "Total", null, 550700, 549100, "Total", null, 550700]]);
     assert.deepEqual(statementTable(rp, "S").columns.map((c) => c.header), ["Receipt", "Amount (₹)", "Payment", "Amount (₹)"]);
     assert.deepEqual([rp, ie, bs].map((s) => !!statementTable(s, "S").landscape), [false, true, true]);
@@ -407,11 +558,85 @@ describe("monthly bank and cash books", () => {
     const book = bookOf([income("i", "01/04/2025", 100.1, DUES, "cheque"), back], 0.2);
     assert.deepEqual([book.income, book.expense, book.closing, book.balances], [100.1, 100.1, 0.2, [100.3, 0.2]]);
     assert.equal(entryDetails(back), "Asha Demo (receipt reversed)");
-    assert.equal(entryDetails(ENTRIES[3]), "Painting");
-    assert.equal(entryDetails(ENTRIES[4]), "Salary", "the head when no reason is given");
+  });
+
+  it("names the head of a payment, and of a receipt that isn't a member's contribution", () => {
+    assert.equal(entryDetails(ENTRIES[3]), "Repair & Maintenance – Painting", "the head, then what was typed about it");
+    assert.equal(entryDetails(ENTRIES[4]), "Salary", "the head alone when nothing was typed");
+    assert.equal(entryDetails(expense("x", "01/03/2026", 1, "Salary", "cash", { reason: " Mar 2026 " })), "Salary – Mar 2026");
+    assert.equal(entryDetails(expense("x", "01/03/2026", 1, "Salary", "cash", { reason: "Salary of the watchman" })), "Salary of the watchman", "not said twice");
+    assert.equal(entryDetails(expense("x", "01/03/2026", 1, "", "cash", { reason: "Tea" })), "Tea");
+    assert.equal(entryDetails(ENTRIES[0]), "Asha Demo", "a member's contribution: the name is enough");
+    assert.equal(entryDetails(income("x", "01/03/2026", 1, "Advance A/C", "cash", { memberName: "Asha Demo" })), "Asha Demo");
+    assert.equal(entryDetails(income("x", "01/03/2026", 1, "Entrance Fee", "cash", { memberName: "Asha Demo" })), "Asha Demo – Entrance Fee");
+    assert.equal(entryDetails(income("x", "01/03/2026", 1, "Bank Interest", "bank", { memberName: "Bank Interest" })), "Bank Interest", "the form stores the head as the name");
+    assert.equal(entryDetails(income("x", "01/03/2026", 1, "Bank Interest", "bank")), "Bank Interest");
+    assert.equal(
+      entryDetails(income("x", "01/03/2026", 1, "Transfer Fee", "cheque", { memberName: "Asha Demo", type: "debit" })),
+      "Asha Demo – Transfer Fee (receipt reversed)",
+    );
   });
 });
 
 it("last year's figures are kept under the same keys as the heads", () => {
   assert.deepEqual(lastYearFigures({ Salary: 5 }, { Donation: 6 }), { [headKey("expense", "Salary")]: 5, [headKey("income", "Donation")]: 6 });
+});
+
+describe("what a line shows for this year", () => {
+  it("leaves this year empty on a line kept for last year's figure, but never where a total stands", () => {
+    // Payable last year, paid this year: nothing owed now.
+    assert.deepEqual(shownFigures({ label: "Electric Bill payable", previous: 1500, inner: 0 }), { inner: undefined, amount: undefined });
+    assert.deepEqual(shownFigures({ label: "Deposit refunded", previous: 5000, amount: 0 }), { inner: undefined, amount: undefined });
+    // The last line of a group carries its total: the figures stay, so the rule under the column has one to stand under.
+    assert.deepEqual(shownFigures({ label: "Water Bill payable", previous: 900, inner: 0, amount: 8000 }), { inner: 0, amount: 8000 });
+    // A line of this year alone, and one with money on it, are shown as they are.
+    assert.deepEqual(shownFigures({ label: "New this year", amount: 0 }), { inner: undefined, amount: 0 });
+    assert.deepEqual(shownFigures({ label: "Audit fee payable", previous: 7500, inner: 8000 }), { inner: 8000, amount: undefined });
+    assert.deepEqual(shownFigures(undefined), {});
+  });
+});
+
+describe("where a printed statement may turn the page", () => {
+  const title = (label) => ({ label, heading: true });
+  const line = (label, more = {}) => ({ label, indent: true, inner: 100, ...more });
+  // The longest run of lines that must stay on one page (the last line always goes with the one above it).
+  const longest = (rows, { next, prev }) => {
+    let run = 1;
+    let most = 1;
+    for (let i = 1; i < rows.length; i++) {
+      run = next[i - 1] || prev[i] || i === rows.length - 1 ? run + 1 : 1;
+      most = Math.max(most, run);
+    }
+    return most;
+  };
+
+  it("keeps a group's title with its first line and its total with the line above", () => {
+    const rows = [
+      [title("Reserve fund"), title("Cash & bank balance")],
+      [line("General"), line("Cash in hand")],
+      [line("Entrance Fee", { amount: 300 }), line("Demo Bank", { amount: 900 })],
+      [{ label: "Sinking Fund", heading: true, amount: 500 }, { label: "Deposits", heading: true, amount: 50 }],
+      [{ label: "Shed Fund", heading: true, amount: 200 }, undefined],
+    ];
+    const ties = tiedLines(rows);
+    assert.deepEqual(ties.next, [true, false, false, false, false], "only a title without a figure holds the next line");
+    assert.deepEqual(ties.prev, [false, false, true, false, false], "the line with the group's total holds on to the one above");
+    assert.equal(longest(rows, ties), 3);
+  });
+
+  it("leaves the page a place to turn at least every dozen lines, however the two sides' groups overlap", () => {
+    // Blocks of two lines on both sides, one line apart: every line would hold the next.
+    const rows = Array.from({ length: 60 }, (_, i) =>
+      i % 2 ? [title(`Fund ${i}`), line("Less: Depreciation", { amount: 90 })] : [line("Add: Current year", { amount: 90 }), title(`Asset ${i}`)],
+    );
+    const ties = tiedLines(rows);
+    assert.equal(longest(rows, ties), 12);
+    // One long group with its total at the foot: the last lines stay with it, not all of them.
+    const long = [[title("Fixed deposits"), undefined], ...Array.from({ length: 30 }, (_, i) => [line(`FD no. ${i}`, i === 29 ? { amount: 3000 } : {}), undefined])];
+    const one = tiedLines(long);
+    assert.equal(one.next[0], true);
+    assert.equal(one.prev[30], true);
+    assert.ok(longest(long, one) <= 3);
+    assert.deepEqual(tiedLines([]), { next: [], prev: [] });
+  });
 });

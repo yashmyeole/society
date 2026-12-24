@@ -27,6 +27,7 @@ type PresetId =
   | "accrued"
   | "advance-income"
   | "depreciation"
+  | "asset-bought"
   | "fd-interest"
   | "tds-bank"
   | "to-fund"
@@ -97,10 +98,18 @@ const PRESETS: Preset[] = [
   {
     id: "depreciation",
     title: "Depreciation",
-    hint: "Wear and tear of fixed assets for the year, as worked out for the audit.",
+    hint: "Wear and tear of one asset for the year, as worked out for the audit. “Assets & depreciation” works it out for every asset at once.",
     needs: ["asset"],
     lines: (f) => [dr("exp:Depreciation", f.amount), cr(f.asset, f.amount)],
     narration: (f, c) => `Depreciation for the year on ${nameOf(f.asset, c)}`,
+  },
+  {
+    id: "asset-bought",
+    title: "Asset bought (paid under an expense head)",
+    hint: "E.g. a pump or CCTV whose payment was recorded as an expense: moves the cost out of the year's expenses and adds it to the asset.",
+    needs: ["asset", "expense"],
+    lines: (f) => [dr(f.asset, f.amount), cr(f.expense, f.amount)],
+    narration: (f, c) => `${nameOf(f.asset, c)} bought – moved out of ${nameOf(f.expense, c)}`,
   },
   {
     id: "fd-interest",
@@ -191,8 +200,8 @@ export default function AdjustmentsPage() {
         ]),
       )
         .filter((h) => h && h !== "Contra" && h !== "F.D. Closed")
-        // Share capital, not income (unless the society chose otherwise in Setup).
-        .filter((h) => headAccount(chart, "income", h, []) !== "shareCapital")
+        // Share capital and the Reserve Fund's receipts aren't income (unless the society chose otherwise in Setup).
+        .filter((h) => headAccount(chart, "income", h, []).startsWith("inc:"))
         .map((h) => `inc:${h}`),
     [chart, data.demands, data.transactions],
   );
@@ -210,7 +219,8 @@ export default function AdjustmentsPage() {
     [data.transactions],
   );
   const bsChoices = useMemo(() => accountChoices(chart), [chart]);
-  const funds = bsChoices.filter((c) => c.type === "fund");
+  // The Reserve Fund as one fund here; its parts (entrance fees …) fill themselves from the receipts.
+  const funds = bsChoices.filter((c) => c.type === "fund" && !c.id.startsWith("reserve:"));
   const assets = bsChoices.filter((c) => c.id === "fixedAssets" || (c.id.startsWith("custom:") && c.type === "asset"));
 
   const preset = PRESETS.find((p) => p.id === form?.preset) || PRESETS[0];

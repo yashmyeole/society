@@ -94,10 +94,17 @@ const GROUPS: Array<{ title: string; description: string; reports: ReportLink[] 
     reports: [
       {
         title: "Final accounts",
-        description: "Receipt & payment, income & expenditure and balance sheet. “Print all” there prints them with every ledger and the monthly bank and cash books.",
+        description: "Receipt & payment, income & expenditure and balance sheet. “Print all” there prints them with the schedules, the members' dues, every ledger and the monthly bank and cash books.",
         icon: "file",
         path: "/accounts",
         word: true,
+      },
+      {
+        title: "Assets and depreciation",
+        description: "Each fixed asset with its rate, what was bought, and the depreciation of the year. Its schedule is part of the final accounts.",
+        icon: "building",
+        path: "/assets",
+        word: false,
       },
       {
         title: "Registers",

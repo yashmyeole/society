@@ -5,6 +5,7 @@
  */
 import { type BankAccount, bankIdOf } from "@/lib/banks";
 import { type CashEntry, cashEffect } from "@/lib/cash";
+import { DUES_INCOME_TYPES } from "@/lib/memberDues";
 
 export interface BookEntry extends CashEntry {
   id: string;
@@ -13,6 +14,7 @@ export interface BookEntry extends CashEntry {
   chequeNumber?: string;
   memberName?: string;
   reason?: string;
+  incomeType?: string;
   expenseType?: string;
 }
 
@@ -34,11 +36,25 @@ const round2 = (n: number) => Math.round(n * 100) / 100 || 0;
 export const isMoneyOut = (t: Pick<CashEntry, "transactionType" | "type">) =>
   t.transactionType === "expense" || t.type === "debit";
 
-/** What a book shows for an entry: who paid, or what was paid for. */
+const sameText = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
+
+/**
+ * What a book shows for an entry. A payment: its head, then what was typed
+ * about it ("Salary – Watchman, March"). A receipt: who paid, and the head
+ * when it isn't the member's ordinary contribution ("Asha Demo – Entrance Fee").
+ */
 export function entryDetails(t: BookEntry): string {
-  return t.transactionType === "income"
-    ? `${t.memberName || ""}${t.type === "debit" ? " (receipt reversed)" : ""}`
-    : t.reason || t.expenseType || "";
+  if (t.transactionType === "income") {
+    const name = (t.memberName || "").trim();
+    const head = (t.incomeType || "").trim();
+    const named = head && !sameText(head, name) && !DUES_INCOME_TYPES.some((d) => sameText(d, head));
+    return `${[name, named ? head : ""].filter(Boolean).join(" – ")}${t.type === "debit" ? " (receipt reversed)" : ""}`;
+  }
+  const head = (t.expenseType || "").trim();
+  const notes = (t.reason || "").trim();
+  // Notes that already begin with the head ("Salary of March") say it all.
+  if (!head || !notes) return head || notes;
+  return notes.toLowerCase().startsWith(head.toLowerCase()) ? notes : `${head} – ${notes}`;
 }
 
 export function bookOf(entries: BookEntry[], opening: number): Book {

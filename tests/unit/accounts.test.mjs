@@ -85,7 +85,7 @@ test("accounts engine: postings, balances and final accounts", () => {
   eq(gf, 68800, "GF closing = 59100 + 9700");
   const tb = r.trial.reduce((s, t) => [s[0] + t.debit, s[1] + t.credit], [0, 0]).map((x) => Math.round(x * 100) / 100);
   eq(tb[0], tb[1], "trial balance tallies");
-  eq(r.funds, [{ id: "sf", name: "Sinking fund", opening: 20000, added: 1200, used: 0, closing: 21200 }], "funds");
+  eq(r.funds, [{ id: "sf", account: "fund:sf", name: "Sinking fund", opening: 20000, added: 1200, used: 0, closing: 21200 }], "funds");
   ok(r.checks.some((c) => c.text.includes("isn't linked")), "unlinked check");
   ok(!r.checks.some((c) => c.text.includes("Contra")), "no contra warning");
   // ledger
@@ -117,13 +117,13 @@ test("Shares Fee: a member's money for shares is share capital, not income", () 
   };
   const r = a.buildAccounts(base);
   assert.equal(r.balances.get("shareCapital").closing, -1500, "1000 before + 500 received");
-  assert.deepEqual(r.income.map((l) => [l.label, l.amount]), [["Entrance Fee", 100]], "not in income");
+  assert.deepEqual(r.income, [], "neither the shares nor the entrance fee is income");
   assert.equal(r.liabilities.find((l) => l.key === "shareCapital").amount, 1500, "in the balance sheet");
   assert.equal(r.totalAssets, r.totalLiabilities, "balance sheet agrees");
 
   // The society can count it as income instead (Accounts → Setup).
   const chart = { heads: { [a.headKey("income", "Shares Fee")]: "ie" } };
-  assert.equal(a.buildAccounts({ ...base, chart }).totalIncome, 600);
+  assert.deepEqual(a.buildAccounts({ ...base, chart }).income.map((l) => [l.label, l.amount]), [["Shares Fee", 500]]);
 
   // Charged as a demand first: the charge is share capital, the receipt settles the dues.
   const demands = [{ id: "s", name: "Shares fee", frequency: "one-time", mode: "same", amount: 500, memberAmounts: {}, dueDate: null, incomeHead: "Shares Fee", order: 0 }];
@@ -134,4 +134,192 @@ test("Shares Fee: a member's money for shares is share capital, not income", () 
   const c = a.buildAccounts({ ...base, demands, statements });
   assert.equal(c.balances.get("shareCapital").closing, -1500, "counted once");
   assert.equal(c.balances.get("members").closing, 0, "dues settled");
+});
+
+test("the Reserve Fund: entrance fees, transfer fees and donations aren't income", async (t) => {
+  const d = (s) => { const [dd, mm, yy] = s.split("/").map(Number); return new Date(yy, mm - 1, dd).getTime(); };
+  const receipt = (id, incomeType, amount) => ({ id, date: d("10/05/2025"), amount, transactionType: "income", type: "credit", incomeType, paymentMethod: "cash", memberName: "Asha Demo" });
+  const base = {
+    yearStart: d("01/04/2025"), yearEnd: d("01/04/2026"), now: d("16/12/2026"), bankOpening: 0, cashOpening: 5000,
+    statements: new Map(), demands: [],
+    opening: { o1: { account: "reserveFund", amount: 4000 }, o2: { account: "reserve:Entrance Fee", amount: 900 } },
+    transactions: [
+      receipt("t1", "Entrance Fee", 100), receipt("t2", "Transfer Fee", 25000), receipt("t3", "Donation", 1100),
+      receipt("t4", "Bank Interest", 60),
+      { id: "t5", date: d("11/05/2025"), amount: 500, transactionType: "expense", expenseType: "Donation", paymentMethod: "cash" },
+    ],
+  };
+
+  await t.test("each goes to its own part of the fund, and the year's income is the rest", () => {
+    const r = a.buildAccounts(base);
+    assert.deepEqual(r.income.map((l) => [l.label, l.amount]), [["Bank Interest", 60]]);
+    assert.deepEqual(r.expenditure.map((l) => [l.label, l.amount]), [["Donation", 500]], "a donation the society gives is still an expense");
+    assert.equal(r.surplus, -440);
+    assert.deepEqual(
+      r.funds.map((f) => [f.account, f.name, f.opening, f.added, f.closing]),
+      [
+        ["reserveFund", "Reserve fund (general)", 4000, 0, 4000],
+        ["reserve:Entrance Fee", "Reserve fund – Entrance Fee", 900, 100, 1000],
+        ["reserve:Transfer Fee", "Reserve fund – Transfer Fee", 0, 25000, 25000],
+        ["reserve:Donation", "Reserve fund – Donation", 0, 1100, 1100],
+      ],
+      "general first, then in the order of the bye-law",
+    );
+    assert.equal(r.totalAssets, r.totalLiabilities, "the balance sheet agrees");
+    assert.equal(r.totalAssets, 5000 + 100 + 25000 + 1100 + 60 - 500, "the money is in cash all the same");
+    assert.equal(a.accountInfo("reserve:Transfer Fee").group, "Reserve fund");
+    // One spelling for the bye-law's heads: a charge billed as "Transfer fees" joins the receipts under "Transfer Fee".
+    assert.equal(a.headAccount({}, "demand", "transfer fees", []), "reserve:Transfer Fee");
+    assert.equal(a.headAccount({}, "income", "Premium on transfer", []), "reserve:Transfer Premium");
+    assert.equal(a.reserveAccount(" Donations "), "reserve:Donation");
+    assert.equal(a.reserveAccount("Building repair gift"), "reserve:Building repair gift", "a head of the society's own keeps its name");
+    assert.equal(new Set(a.reserveAccounts({}, ["Transfer fee", "Transfer Fee", "ENTRANCE FEES"])).size, a.reserveAccounts({}, ["Transfer fee", "Transfer Fee", "ENTRANCE FEES"]).length, "listed once each");
+    assert.equal(a.accountLedger(r, "reserve:Entrance Fee").closing, -1000);
+  });
+
+  await t.test("a head can be sent back to income, or to the fund", () => {
+    const chart = { heads: { [a.headKey("income", "Donation")]: "ie", [a.headKey("income", "Scrap Sale")]: a.RESERVE } };
+    const r = a.buildAccounts({ ...base, chart, transactions: [...base.transactions, receipt("t6", "Scrap Sale", 300)] });
+    assert.deepEqual(r.income.map((l) => l.label), ["Donation", "Bank Interest"].sort((x, y) => r.income.findIndex((l) => l.label === x) - r.income.findIndex((l) => l.label === y)));
+    assert.equal(r.totalIncome, 1160);
+    assert.equal(r.balances.get("reserve:Scrap Sale").closing, -300);
+    assert.equal(r.balances.get("reserve:Donation"), undefined);
+  });
+
+  await t.test("charged to the members first, it is still the fund's", () => {
+    const demands = [{ id: "tf", name: "Transfer fee", frequency: "one-time", mode: "same", amount: 25000, memberAmounts: {}, dueDate: null, incomeHead: "Transfer Fee", order: 0 }];
+    const statements = new Map([["A", { openingDue: 0, closingDue: 25000, dueAsOfToday: 25000, rows: [{ kind: "demand", headId: "tf", debit: 25000, credit: 0, upcoming: false }] }]]);
+    const r = a.buildAccounts({ ...base, demands, statements, transactions: [] });
+    assert.equal(r.balances.get("reserve:Transfer Fee").closing, -25000, "the line the receipts under “Transfer Fee” go to, however the charge is spelt");
+    assert.equal(r.balances.has("reserve:Transfer fee"), false);
+    assert.equal(r.totalIncome, 0);
+    assert.equal(r.members.dues, 25000);
+    assert.equal(r.totalAssets, r.totalLiabilities);
+  });
+
+  await t.test("a year locked before this keeps its audited figures", () => {
+    const society = { heads: {} };
+    assert.equal(a.chartOfYear({ lock: null }, society), society, "an open year follows the society's setup");
+    const old = a.chartOfYear({ lock: { at: 1 }, chartSnapshot: { heads: {} } }, society);
+    assert.equal(old.defaults, 1);
+    assert.equal(a.chartOfYear({ lock: { at: 1 } }, society).defaults, 1, "locked with no setup kept");
+    assert.equal(a.chartOfYear({ lock: { at: 1 } }, society), a.chartOfYear({ lock: { at: 1 } }, society), "the same object each time");
+    const r = a.buildAccounts({ ...base, chart: old, opening: {} });
+    assert.deepEqual(r.income.map((l) => l.label).sort(), ["Bank Interest", "Donation", "Entrance Fee", "Transfer Fee"]);
+    assert.deepEqual(r.funds, []);
+
+    const locked = a.chartSnapshot(society);
+    assert.equal(locked.defaults, a.CHART_DEFAULTS);
+    assert.equal(a.chartOfYear({ lock: { at: 1 }, chartSnapshot: locked }, {}), locked, "locked now: as it is today");
+    assert.equal(a.defaultHeadAccount("income", "Entrance Fees", locked), a.RESERVE);
+    assert.equal(a.defaultHeadAccount("income", "Entrance Fees", old), "ie");
+    assert.equal(a.defaultHeadAccount("expense", "Donation"), "ie");
+    assert.equal(a.defaultHeadAccount("income", "Donation for the temple"), "ie", "given for a purpose: not the Reserve Fund's by default");
+  });
+
+  await t.test("the choices for a head offer the fund's parts", () => {
+    const ids = a.accountChoices({}).map((c) => c.id);
+    ["reserveFund", "reserve:Entrance Fee", "reserve:Transfer Fee", "reserve:Donation"].forEach((id) => assert.ok(ids.includes(id), id));
+    const own = a.accountChoices({ funds: { rf: { name: "Statutory reserve", kind: "reserve" } } }).map((c) => c.id);
+    assert.ok(!own.includes("reserveFund") && own.includes("fund:rf"), "a society with its own reserve fund keeps to it");
+  });
+});
+
+test("bringing last year's balance sheet forward", () => {
+  const d = (s) => { const [dd, mm, yy] = s.split("/").map(Number); return new Date(yy, mm - 1, dd).getTime(); };
+  const journals = {
+    j1: { date: d("31/03/2026"), narration: "Audit fee for the year", reverseNextYear: true, lines: [{ account: "exp:Audit Fee & A/C Fee", debit: 2500, credit: 0 }, { account: "payables", debit: 0, credit: 2500 }] },
+  };
+  const last = a.buildAccounts({
+    yearStart: d("01/04/2025"), yearEnd: d("01/04/2026"), now: d("16/12/2026"), bankOpening: 40000, cashOpening: 1000,
+    statements: new Map(), demands: [], journals,
+    chart: { custom: { pump: { name: "Water pump", side: "asset", fixed: true, rate: 30 } } },
+    opening: { o1: { account: "custom:pump", amount: 10000 }, o2: { account: "shareCapital", amount: 6000 } },
+    transactions: [{ id: "t1", date: d("10/05/2025"), amount: 100, transactionType: "income", type: "credit", incomeType: "Entrance Fee", paymentMethod: "cash", memberName: "Asha Demo" }],
+  });
+  const items = a.closingAsOpening(last, journals);
+  assert.deepEqual(
+    items.map((o) => [o.account, o.amount, o.head]).sort((x, y) => x[0].localeCompare(y[0])),
+    [
+      ["custom:pump", 10000, null],
+      ["payables", 2500, "exp:Audit Fee & A/C Fee"],
+      ["reserve:Entrance Fee", 100, null],
+      ["shareCapital", 6000, null],
+    ],
+    "cash, bank and members come from their own books; the surplus is the balancing figure",
+  );
+
+  const opening = Object.fromEntries(items.map((o, i) => [`o${i}`, o]));
+  assert.deepEqual(a.openingDifferences(last, opening), []);
+  opening.o0 = { ...opening.o0, amount: opening.o0.amount + 50 };
+  delete opening.o1;
+  const differ = a.openingDifferences(last, opening, { custom: { pump: { name: "Water pump", side: "asset" } } });
+  assert.equal(differ.length, 2);
+  differ.forEach((x) => assert.notEqual(x.opening, x.lastClosing));
+  assert.ok(differ.every((x) => x.name), "each with the account's name");
+
+  // Cash, bank and members come from their own books: the next year must start where this one ended.
+  const next = (bankOpening, cashOpening, statements = new Map()) =>
+    a.buildAccounts({
+      yearStart: d("01/04/2026"), yearEnd: d("01/04/2027"), now: d("16/12/2026"), bankOpening, cashOpening, statements, demands: [], journals: {},
+      chart: { custom: { pump: { name: "Water pump", side: "asset", fixed: true, rate: 30 } } },
+      opening: Object.fromEntries(items.map((o, i) => [`o${i}`, o])), transactions: [],
+    });
+  assert.equal(a.closingGeneralFund(last), 42500, "45,000 brought forward (bank, cash and pump less shares) less the audit fee; the entrance fee is in the Reserve Fund");
+  const tied = next(40000, 1100);
+  assert.deepEqual(a.openingBookDifferences(last, tied), []);
+  assert.equal(tied.openingGeneralFund, a.closingGeneralFund(last), "then the balance brought forward is last year's");
+  const off = next(40000, 900, new Map([["m", { openingDue: 300, rows: [] }]]));
+  assert.deepEqual(a.openingBookDifferences(last, off), [
+    { account: "cash", name: "Cash in hand", opening: 900, lastClosing: 1100 },
+    { account: "members", name: "Members' dues less advances", opening: 300, lastClosing: 0 },
+  ]);
+  assert.notEqual(off.openingGeneralFund, a.closingGeneralFund(last));
+
+  // Kept as one bank account last year, shared between two from this year on: the same money, so nothing differs.
+  const twoBanks = (main, second) =>
+    a.buildAccounts({
+      yearStart: d("01/04/2026"), yearEnd: d("01/04/2027"), now: d("16/12/2026"), bankOpening: main, bankOpenings: { b1: second }, cashOpening: 1100,
+      statements: new Map(), demands: [], journals: {}, transactions: [],
+      chart: { custom: { pump: { name: "Water pump", side: "asset", fixed: true, rate: 30 } }, banks: { b1: { name: "Second Demo Bank", createdAt: 1 } } },
+      opening: Object.fromEntries(items.map((o, i) => [`o${i}`, o])),
+    });
+  const split = twoBanks(25000, 15000);
+  assert.deepEqual(a.openingBookDifferences(last, split), []);
+  assert.equal(split.openingGeneralFund, a.closingGeneralFund(last));
+  assert.deepEqual(
+    a.openingBookDifferences(last, twoBanks(25000, 14000)).map((x) => [x.account, x.opening, x.lastClosing]).sort(),
+    [["bank", 25000, 40000], ["bank:b1", 14000, 0]],
+    "not the same money: each account is named",
+  );
+
+  // Last year's unpaid audit fee is taken off the head on the first day: until it is paid the head is below nothing, and the books say why.
+  const about = (result) => result.checks.filter((c) => c.text.includes("Audit Fee & A/C Fee"));
+  assert.equal(tied.expenditure.find((l) => l.label === "Audit Fee & A/C Fee").amount, -2500);
+  assert.deepEqual(about(tied).map((c) => c.tone), ["info"], "the year is still running");
+  assert.match(about(tied)[0].text, /comes to −₹2,500\.00 so far\. Last year's unpaid ₹2,500\.00 was brought into this year/);
+  const year = (transactions, now) =>
+    a.buildAccounts({
+      yearStart: d("01/04/2026"), yearEnd: d("01/04/2027"), now, bankOpening: 40000, cashOpening: 1100, statements: new Map(), demands: [], journals: {},
+      chart: { custom: { pump: { name: "Water pump", side: "asset", fixed: true, rate: 30 } } },
+      opening: Object.fromEntries(items.map((o, i) => [`o${i}`, o])), transactions,
+    });
+  assert.deepEqual(about(year([], d("16/12/2027"))).map((c) => c.tone), ["warning"], "still unpaid when the year is over");
+  const fee = { id: "p1", date: d("10/06/2026"), amount: 2500, transactionType: "expense", type: "debit", expenseType: "Audit Fee & A/C Fee", paymentMethod: "cheque" };
+  const paid = year([fee], d("16/12/2026"));
+  assert.deepEqual(about(paid), [], "paid under the head: it evens out");
+  assert.equal(paid.expenditure.find((l) => l.label === "Audit Fee & A/C Fee"), undefined, "and is no expense of this year");
+});
+
+test("the fixed deposits held on a day", () => {
+  const d = (s) => { const [dd, mm, yy] = s.split("/").map(Number); return new Date(yy, mm - 1, dd).getTime(); };
+  const fd = (id, start, more = {}) => ({ id, bank: "Demo Bank", principal: 1000, rate: 7, startDate: d(start), maturityDate: d("01/01/2030"), payout: "payout", status: "active", ...more });
+  const fds = [
+    fd("later", "01/06/2026"),
+    fd("b", "01/01/2026"),
+    fd("a", "01/01/2025"),
+    fd("closedBefore", "01/01/2024", { status: "closed", closedOn: d("01/02/2026") }),
+    fd("closedAfter", "01/02/2024", { status: "closed", closedOn: d("01/05/2026") }),
+  ];
+  assert.deepEqual(a.fdsHeldOn(fds, d("31/03/2026")).map((f) => f.id), ["closedAfter", "a", "b"]);
 });

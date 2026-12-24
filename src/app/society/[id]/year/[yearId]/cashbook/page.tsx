@@ -36,7 +36,7 @@ import {
   bankOpenings,
   openingsFromLastYear,
 } from "@/lib/banks";
-import { type Book, bookOf, isMoneyOut, monthKey } from "@/lib/books";
+import { type Book, bookOf, entryDetails, isMoneyOut, monthKey } from "@/lib/books";
 import { cashBalances } from "@/lib/cash";
 import { findPreviousYear } from "@/lib/memberDues";
 
@@ -50,6 +50,7 @@ interface Transaction {
   bankId?: string | null;
   amount: number;
   reason?: string;
+  incomeType?: string;
   expenseType?: string;
   transactionType: "income" | "expense";
   chequeNumber?: string;
@@ -514,11 +515,7 @@ export default function CashbookPage() {
       const rows: ExcelCell[][] = [["", "", "", "Opening balance", null, null, book.opening]];
       book.entries.forEach((t, i) => {
         const out = isMoneyOut(t);
-        const details =
-          t.transactionType === "income"
-            ? `${t.memberName || ""}${t.type === "debit" ? " (receipt reversed)" : ""}`
-            : t.reason || "";
-        rows.push([formatDate(t.date), t.receiptNumber || "", t.chequeNumber || "", details, out ? null : t.amount, out ? t.amount : null, book.balances[i]]);
+        rows.push([formatDate(t.date), t.receiptNumber || "", t.chequeNumber || "", entryDetails(t), out ? null : t.amount, out ? t.amount : null, book.balances[i]]);
       });
       return {
         sheet: name,
@@ -695,10 +692,7 @@ export default function CashbookPage() {
       */
 
         book.entries.forEach((t, i) => {
-          let details =
-            t.transactionType === "income"
-              ? `${t.memberName || ""}${t.type === "debit" ? " (receipt reversed)" : ""}`
-              : t.reason || "";
+          let details = entryDetails(t);
           if (t.paymentMethod === "cheque" && t.chequeNumber) {
             details += ` (Cheque: ${t.chequeNumber})`;
           }

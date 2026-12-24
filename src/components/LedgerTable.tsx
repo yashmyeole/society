@@ -52,7 +52,7 @@ export function LedgerTable({
   ledger: Ledger;
 }) {
   const balanceRow = (label: string, amount: number, last = false) => (
-    <tr className={last ? "border-t-2 border-slate-800 font-semibold" : ""}>
+    <tr className={last ? "closing border-t-2 border-slate-800 font-semibold" : ""}>
       <td />
       <td className="font-medium">{label}</td>
       <td />
@@ -144,7 +144,7 @@ export function TrialBalanceTable({ trial, onOpen }: { trial: AccountsResult["tr
               <td className="num">{t.credit ? formatMoney(t.credit) : ""}</td>
             </tr>
           ))}
-          <tr className="border-t-2 border-slate-800 font-semibold">
+          <tr className="closing border-t-2 border-slate-800 font-semibold">
             <td>Total</td>
             <td />
             <td className="num">{formatMoney(total("debit"))}</td>

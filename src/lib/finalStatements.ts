@@ -18,10 +18,15 @@ import {
   type AccountsResult,
   type AccountsTransaction,
   type ChartConfig,
+  type FixedDeposit,
+  fdValue,
+  fdsHeldOn,
+  hasBooks,
   headAccount,
   headKey,
   isDebitNature,
 } from "@/lib/accounts";
+import { DEPRECIATION, assetRegister, movementOf, rateCharged } from "@/lib/assets";
 import {
   type BankYear,
   bankAccountsOf,
@@ -41,7 +46,7 @@ import {
   countedIncomeHeads,
   getFinancialYearRange,
 } from "@/lib/memberDues";
-import { type HeadTotal, buildReceiptsPayments } from "@/lib/reports";
+import { type HeadTotal, buildReceiptsPayments, duesByHead } from "@/lib/reports";
 import type { ExcelCell, ExcelTable } from "@/lib/tableExcel";
 import { expenseTypeOptions, incomeTypeOptions } from "@/lib/transactionHeads";
 
@@ -105,6 +110,8 @@ export interface StatementsInput {
     exitDate?: number | null;
     register?: { shares?: number | null; shareValue?: number | null } | null;
   }>;
+  /** The register of fixed deposits: listed in the balance sheet when it agrees with the books. */
+  fds?: FixedDeposit[];
 }
 
 /** To the paisa (and never "-0"). */
@@ -116,7 +123,6 @@ const sum = (rows: StatementRow[], key: "amount" | "previous") =>
 
 // ---- order of the heads ------------------------------------------------------
 
-const DEPRECIATION = "exp:Depreciation";
 const TRANSFER = "Transfer to ";
 const positions = (options: Array<{ value: string }>) =>
   new Map(options.map((o, i) => [o.value.toLowerCase(), i + 1]));
@@ -220,12 +226,15 @@ export function typedLastYear(figures: LastYearFigures | null | undefined): Figu
   return out;
 }
 
-/** Last year's figures: from its own books when it is in the app, else as typed. */
+/**
+ * Last year's figures. As typed from its printed account when they were:
+ * that is the audited account, and the year may be only partly entered
+ * here. Otherwise from its own books, when it is kept in the app.
+ */
 function lastYearOf({ previous, year }: StatementsInput): Figures | null {
-  const books = previous?.accounts;
-  if (books && (books.income.length || books.expenditure.length)) return books;
   const typed = typedLastYear(year.lastYearFigures);
-  return typed.income.length || typed.expenditure.length ? typed : null;
+  if (typed.income.length || typed.expenditure.length) return typed;
+  return hasBooks(previous?.accounts) ? previous.accounts : null;
 }
 
 /** "2025-2026" → "2024-2025", "2025-26" → "2024-25". */
@@ -302,40 +311,52 @@ interface Item {
   steps: Array<{ label: string; amount: number }>;
 }
 
+/** One figure says it all: nothing changed it, or it is new this year. */
+const isPlain = (item: Item) => !item.steps.length || (item.steps.length === 1 && !item.previous);
+
 /** An item by itself, with its workings: opening, add, less. */
-function ownRows(item: Item): StatementRow[] {
-  const row: StatementRow = { label: item.label, heading: true, previous: orBlank(item.previous), account: item.account };
-  const { steps } = item;
-  if (!steps.length || (steps.length === 1 && !item.previous)) return [{ ...row, amount: item.amount }];
+function ownRows(item: Item, first: Partial<StatementRow> = { heading: true }): StatementRow[] {
+  const row: StatementRow = { label: item.label, previous: orBlank(item.previous), account: item.account, ...first };
+  if (isPlain(item)) return [{ ...row, amount: item.amount }];
   return [
     { ...row, inner: orBlank(item.previous) },
-    ...steps.map((s, i) => ({
+    ...item.steps.map((s, i) => ({
       label: s.label,
       indent: true,
       inner: s.amount,
-      amount: i === steps.length - 1 ? item.amount : undefined,
+      amount: i === item.steps.length - 1 ? item.amount : undefined,
     })),
   ];
 }
 
-/** Items under one heading, added up to one figure. */
-function groupRows(title: string, items: Item[]): StatementRow[] {
+/**
+ * Items under one heading, added up to one figure. `workings`: each with
+ * what the year added to it and took off (the inner column still adds up to
+ * the figure).
+ */
+function groupRows(title: string, items: Item[], workings = false, heading: Partial<StatementRow> = {}): StatementRow[] {
   if (!items.length) return [];
   const total = round2(items.reduce((s, i) => s + i.amount, 0));
-  return [
-    { label: title, heading: true },
-    ...items.map((item, i) => ({
-      label: item.label,
-      indent: true,
-      previous: orBlank(item.previous),
-      inner: items.length > 1 ? item.amount : undefined,
-      amount: i === items.length - 1 ? total : undefined,
-      account: item.account,
-    })),
-  ];
+  const rows = items.flatMap((item): StatementRow[] => {
+    const plain = !workings || isPlain(item);
+    return [
+      {
+        label: item.label,
+        indent: true,
+        previous: orBlank(item.previous),
+        inner: plain ? item.amount : orBlank(item.previous),
+        account: item.account,
+      },
+      ...(plain ? [] : item.steps.map((s) => ({ label: s.label, indent: true, inner: s.amount }))),
+    ];
+  });
+  // A single figure needs no inner column.
+  if (rows.length === 1) rows[0].inner = undefined;
+  rows[rows.length - 1].amount = total;
+  return [{ label: title, heading: true, ...heading }, ...rows];
 }
 
-/** "100 shares of ₹50 each", when the share register agrees with the share capital. */
+/** The shares the register holds, when it agrees with the share capital. */
 function sharesIssued(members: StatementsInput["members"], capital: number, asOf: number): string {
   let shares = 0;
   let value = 0;
@@ -352,35 +373,73 @@ function sharesIssued(members: StatementsInput["members"], capital: number, asOf
   return `${shares} shares of ${formatMoneyShort([...faces][0])} each`;
 }
 
-function balanceSheet({ accounts, statements, members }: StatementsInput, start: number): Statement {
+/** What an outstanding, prepaid or accrued amount is for: the head of the adjustment that made it. */
+const ACCRUAL_LABELS: Record<string, (head: string) => string> = {
+  payables: (head) => `${head} payable`,
+  prepaid: (head) => `Prepaid ${head}`,
+  accruedIncome: (head) => `${head} receivable`,
+  incomeInAdvance: (head) => `${head} received in advance`,
+};
+
+function balanceSheet({ accounts, statements, members, chart, demands, fds }: StatementsInput, start: number): Statement {
+  const rates = new Map(assetRegister(accounts, chart).map((a) => [a.account, rateCharged(a)]));
   const itemOf = (id: string): Item => {
     const r = accounts.balances.get(id);
-    const type = r?.info.type || "asset";
-    const sign = isDebitNature(type) ? 1 : -1;
-    let added = 0;
-    let depreciation = 0;
-    let less = 0;
-    accounts.postings.forEach((p) => {
-      const change = sign * p.lines.reduce((s, l) => (l.account === id ? s + l.amount : s), 0);
-      if (change > 0) added += change;
-      else if (p.lines.some((l) => l.account === DEPRECIATION && l.amount > 0)) depreciation -= change;
-      else less -= change;
-    });
+    const m = movementOf(accounts, id);
     return {
       label: r?.info.name || id,
       account: id,
-      previous: round2(sign * (r?.opening || 0)),
-      amount: round2(sign * (r?.closing || 0)),
+      previous: m.opening,
+      amount: m.closing,
       steps: [
-        { label: "Add: Current year", amount: round2(added) },
-        { label: "Less: Depreciation", amount: round2(depreciation) },
-        { label: type === "fund" ? "Less: Used" : "Less: Current year", amount: round2(less) },
+        { label: "Add: Current year", amount: m.added },
+        { label: `Less: Depreciation${rates.get(id) || ""}`, amount: m.depreciation },
+        { label: r?.info.type === "fund" ? "Less: Used" : "Less: Current year", amount: m.less },
       ].filter((s) => s.amount > 0.004),
     };
   };
+
+  /** An outstanding, prepaid or accrued account, by the head each amount is for. */
+  const byHead = (id: string): Item[] => {
+    const r = accounts.balances.get(id);
+    const name = ACCRUAL_LABELS[id];
+    if (!r || !name) return [itemOf(id)];
+    const sign = isDebitNature(r.info.type) ? 1 : -1;
+    const heads = new Map<string, { previous: number; amount: number }>();
+    accounts.postings.forEach((p) => {
+      const change = sign * p.lines.reduce((s, l) => (l.account === id ? s + l.amount : s), 0);
+      const others = new Set(p.lines.filter((l) => l.account !== id).map((l) => l.account));
+      const [head] = [...others];
+      // Paid or received, or several heads at once: not for one head.
+      if (!change || others.size !== 1 || !/^(inc|exp):/.test(head)) return;
+      const h = heads.get(head) || { previous: 0, amount: 0 };
+      // Last year's amount turns around on the first day.
+      if (p.source === "opening-reversal") h.previous = round2(h.previous - change);
+      h.amount = round2(h.amount + change);
+      heads.set(head, h);
+    });
+    const items: Item[] = Array.from(heads, ([head, h]) => ({
+      label: name(head.slice(4)),
+      account: id,
+      previous: h.previous,
+      amount: round2(h.previous + h.amount),
+      steps: [],
+    })).filter((i) => Math.abs(i.previous) > 0.004 || Math.abs(i.amount) > 0.004);
+    if (!items.length) return [itemOf(id)];
+    const rest = {
+      previous: round2(sign * r.opening - items.reduce((s, i) => s + i.previous, 0)),
+      amount: round2(sign * r.closing - items.reduce((s, i) => s + i.amount, 0)),
+    };
+    if (Math.abs(rest.previous) > 0.004 || Math.abs(rest.amount) > 0.004) {
+      items.push({ label: `Other ${r.info.name.charAt(0).toLowerCase()}${r.info.name.slice(1)}`, account: id, ...rest, steps: [] });
+    }
+    return items;
+  };
+
   // Members are shown as dues and advances, the general fund with its workings.
   const listed = [...accounts.assets, ...accounts.liabilities].filter((l) => l.account && l.account !== "members");
-  const group = (name: string) => listed.filter((l) => l.group === name).map((l) => itemOf(l.account as string));
+  const group = (name: string) =>
+    listed.filter((l) => l.group === name).flatMap((l) => (ACCRUAL_LABELS[l.account as string] ? byHead : (id: string) => [itemOf(id)])(l.account as string));
 
   let openingDues = 0;
   let openingAdvances = 0;
@@ -394,6 +453,74 @@ function balanceSheet({ accounts, statements, members }: StatementsInput, start:
     previous > 0.004 || amount > 0.004
       ? [{ label, account: "members", previous: round2(previous), amount: round2(amount), steps: [] }]
       : [];
+
+  // What members owe, by the charge it is for.
+  const membersDues = (): StatementRow[] => {
+    const [item] = membersItem("Members' dues", openingDues, dues);
+    if (!item) return [];
+    const parts = duesByHead(statements.values(), demands, accounts.yearOver);
+    // Only when every part is an amount owed and together they are the figure of the books.
+    const agrees = parts.every((h) => h.amount > 0) && Math.abs(parts.reduce((s, h) => s + h.amount, 0) - item.amount) < 0.01;
+    if (parts.length < 2 || !agrees) return ownRows(item);
+    return [
+      { label: item.label, heading: true, previous: orBlank(item.previous), account: "members" },
+      ...parts.map((h, i) => ({
+        label: h.name,
+        indent: true,
+        inner: h.amount,
+        amount: i === parts.length - 1 ? item.amount : undefined,
+      })),
+    ];
+  };
+
+  // Share capital: what may be issued (no amount), then what members hold.
+  const shareCapital = (): StatementRow[] => {
+    const [issued] = group("Capital");
+    const allowed = Number(chart.capital?.shares) || 0;
+    const face = Number(chart.capital?.shareValue) || 0;
+    if (!issued && !(allowed > 0 && face > 0)) return [];
+    const held = issued ? sharesIssued(members, issued.amount, accounts.asOf) : "";
+    return [
+      { label: "Share capital", heading: true },
+      ...(allowed > 0 && face > 0
+        ? [{ label: `Authorised: ${allowed} shares of ${formatMoneyShort(face)} each`, indent: true }]
+        : []),
+      ...(issued ? ownRows({ ...issued, label: `Issued and paid up${held ? `: ${held}` : ""}` }, { indent: true }) : []),
+    ];
+  };
+
+  // The Reserve Fund by what built it: entrance fees, transfer fees … The
+  // part no head built (the share of the surplus, what was brought forward
+  // as one figure) is "General"; alone, it is simply the Reserve Fund.
+  const reserveFund = (): StatementRow[] => {
+    const items = group("Reserve fund").map((item) => {
+      const own = item.account?.startsWith("reserve:") ? item.account.slice(8) : "";
+      return { ...item, label: own || (/^(statutory\s+)?reserve\s+fund\b/i.test(item.label) ? "General" : item.label) };
+    });
+    if (items.length === 1 && items[0].label === "General") return ownRows({ ...items[0], label: "Reserve fund" });
+    return groupRows("Reserve fund", items, true);
+  };
+
+  // Fixed deposits one by one, when the register comes to what the books hold.
+  const investments = (): StatementRow[] => {
+    const [item] = group("Investments");
+    if (!item) return [];
+    const held = fdsHeldOn(fds || [], accounts.asOf);
+    const worth = (cumulative: boolean) =>
+      held.map((f) => (cumulative && f.payout === "cumulative" ? fdValue(f, accounts.asOf) : round2(Number(f.principal) || 0)));
+    const amounts = [worth(false), worth(true)].find((list) => Math.abs(list.reduce((s, n) => s + n, 0) - item.amount) < 1);
+    if (!held.length || !amounts) return ownRows(item);
+    return [
+      { label: "Fixed deposits", heading: true, previous: orBlank(item.previous), account: item.account },
+      ...held.map((f, i) => ({
+        // Number and term, as auditors list them; the bank is in the schedule of deposits.
+        label: `${f.number ? `FD no. ${f.number}` : f.bank || "Fixed deposit"}, ${formatDate(f.startDate)} to ${formatDate(f.maturityDate)}`,
+        indent: true,
+        inner: held.length > 1 ? amounts[i] : undefined,
+        amount: i === held.length - 1 ? item.amount : undefined,
+      })),
+    ];
+  };
 
   // Accumulated surplus (+) or deficit (−): a deficit is an asset-side item.
   const before = accounts.openingGeneralFund;
@@ -425,13 +552,15 @@ function balanceSheet({ accounts, statements, members }: StatementsInput, start:
     ];
   };
 
-  const shares = sharesIssued(members, -(accounts.balances.get("shareCapital")?.closing || 0), accounts.asOf);
+  // In the order of the statutory form: capital, reserve and other funds,
+  // deposits, current liabilities; cash and bank, investments, deposits,
+  // fixed assets, what is still to come in.
   const left = [
-    ...group("Capital").flatMap(ownRows),
-    ...(shares ? [{ label: shares, indent: true }] : []),
-    ...group("Funds").flatMap(ownRows),
-    ...group("Other liabilities").flatMap(ownRows),
-    ...group("Deposits received").flatMap(ownRows),
+    ...shareCapital(),
+    ...reserveFund(),
+    ...group("Funds").flatMap((item) => ownRows(item)),
+    ...group("Other liabilities").flatMap((item) => ownRows(item)),
+    ...group("Deposits received").flatMap((item) => ownRows(item)),
     ...groupRows("Current liabilities & provision", [
       ...group("Current liabilities"),
       ...membersItem("Advances from members", openingAdvances, advances),
@@ -444,16 +573,16 @@ function balanceSheet({ accounts, statements, members }: StatementsInput, start:
       "Cash & bank balance",
       group("Cash and bank").sort((a, b) => Number(b.account === "cash") - Number(a.account === "cash")),
     ),
-    ...group("Fixed assets").flatMap(ownRows),
-    ...group("Other assets").flatMap(ownRows),
-    ...group("Investments").flatMap(ownRows),
+    ...investments(),
     ...groupRows("Deposits & advances", group("Deposits and advances")),
+    ...group("Fixed assets").flatMap((item) => ownRows(item)),
+    ...group("Other assets").flatMap((item) => ownRows(item)),
+    ...membersDues(),
     ...groupRows("Current assets", [
-      ...membersItem("Members' dues", openingDues, dues),
       ...membersItem("Member debits not linked to a member", 0, unlinked),
       ...group("Current assets"),
     ]),
-    ...group("Suspense").flatMap(ownRows),
+    ...group("Suspense").flatMap((item) => ownRows(item)),
     ...generalFund(-1),
   ];
   const side = (title: string, rows: StatementRow[]): StatementSide => ({
@@ -484,11 +613,60 @@ export function buildFinalStatements(input: StatementsInput): Record<StatementId
   };
 }
 
+/**
+ * This year's figures of a line, as they are shown. A line that is only
+ * there for last year's figure (an amount that was payable then and is paid
+ * now) shows nothing for this year, not "0.00"; unless it carries a group's
+ * total, where the rule under the column needs a figure to stand under.
+ */
+export function shownFigures(row: StatementRow | undefined): { inner?: number; amount?: number } {
+  if (!row) return {};
+  const closes = row.inner !== undefined && row.amount !== undefined;
+  const shown = (n?: number) => (!closes && row.previous !== undefined && n !== undefined && Math.abs(n) < 0.005 ? undefined : n);
+  return { inner: shown(row.inner), amount: shown(row.amount) };
+}
+
 /** Both sides row by row, as they stand next to each other. */
 export const pairedRows = (s: Statement): Array<[StatementRow | undefined, StatementRow | undefined]> =>
   Array.from({ length: Math.max(s.left.rows.length, s.right.rows.length) }, (_, i) => [s.left.rows[i], s.right.rows[i]]);
 
+/** On paper: how many lines in a row may be kept on one page for the sake of a group's total. */
+const TIED = 8;
+/** … and for any reason. Then the page may turn, so that never much more than a third of a sheet stays empty. */
+const LONGEST_TIED = 12;
+
+/**
+ * Where the paper may not turn the page between the lines of a statement.
+ * `next[i]`: line i stays with the one after it (the title of a group with
+ * its first line). `prev[i]`: line i stays with the one before it (the line
+ * that carries a group's total). The two sides' groups overlap, so this could
+ * tie a whole statement into one piece, and a long one would then find no
+ * good place for the page to end; so the ties stop after TIED lines for a
+ * total's sake and LONGEST_TIED for a title's. Counted from the foot upwards:
+ * the lines just above the grand total (the Income & Expenditure account's
+ * own, mostly) are the ones that must stay whole.
+ */
+export function tiedLines(rows: Array<[StatementRow | undefined, StatementRow | undefined]>): { next: boolean[]; prev: boolean[] } {
+  const isTitle = (r?: StatementRow) => !!r?.heading && r.amount === undefined;
+  const hasTotal = (r?: StatementRow) => !!r && !r.heading && r.inner !== undefined && r.amount !== undefined;
+  const next = rows.map((pair) => pair.some(isTitle));
+  const prev = rows.map(() => false);
+  let tied = 1;
+  for (let i = rows.length - 1; i > 0; i--) {
+    if (tied >= LONGEST_TIED) next[i - 1] = false;
+    const byTitle = next[i - 1];
+    const byTotal = tied < TIED && rows[i].some(hasTotal);
+    // The last line goes with the one above it in any case (globals.css).
+    const last = i === rows.length - 1;
+    prev[i] = byTotal && !byTitle;
+    tied = byTitle || byTotal || last ? tied + 1 : 1;
+  }
+  return { next, prev };
+}
+
 export const SIGNATORIES = ["Chairman", "Secretary", "Treasurer"];
+/** Signs on the left, once the accounts are audited. */
+export const AUDITOR = "Auditor";
 
 /** A statement for Word and Excel, laid out as on the screen. */
 export function statementTable(s: Statement, society: string): ExcelTable {
@@ -496,8 +674,8 @@ export function statementTable(s: Statement, society: string): ExcelTable {
   const cells = (r?: StatementRow): ExcelCell[] => [
     ...(s.previous ? [r?.previous ?? null] : []),
     r ? `${r.indent ? "   " : ""}${r.label}` : "",
-    ...(s.inner ? [r?.inner ?? null] : []),
-    r?.amount ?? null,
+    ...(s.inner ? [shownFigures(r).inner ?? null] : []),
+    shownFigures(r).amount ?? null,
   ];
   return {
     sheet: s.name.replace(" A/c", ""),
@@ -511,7 +689,7 @@ export function statementTable(s: Statement, society: string): ExcelTable {
     ]),
     rows: pairedRows(s).map(([l, r]) => [...cells(l), ...cells(r)]),
     footer: [sides.flatMap((side) => cells({ label: "Total", previous: side.previousTotal, amount: side.total }))],
-    notes: [`For ${society}`, "", SIGNATORIES.join(" ".repeat(24))],
+    notes: [`For ${society}`, "", [AUDITOR, ...SIGNATORIES].join(" ".repeat(24))],
   };
 }
 
@@ -525,7 +703,7 @@ export interface LastYearHeads {
   dues: string;
 }
 
-export function lastYearHeads({ accounts, year, demands, chart }: StatementsInput): LastYearHeads {
+export function lastYearHeads({ accounts, previous, year, demands, chart }: StatementsInput): LastYearHeads {
   const duesHeads = countedIncomeHeads(demands);
   const typed = typedLastYear(year.lastYearFigures);
   const charges = demands.map((h) => headAccount(chart, "demand", h.name, duesHeads)).filter((id) => id.startsWith("inc:"));
@@ -538,6 +716,7 @@ export function lastYearHeads({ accounts, year, demands, chart }: StatementsInpu
     expenditure: list(
       [
         ...accounts.expenditure.map((l) => l.key),
+        ...(previous?.accounts.expenditure || []).map((l) => l.key),
         ...typed.expenditure.map((l) => l.key),
         ...expenseTypeOptions.map((o) => headAccount(chart, "expense", o.value, duesHeads)),
         DEPRECIATION,
@@ -548,6 +727,7 @@ export function lastYearHeads({ accounts, year, demands, chart }: StatementsInpu
     income: list(
       [
         ...accounts.income.map((l) => l.key),
+        ...(previous?.accounts.income || []).map((l) => l.key),
         ...typed.income.map((l) => l.key),
         ...charges,
         ...incomeTypeOptions.map((o) => headAccount(chart, "income", o.value, duesHeads)),
@@ -577,16 +757,17 @@ const LEDGER_ORDER = [
   "Income",
   "Expenditure",
   "Capital",
+  "Reserve fund",
   "Funds",
   "Other liabilities",
   "Deposits received",
   "Current liabilities",
-  "Fixed assets",
-  "Other assets",
   "Investments",
   "Deposits and advances",
-  "Current assets",
+  "Fixed assets",
+  "Other assets",
   "Members",
+  "Current assets",
   "Suspense",
   "Cash and bank",
 ];

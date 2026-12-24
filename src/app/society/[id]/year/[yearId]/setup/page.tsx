@@ -7,23 +7,29 @@ import { Icon } from "@/components/Icon";
 import { Modal } from "@/components/Modal";
 import { Alert, Badge, Field, PageHeader, PageLoader, Section } from "@/components/ui";
 import { useYearAccess } from "@/context/SocietyAccess";
+import { LastYearDialog } from "@/components/LastYearDialog";
 import {
   ACCRUAL_ACCOUNTS,
   type ChartConfig,
   type HeadKind,
   type OpeningBalanceItem,
+  RESERVE,
   TDS_PAID_HEAD,
   accountChoices,
   accountInfo,
+  closingAsOpening,
   defaultHeadAccount,
+  hasBooks,
   headKey,
   isDebitNature,
   isFixedHead,
+  openingDifferences,
 } from "@/lib/accounts";
 import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
-import { bankAccountsOf, bankLedger, bankOpenings, isBankLedger } from "@/lib/banks";
+import { bankAccountsOf, bankLedger, bankOpenings } from "@/lib/banks";
 import { formatDate } from "@/lib/dateFormat";
-import { formatMoney } from "@/lib/format";
+import { type StatementsInput, lastYearHeads, yearLabelBefore } from "@/lib/finalStatements";
+import { formatMoney, formatMoneyShort } from "@/lib/format";
 import { INTEREST_HEAD_NAME, countedIncomeHeads, getFinancialYearRange, isInterestOn } from "@/lib/memberDues";
 import { expenseTypeOptions, incomeTypeOptions } from "@/lib/transactionHeads";
 import { chartFor, useAccounts, usePreviousAccounts } from "@/lib/useAccounts";
@@ -31,10 +37,12 @@ import { useYearData } from "@/lib/useYearData";
 
 const footerClass = "flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end";
 
-const STANDARD_FUNDS: Array<{ name: string; kind: "sinking" | "repair" | "reserve" }> = [
+/** The Reserve Fund is built in: entrance fees, transfer fees and donations fill it. */
+const STANDARD_FUNDS: Array<{ name: string; kind: "sinking" | "repair" | "other" }> = [
   { name: "Sinking fund", kind: "sinking" },
   { name: "Repairs and maintenance fund", kind: "repair" },
-  { name: "Reserve fund", kind: "reserve" },
+  { name: "Major repairs fund", kind: "other" },
+  { name: "Education and training fund", kind: "other" },
 ];
 
 const unique = (list: string[]) => Array.from(new Set(list.filter(Boolean)));
@@ -99,8 +107,8 @@ export default function AccountsSetupPage() {
 
   const setHead = async (kind: HeadKind, name: string, value: string) => {
     const key = headKey(kind, name);
-    const before = chart.heads?.[key] || defaultHeadAccount(kind, name);
-    const stored = value === defaultHeadAccount(kind, name) ? null : value;
+    const before = chart.heads?.[key] || defaultHeadAccount(kind, name, chart);
+    const stored = value === defaultHeadAccount(kind, name, chart) ? null : value;
     setBusy(true);
     setError("");
     try {
@@ -117,6 +125,66 @@ export default function AccountsSetupPage() {
           after: { account: value },
         },
       );
+      data.reload();
+    } catch (err) {
+      setError(saveErrorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // ---- last year's income and expenditure ----------------------------------------
+  const [typingLastYear, setTypingLastYear] = useState(false);
+  const yearChart = chartFor(data);
+  const statementsInput = useMemo<StatementsInput | null>(
+    () =>
+      accounts && data.year
+        ? {
+            accounts,
+            previous: data.previousYear && previous ? { label: data.previousYear.year, accounts: previous } : null,
+            year: data.year,
+            transactions: data.transactions,
+            statements: data.statements,
+            demands: data.demands,
+            chart: yearChart,
+            members: data.members,
+          }
+        : null,
+    [accounts, previous, data.previousYear, data.year, data.transactions, data.statements, data.demands, data.members, yearChart],
+  );
+
+  // ---- share capital the bye-laws allow ------------------------------------------
+  const [capitalForm, setCapitalForm] = useState<{ shares: string; shareValue: string } | null>(null);
+  const saveCapital = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!capitalForm) return;
+    const shares = Math.round(Number(capitalForm.shares) || 0);
+    const shareValue = Math.round((Number(capitalForm.shareValue) || 0) * 100) / 100;
+    if (shares < 0 || shareValue < 0 || (shares > 0) !== (shareValue > 0)) {
+      setError("Enter both the number of shares and the value of one share, or leave both empty.");
+      return;
+    }
+    const before = chart.capital || null;
+    const after = shares > 0 ? { shares, shareValue } : null;
+    setBusy(true);
+    setError("");
+    try {
+      await saveChanges(
+        { [`societies/${societyId}/accounts/capital`]: after },
+        {
+          societyId,
+          yearId,
+          action: "update",
+          entity: "accounts",
+          entityId: "capital",
+          summary: after
+            ? `Authorised share capital: ${shares} shares of ${formatMoneyShort(shareValue)} each`
+            : "Authorised share capital removed",
+          before,
+          after,
+        },
+      );
+      setCapitalForm(null);
       data.reload();
     } catch (err) {
       setError(saveErrorMessage(err));
@@ -292,48 +360,28 @@ export default function AccountsSetupPage() {
   };
 
   /** Last year's closing balances as this year's opening items. */
-  const broughtForward = useMemo(() => {
-    if (!previous || !data.previousYear) return [];
-    const items: OpeningBalanceItem[] = [];
-    const skip = new Set(["cash", "members", "contra", "generalFund"]);
-    previous.balances.forEach((row, account) => {
-      if (skip.has(account) || isBankLedger(account)) return;
-      if (row.info.type === "income" || row.info.type === "expense") return;
-      const natural = isDebitNature(row.info.type) ? row.closing : -row.closing;
-      if (Math.abs(natural) < 0.005) return;
-      let rest = natural;
-      if ((ACCRUAL_ACCOUNTS as readonly string[]).includes(account)) {
-        // Itemise by the adjustments that made them, so they turn around on 1 April.
-        Object.values(data.previousYear?.journals || {}).forEach((j) => {
-          if (!j.reverseNextYear) return;
-          const lines = j.lines || [];
-          const mine = lines.filter((l) => l.account === account);
-          const other = lines.find((l) => l.account.startsWith("inc:") || l.account.startsWith("exp:"));
-          mine.forEach((l) => {
-            const amount = isDebitNature(row.info.type)
-              ? (Number(l.debit) || 0) - (Number(l.credit) || 0)
-              : (Number(l.credit) || 0) - (Number(l.debit) || 0);
-            if (Math.abs(amount) < 0.005) return;
-            items.push({ account, amount: Math.round(amount * 100) / 100, head: other?.account || null, note: j.narration || "" });
-            rest -= amount;
-          });
-        });
-      }
-      if (Math.abs(rest) >= 0.005) items.push({ account, amount: Math.round(rest * 100) / 100, head: null, note: "" });
-    });
-    return items;
-  }, [previous, data.previousYear]);
+  const broughtForward = useMemo(
+    () => (previous && data.previousYear ? closingAsOpening(previous, data.previousYear.journals) : []),
+    [previous, data.previousYear],
+  );
+  /** Accounts that didn't start the year with what last year's books closed with. */
+  const differences = useMemo(
+    // Only when last year's books are kept here and it is over: until then it has no closing balances.
+    () => (hasBooks(previous) && previous.yearOver && data.previousYear ? openingDifferences(previous, data.year?.openingBalances, chart) : []),
+    [previous, data.previousYear, data.year, chart],
+  );
 
   const bringForward = async () => {
     if (!data.previousYear || !broughtForward.length) return;
-    if (
-      openingItems.length &&
-      !window.confirm(
-        `Replace the ${openingItems.length} opening balance item${openingItems.length === 1 ? "" : "s"} with FY ${data.previousYear.year}'s closing balances?`,
-      )
-    ) {
-      return;
-    }
+    const questions = [
+      ...(previous && !previous.yearOver
+        ? [`FY ${data.previousYear.year} isn't over yet: its balances as on today are copied. Bring them forward again after its last day.`]
+        : []),
+      ...(openingItems.length
+        ? [`Replace the ${openingItems.length} opening balance item${openingItems.length === 1 ? "" : "s"} with FY ${data.previousYear.year}'s ${previous?.yearOver ? "closing " : ""}balances?`]
+        : []),
+    ];
+    if (questions.length && !window.confirm(questions.join("\n\n"))) return;
     const map: Record<string, OpeningBalanceItem> = {};
     broughtForward.forEach((item) => (map[newKey(`financialYears/${yearId}/openingBalances`)] = item));
     setBusy(true);
@@ -381,6 +429,12 @@ export default function AccountsSetupPage() {
   const cashOpening = Number(data.year?.cashOpeningBalance) || 0;
   const generalFund = accounts.openingGeneralFund;
   const prevCash = previous?.balances.get("cash")?.closing;
+  const prevMembers = previous?.balances.get("members")?.closing;
+  const lastYear = data.previousYear?.year || yearLabelBefore(data.year?.year || "");
+  // Last year's own books give its income and expenditure when it is kept here.
+  const lastYearInApp = hasBooks(previous);
+  const lastYearTyped = Object.keys(data.year?.lastYearFigures || {}).length;
+  const authorised = Number(chart.capital?.shares) > 0 && Number(chart.capital?.shareValue) > 0 ? chart.capital : null;
 
   const headTable = (kind: HeadKind, title: string, description: string) => (
     <Section title={title} description={description} flush>
@@ -396,7 +450,7 @@ export default function AccountsSetupPage() {
           <tbody>
             {heads[kind].map((name) => {
               const fixed = isFixedHead(kind, name, duesHeads);
-              const stored = chart.heads?.[headKey(kind, name)] || defaultHeadAccount(kind, name);
+              const stored = chart.heads?.[headKey(kind, name)] || defaultHeadAccount(kind, name, chart);
               const amount = amounts.get(`${kind}:${name}`) || 0;
               return (
                 <tr key={name}>
@@ -416,6 +470,7 @@ export default function AccountsSetupPage() {
                         onChange={(e) => setHead(kind, name, e.target.value)}
                       >
                         <option value="ie">{kind === "expense" ? "Expenditure" : "Income"} (I&amp;E account)</option>
+                        {kind !== "expense" && <option value={RESERVE}>Reserve fund – under its own name (balance sheet)</option>}
                         <optgroup label="Balance sheet">
                           {choices.map((c) => (
                             <option key={c.id} value={c.id}>
@@ -534,6 +589,9 @@ export default function AccountsSetupPage() {
                       member ledgers
                     </Link>{" "}
                     (opening dues)
+                    {prevMembers !== undefined && Math.abs(prevMembers - (membersOpening.dues - membersOpening.advances)) > 0.004
+                      ? ` · FY ${data.previousYear?.year} closed at ${formatMoney(Math.abs(prevMembers))} ${prevMembers < 0 ? "paid in advance" : "due"} (dues less advances)`
+                      : ""}
                   </td>
                   <td className="num">{formatMoney(membersOpening.dues)}</td>
                   <td className="num">{formatMoney(membersOpening.advances)}</td>
@@ -600,14 +658,124 @@ export default function AccountsSetupPage() {
           </div>
           <p className="px-4 py-3 text-xs text-slate-500 sm:px-5">
             Check the Income &amp; expenditure figure against last year&apos;s balance sheet. If it differs, an opening
-            balance is missing or wrong.
+            balance is missing or wrong. These balances are also the “last year” column of this year&apos;s balance sheet.
           </p>
+          {differences.length > 0 && (
+            <div className="px-4 pb-4 sm:px-5">
+              <Alert
+                tone="warning"
+                title={
+                  openingItems.length
+                    ? `Not the same as FY ${data.previousYear?.year}'s closing balances`
+                    : `FY ${data.previousYear?.year}'s closing balances aren't brought forward yet`
+                }
+                action={
+                  canEdit && (
+                    <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={bringForward}>
+                      Bring forward
+                    </button>
+                  )
+                }
+              >
+                {openingItems.length ? (
+                  <>
+                    {differences
+                      .slice(0, 4)
+                      .map((d) => `${d.name}: ${formatMoney(d.opening)} here, ${formatMoney(d.lastClosing)} at the end of last year`)
+                      .join("; ")}
+                    {differences.length > 4 ? `; and ${differences.length - 4} more` : ""}. Bring them forward again if
+                    last year&apos;s books changed after this year was started.
+                  </>
+                ) : (
+                  <>
+                    Last year closed with {differences.length} balance{differences.length === 1 ? "" : "s"} (funds,
+                    deposits, assets …) that this year doesn&apos;t start with yet. “Bring forward” copies them here.
+                  </>
+                )}
+              </Alert>
+            </div>
+          )}
+        </Section>
+
+        {/* Last year's income and expenditure */}
+        <Section
+          title={`Income & expenditure of ${lastYear}`}
+          description="The “last year” column of this year's Income & Expenditure account."
+          actions={
+            canEdit &&
+            statementsInput && (
+              <button
+                type="button"
+                className={`btn btn-sm ${lastYearInApp && !lastYearTyped ? "btn-secondary" : "btn-primary"}`}
+                onClick={() => setTypingLastYear(true)}
+              >
+                <Icon name="edit" />{" "}
+                {lastYearTyped ? "Change the figures" : lastYearInApp ? "Type the figures instead" : `Enter the figures of ${lastYear}`}
+              </button>
+            )
+          }
+        >
+          <p className="text-sm text-slate-600">
+            {lastYearTyped
+              ? `Typed in from the printed account of ${lastYear}: ${lastYearTyped} head${lastYearTyped === 1 ? "" : "s"}.${
+                  lastYearInApp
+                    ? ` These are used, not the books of FY ${data.previousYear?.year} kept in the app; remove them (in “Change the figures”) to use the books.`
+                    : ""
+                }`
+              : lastYearInApp
+                ? `Taken from the books of FY ${data.previousYear?.year}, which is kept in the app: nothing to type. Only if that year isn't entered here in full, type the figures of its printed account instead.`
+                : `${lastYear} isn't kept in the app, so its figures aren't known. Copy them once from its printed Income & Expenditure account, depreciation included; every head it had can be entered.`}
+          </p>
+        </Section>
+
+        {/* Share capital */}
+        <Section
+          title="Share capital"
+          description="The balance sheet opens with the shares the bye-laws allow the society to issue, then the shares members hold."
+          actions={
+            canEditSociety && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  setError("");
+                  setCapitalForm({
+                    shares: authorised ? String(authorised.shares) : "",
+                    shareValue: authorised ? String(authorised.shareValue) : "",
+                  });
+                }}
+              >
+                <Icon name="edit" /> {authorised ? "Change" : "Enter authorised capital"}
+              </button>
+            )
+          }
+        >
+          <dl className="grid gap-3 text-sm sm:grid-cols-2">
+            <div>
+              <dt className="text-slate-500">Authorised</dt>
+              <dd className="font-medium text-slate-900">
+                {authorised
+                  ? `${authorised.shares} shares of ${formatMoneyShort(Number(authorised.shareValue))} each (${formatMoney(Number(authorised.shares) * Number(authorised.shareValue))})`
+                  : "Not entered – the line is left out of the balance sheet"}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-slate-500">Issued and paid up</dt>
+              <dd className="font-medium text-slate-900">
+                {formatMoney(-(accounts.balances.get("shareCapital")?.closing || 0))}
+                <span className="font-normal text-slate-500">
+                  {" "}
+                  – from the opening balance of share capital and the receipts under “Shares Fee”
+                </span>
+              </dd>
+            </div>
+          </dl>
         </Section>
 
         {/* Funds */}
         <Section
           title="Funds"
-          description="Money set aside for a purpose: sinking fund, repairs fund, reserve fund … A charge to members, an income head or an adjustment can add to a fund."
+          description="Money set aside for a purpose: sinking fund, repairs fund … A charge to members, an income head or an adjustment can add to a fund."
           actions={
             canEditSociety && (
               <button
@@ -624,8 +792,13 @@ export default function AccountsSetupPage() {
           }
         >
           <div className="space-y-3">
+            <p className="rounded-lg bg-slate-50 px-3 py-2 text-sm text-slate-600">
+              <span className="font-medium text-slate-900">Reserve fund</span> is always there. Entrance fees, transfer
+              fees and donations go to it and not to the year&apos;s income, as the bye-laws say; each is shown under its own
+              name in the balance sheet. Its balance from last year is entered under Opening balances.
+            </p>
             {Object.entries(chart.funds || {}).length === 0 ? (
-              <p className="text-sm text-slate-500">No funds yet.</p>
+              <p className="text-sm text-slate-500">No other funds yet.</p>
             ) : (
               <ul className="divide-y divide-slate-100 rounded-lg border border-slate-200">
                 {Object.entries(chart.funds || {}).map(([id, f]) => (
@@ -679,12 +852,12 @@ export default function AccountsSetupPage() {
         {headTable(
           "demand",
           "Charges to members",
-          "Each demand head is income of the year, unless it builds up a fund (e.g. sinking fund contribution).",
+          "Each demand head is income of the year, unless it builds up a fund (e.g. sinking fund contribution) or the Reserve Fund (entrance fee).",
         )}
         {headTable(
           "income",
           "Income heads",
-          "Receipts under these heads. Member dues heads always reduce the member's dues.",
+          "Receipts under these heads. Member dues heads always reduce the member's dues. Entrance fees, transfer fees and donations build the Reserve Fund.",
         )}
         {headTable(
           "expense",
@@ -695,7 +868,7 @@ export default function AccountsSetupPage() {
         {/* Other accounts */}
         <Section
           title="Other balance-sheet items"
-          description="Anything else the society owns or owes, e.g. a loan, the lift (as an asset), a security deposit taken from a contractor."
+          description="Anything else the society owns or owes, e.g. a loan, shares of the housing federation, a security deposit taken from a contractor. Assets that wear out (pump, furniture, CCTV …) are added in Assets & depreciation."
           actions={
             canEditSociety && (
               <button
@@ -721,7 +894,13 @@ export default function AccountsSetupPage() {
               {Object.entries(chart.custom || {}).map(([id, c]) => (
                 <li key={id} className="flex items-center gap-3 px-3 py-2">
                   <span className="flex-1 font-medium text-slate-900">{c.name}</span>
-                  <Badge tone="slate">{c.side === "asset" ? "Asset" : "Liability"}</Badge>
+                  {c.fixed ? (
+                    <Link href={`${base}/assets`} className="badge badge-blue">
+                      Fixed asset{c.rate ? ` · ${c.rate}% a year` : ""}
+                    </Link>
+                  ) : (
+                    <Badge tone="slate">{c.side === "asset" ? "Asset" : "Liability"}</Badge>
+                  )}
                   {canEditSociety && (
                     <>
                       <button
@@ -798,6 +977,72 @@ export default function AccountsSetupPage() {
           </form>
         )}
       </Modal>
+
+      {/* Authorised share capital */}
+      <Modal
+        isOpen={capitalForm !== null}
+        onClose={() => setCapitalForm(null)}
+        title="Authorised share capital"
+        description="As in the society's bye-laws and at the top of the audited balance sheet, e.g. 500 shares of ₹50 each."
+      >
+        {capitalForm && (
+          <form onSubmit={saveCapital} className="space-y-4">
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field label="Number of shares" htmlFor="cap-shares">
+                <input
+                  id="cap-shares"
+                  className="input"
+                  type="number"
+                  min="0"
+                  step="1"
+                  inputMode="numeric"
+                  autoFocus
+                  value={capitalForm.shares}
+                  onChange={(e) => setCapitalForm({ ...capitalForm, shares: e.target.value })}
+                />
+              </Field>
+              <Field label="Value of one share (₹)" htmlFor="cap-value">
+                <input
+                  id="cap-value"
+                  className="input"
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  inputMode="decimal"
+                  value={capitalForm.shareValue}
+                  onChange={(e) => setCapitalForm({ ...capitalForm, shareValue: e.target.value })}
+                />
+              </Field>
+            </div>
+            <p className="text-xs text-slate-500">Leave both empty to take the line out of the balance sheet.</p>
+            {error && <Alert tone="danger">{error}</Alert>}
+            <div className={footerClass}>
+              <button type="button" className="btn btn-secondary" onClick={() => setCapitalForm(null)}>
+                Back
+              </button>
+              <button type="submit" className="btn btn-primary" disabled={busy}>
+                {busy ? "Saving…" : "Save"}
+              </button>
+            </div>
+          </form>
+        )}
+      </Modal>
+
+      {typingLastYear && statementsInput && (
+        <LastYearDialog
+          societyId={societyId}
+          yearId={yearId}
+          label={lastYear}
+          heads={lastYearHeads(statementsInput)}
+          figures={data.year?.lastYearFigures}
+          booksLabel={lastYearInApp ? `FY ${data.previousYear?.year}` : undefined}
+          onClose={() => setTypingLastYear(false)}
+          onSaved={() => {
+            setTypingLastYear(false);
+            data.reload();
+          }}
+        />
+      )}
 
       {/* Opening balance item */}
       <Modal
@@ -898,5 +1143,6 @@ export default function AccountsSetupPage() {
 
 function describeTarget(kind: HeadKind, value: string, chart: ChartConfig) {
   if (value === "ie") return kind === "expense" ? "expenditure" : "income";
+  if (value === RESERVE) return "the Reserve Fund";
   return accountInfo(value, chart).name;
 }

@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { useParams, usePathname, useRouter } from "next/navigation";
+import { get, ref } from "firebase/database";
 import { useAuth } from "@/context/AuthContext";
 import { ProtectedRoute } from "@/components/ProtectedRoute";
 import { AppShell } from "@/components/AppShell";
@@ -10,8 +11,10 @@ import { Icon, type IconName } from "@/components/Icon";
 import { Alert, Field } from "@/components/ui";
 import { Modal } from "@/components/Modal";
 import { loadSocietyRecords, ROLE_LABELS } from "@/lib/access";
+import { type ChartConfig, chartSnapshot } from "@/lib/accounts";
 import { saveChanges, saveErrorMessage } from "@/lib/audit";
 import { formatDate } from "@/lib/dateFormat";
+import { db } from "@/lib/firebase";
 import { type YearLock, YearAccessProvider, useSocietyAccess } from "@/context/SocietyAccess";
 
 interface YearEntry {
@@ -84,6 +87,7 @@ const SECTIONS: Array<{
     pages: [
       { path: "/accounts", label: "Final accounts" },
       { path: "/funds", label: "Funds & FDs" },
+      { path: "/assets", label: "Assets & depreciation" },
       { path: "/adjustments", label: "Adjustments" },
       { path: "/vendors", label: "Vendors & TDS" },
       { path: "/budget", label: "Budget" },
@@ -227,13 +231,17 @@ export default function YearLayout({ children }: { children: ReactNode }) {
       const value: YearLock | null = locking
         ? { lockedAt: Date.now(), lockedBy: user.uid, lockedByEmail: user.email || "", note }
         : null;
+      // Read now, not taken from what this page loaded when it was opened: an
+      // asset, a fund or a head's treatment may have been saved since, and the
+      // locked year must keep the setup its accounts were made with.
+      const setup = locking
+        ? ((await get(ref(db, `societies/${societyId}/accounts`))).val() as ChartConfig | null)
+        : null;
       await saveChanges(
         {
           [`financialYears/${yearId}/lock`]: value,
           // The audited accounts keep the heads setup they were made with.
-          [`financialYears/${yearId}/chartSnapshot`]: locking
-            ? ((access.society as Record<string, unknown> | null)?.accounts ?? null)
-            : null,
+          [`financialYears/${yearId}/chartSnapshot`]: locking ? chartSnapshot(setup) : null,
         },
         {
           societyId,

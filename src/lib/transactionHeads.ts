@@ -8,6 +8,7 @@ export const incomeTypeOptions = [
   { value: "Shares Fee", label: "Shares Fee" },
   { value: "Donation", label: "Donation" },
   { value: "Dividend", label: "Dividend" },
+  { value: "Tower Rent", label: "Tower Rent" },
   { value: "Other Income", label: "Other Income" },
   { value: "F.D.R. Interest", label: "F.D.R. Interest" },
   { value: "F.D. Closed", label: "F.D. Closed" },
@@ -22,6 +23,7 @@ export const incomeTypeOptions = [
 
 export const expenseTypeOptions = [
   { value: "Repair & Maintenance", label: "Repair & Maintenance" },
+  { value: "Building Repair Expenses", label: "Building Repair Expenses" },
   { value: "Lift Maintenance", label: "Lift Maintenance" },
   { value: "CCTV & Camera", label: "CCTV & Camera" },
   { value: "Salary", label: "Salary" },
@@ -35,6 +37,8 @@ export const expenseTypeOptions = [
   { value: "Conveyance", label: "Conveyance" },
   { value: "Subscription", label: "Subscription" },
   { value: "Bank Charges", label: "Bank Charges" },
+  { value: "Insurance", label: "Insurance" },
+  { value: "Education Fund", label: "Education Fund" },
   { value: "A.G.M. Expenses", label: "A.G.M. Expenses" },
   { value: "Audit Fee & A/C Fee", label: "Audit Fee & A/C Fee" },
   { value: "Electric Deposit", label: "Electric Deposit" },

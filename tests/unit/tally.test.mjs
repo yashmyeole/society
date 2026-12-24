@@ -100,3 +100,52 @@ test("Tally export balances and agrees with the accounts", () => {
   const blocks = vx.split("<ALLLEDGERENTRIES.LIST>").slice(1);
   ok(blocks.every((b) => (/<ISDEEMEDPOSITIVE>Yes/.test(b) ? /<AMOUNT>-/.test(b) : !/<AMOUNT>-/.test(b))), "debits negative with ISDEEMEDPOSITIVE Yes");
 });
+
+test("Tally gets the Reserve Fund and the society's fixed assets in their groups", () => {
+  const d = (s) => { const [dd, mm, yy] = s.split("/").map(Number); return new Date(yy, mm - 1, dd).getTime(); };
+  const range = md.getFinancialYearRange("2025-2026");
+  const chart = { custom: { pump: { name: "Pump set", side: "asset", fixed: true, rate: 30 }, meter: { name: "Meter deposit", side: "asset" } } };
+  const tx = [
+    { id: "t1", date: d("10/05/2025"), amount: 100, transactionType: "income", type: "credit", incomeType: "Entrance Fee", paymentMethod: "cash", memberName: "Asha Demo", receiptNumber: "1" },
+    { id: "t2", date: d("11/05/2025"), amount: 25000, transactionType: "income", type: "credit", incomeType: "Transfer Fee", paymentMethod: "cheque", memberName: "Bharat Demo", receiptNumber: "2" },
+  ];
+  const result = acc.buildAccounts({
+    yearStart: range.start, yearEnd: range.end, now: d("16/12/2026"), bankOpening: 50000, cashOpening: 1000, transactions: tx, statements: new Map(), demands: [], chart,
+    opening: { o1: { account: "custom:pump", amount: 10000 }, o2: { account: "custom:meter", amount: 500 }, o3: { account: "reserveFund", amount: 4000 }, o4: { account: "reserve:Entrance Fee", amount: 900 } },
+    journals: { dep: { date: d("31/03/2026"), narration: "Depreciation for the year", lines: [{ account: "exp:Depreciation", debit: 3000, credit: 0 }, { account: "custom:pump", debit: 0, credit: 3000 }] } },
+  });
+  const books = tally.buildTallyBooks({ result, chart, demands: [], statements: new Map(), transactions: tx, bankLedgers: { bank: "Demo Bank A/c" }, memberLedger: (st) => st.member.name, yearStart: range.start });
+  const ledger = (account) => books.ledgers.find((l) => l.name === books.ledgerNames.get(account));
+  assert.deepStrictEqual(
+    ["custom:pump", "custom:meter", "reserveFund", "reserve:Entrance Fee", "reserve:Transfer Fee", "exp:Depreciation"].map((account) => [ledger(account).name, ledger(account).parent]),
+    [
+      ["Pump set", "Fixed Assets"],
+      ["Meter deposit", "Current Assets"],
+      ["Reserve fund (general)", "Reserves & Surplus"],
+      ["Reserve fund – Entrance Fee", "Reserves & Surplus"],
+      ["Reserve fund – Transfer Fee", "Reserves & Surplus"],
+      ["Depreciation", "Indirect Expenses"],
+    ],
+  );
+  books.vouchers.forEach((v) => assert.ok(Math.abs(v.lines.reduce((s, l) => s + l.amount, 0)) < 0.006, v.narration));
+  const closing = tally.tallyClosing(books);
+  assert.deepStrictEqual([closing.get("Pump set"), closing.get("Reserve fund – Entrance Fee"), closing.get("Reserve fund – Transfer Fee")], [7000, -1000, -25000]);
+});
+
+test("an asset named like an expense head gets a ledger name that says which is which", () => {
+  const d = (s) => { const [dd, mm, yy] = s.split("/").map(Number); return new Date(yy, mm - 1, dd).getTime(); };
+  const range = md.getFinancialYearRange("2025-2026");
+  const chart = { custom: { pump: { name: "Pump set", side: "asset", fixed: true, rate: 30 } } };
+  const tx = [{ id: "t1", date: d("10/05/2025"), amount: 700, transactionType: "expense", type: "debit", expenseType: "Pump set", paymentMethod: "cash", reason: "Repair" }];
+  const result = acc.buildAccounts({
+    yearStart: range.start, yearEnd: range.end, now: d("16/12/2026"), bankOpening: 50000, cashOpening: 1000, transactions: tx, statements: new Map(), demands: [], chart,
+    opening: { o1: { account: "custom:pump", amount: 10000 } },
+  });
+  const books = tally.buildTallyBooks({ result, chart, demands: [], statements: new Map(), transactions: tx, bankLedgers: { bank: "Demo Bank A/c" }, memberLedger: (st) => st.member.name, yearStart: range.start });
+  const names = ["custom:pump", "exp:Pump set"].map((account) => books.ledgerNames.get(account)).sort();
+  assert.deepStrictEqual(names.map((n) => n.replace(/ \((asset|expense)\)$/, "")), ["Pump set", "Pump set"]);
+  assert.strictEqual(new Set(names).size, 2);
+  assert.ok(names.some((n) => /\((asset|expense)\)$/.test(n)) && !names.some((n) => /\(\d+\)$/.test(n)), names.join(" | "));
+  const parents = Object.fromEntries(books.ledgers.filter((l) => names.includes(l.name)).map((l) => [l.parent, l.name]));
+  assert.deepStrictEqual(Object.keys(parents).sort(), ["Fixed Assets", "Indirect Expenses"]);
+});
