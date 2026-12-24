@@ -133,6 +133,13 @@ export type StatementRowKind =
   | "refund"
   | "transfer-out";
 
+/** One month's part of a bill for several months. */
+export interface MonthPart {
+  /** First day of the month. */
+  month: number;
+  amount: number;
+}
+
 export interface StatementRow {
   key: string;
   /** null when the financial year label could not be parsed. */
@@ -150,6 +157,10 @@ export interface StatementRow {
   balance: number;
   /** Dated after today (demand for a period that has not started yet). */
   upcoming: boolean;
+  /** A bill for several months: what each month comes to (left out when the whole bill is payable at once, see paidUpToMonth). */
+  monthParts?: MonthPart[];
+  /** Set when the balance is only for months still to come: the last month that is paid (its first day). */
+  paidUpTo?: number;
 }
 
 export type ChargeSource = "member" | "inherited" | "default" | "none";
@@ -216,6 +227,9 @@ export interface MemberStatement {
   closingDue: number;
   /** Balance counting only entries dated today or earlier. */
   dueAsOfToday: number;
+  /** Like StatementRow.paidUpTo, for the two balances above as things stand today. */
+  closingPaidUpTo?: number;
+  todayPaidUpTo?: number;
   hasUpcomingDemand: boolean;
   transferredIn?: TransferInInfo;
   transferredOut?: TransferOutInfo;
@@ -695,6 +709,8 @@ export interface DemandEntry {
   date: number | null;
   particulars: string;
   amount: number;
+  /** First day of each month the bill is for, when it is for more than one. */
+  months?: number[];
 }
 
 /**
@@ -759,9 +775,97 @@ export function buildHeadSchedule(
       amount: partial
         ? round2((amount * charged.length) / months)
         : round2(amount),
+      ...(charged.length > 1 ? { months: charged.map((m) => m.getTime()) } : {}),
     });
   }
   return entries;
+}
+
+// ---------------------------------------------------------------------------
+// Paid up to which month
+// ---------------------------------------------------------------------------
+
+/** What each month of a bill comes to; the months add up to the bill. */
+function splitByMonth(amount: number, months: number[]): MonthPart[] {
+  const upTo = (n: number) => round2((amount * n) / months.length);
+  return months.map((month, i) => ({
+    month,
+    amount: round2(upTo(i + 1) - upTo(i)),
+  }));
+}
+
+/**
+ * A bill for a quarter or a year is entered once, on its first day, but most
+ * members pay it month by month. Someone who has paid every month so far
+ * isn't "Due", though the balance still holds the months to come.
+ *
+ * Returns the last month that is paid (its first day) when the balance on
+ * the day `at` is only for later months, otherwise undefined: something is
+ * due by then, or nothing is owed at all.
+ *
+ * `oneCharge`: with a single recurring charge the money can be read as months
+ * paid ahead ("paid up to September" in April). With several, which of them
+ * was paid ahead isn't known, so it says the month of `at`.
+ *
+ * Not for years with interest on late payment: there the whole bill is
+ * payable by its due date (billDueDate) and earns interest from then.
+ */
+function paidUpToMonth(
+  balance: number,
+  parts: MonthPart[],
+  at: number,
+  oneCharge: boolean,
+): number | undefined {
+  if (!(balance > 0.004)) return undefined;
+  const later = parts.filter((p) => p.month > at);
+  const notYetDue = later.reduce((sum, p) => sum + p.amount, 0);
+  if (balance - notYetDue > 0.004) return undefined;
+  const day = new Date(at);
+  const thisMonth = new Date(day.getFullYear(), day.getMonth(), 1).getTime();
+  if (!oneCharge) return thisMonth;
+  // What is left is for the last months: count back to the first unpaid one.
+  let left = balance;
+  for (const part of later.sort((a, b) => b.month - a.month)) {
+    left = round2(left - part.amount);
+    if (left > 0.004) continue;
+    const unpaid = new Date(part.month);
+    return new Date(unpaid.getFullYear(), unpaid.getMonth() - 1, 1).getTime();
+  }
+  return thisMonth;
+}
+
+/** Fills in up to which month each entry, today and the closing balance are paid. */
+function markPaidUpTo<R extends StatementRow | FlatStatementRow>(
+  rows: R[],
+  charges: MemberCharge[],
+  totals: { closingDue: number; dueAsOfToday: number; now: number },
+): { rows: R[]; closingPaidUpTo?: number; todayPaidUpTo?: number } {
+  const recurring = new Set(
+    charges
+      .filter((c) => c.demand > 0 && c.frequency !== "one-time")
+      .map((c) => c.headId),
+  );
+  const oneCharge = recurring.size === 1;
+  const parts: MonthPart[] = [];
+  const partsToday: MonthPart[] = [];
+  const marked = rows.map((row) => {
+    if (row.monthParts) {
+      parts.push(...row.monthParts);
+      if (!row.upcoming) partsToday.push(...row.monthParts);
+    }
+    return {
+      ...row,
+      paidUpTo:
+        row.date === null
+          ? undefined
+          : paidUpToMonth(row.balance, parts, row.date, oneCharge),
+    };
+  });
+  return {
+    rows: marked,
+    closingPaidUpTo: paidUpToMonth(totals.closingDue, parts, totals.now, oneCharge),
+    todayPaidUpTo: paidUpToMonth(totals.dueAsOfToday, partsToday, totals.now, oneCharge),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -839,7 +943,7 @@ function describePayment(t: DuesTransaction): string {
 // Interest on late payment
 // ---------------------------------------------------------------------------
 
-type Draft = Omit<StatementRow, "balance" | "upcoming">;
+type Draft = Omit<StatementRow, "balance" | "upcoming" | "paidUpTo">;
 
 export const INTEREST_HEAD_ID = "interest";
 export const INTEREST_HEAD_NAME = "Interest on arrears";
@@ -1227,6 +1331,7 @@ export function buildMemberStatement({
   const drafts: Draft[] = [];
   const otherEntries: DuesTransaction[] = [];
   const charges: MemberCharge[] = [];
+  const wholeBillDue = !!interest && isInterestOn(interest);
 
   if (transferIn) {
     const amount = transferIn.carry ? round2(transferIn.amount) : 0;
@@ -1272,6 +1377,9 @@ export function buildMemberStatement({
         headId: head.id,
         debit: entry.amount,
         credit: 0,
+        ...(entry.months && !wholeBillDue
+          ? { monthParts: splitByMonth(entry.amount, entry.months) }
+          : {}),
       });
     });
   });
@@ -1389,7 +1497,7 @@ export function buildMemberStatement({
   let creditTotal = 0;
   let transferredOut: TransferOutInfo | undefined;
 
-  const rows: StatementRow[] = drafts.map((draft) => {
+  const entries: StatementRow[] = drafts.map((draft) => {
     const row = { ...draft };
 
     if (row.kind === "transfer-out" && transferOut) {
@@ -1437,6 +1545,11 @@ export function buildMemberStatement({
 
     return { ...row, balance, upcoming };
   });
+  const { rows, closingPaidUpTo, todayPaidUpTo } = markPaidUpTo(entries, charges, {
+    closingDue: balance,
+    dueAsOfToday,
+    now,
+  });
 
   return {
     member,
@@ -1462,6 +1575,8 @@ export function buildMemberStatement({
     creditTotal: round2(creditTotal),
     closingDue: balance,
     dueAsOfToday,
+    closingPaidUpTo,
+    todayPaidUpTo,
     hasUpcomingDemand,
     transferredIn: transferIn
       ? {
@@ -1637,6 +1752,9 @@ export interface FlatStatement {
   /** Sum of the owners' closing balances (+ due, - advance). */
   closingDue: number;
   dueAsOfToday: number;
+  /** As in MemberStatement, for the flat as a whole. */
+  closingPaidUpTo?: number;
+  todayPaidUpTo?: number;
   hasUpcomingDemand: boolean;
   /**
    * Two members are charged the same demand for the same period (e.g. a
@@ -1672,6 +1790,7 @@ export function flatOwnersLabel(flat: FlatStatement): string {
  */
 export function buildFlatStatements(
   statements: MemberStatement[],
+  now: number = Date.now(),
 ): FlatStatement[] {
   const groups = new Map<string, MemberStatement[]>();
   statements.forEach((st) => {
@@ -1770,7 +1889,7 @@ export function buildFlatStatements(
     let debitTotal = 0;
     let creditTotal = 0;
 
-    const rows = items.map(({ row }) => {
+    const entries = items.map(({ row }) => {
       balance = round2(balance + row.debit - row.credit);
       if (row.upcoming) {
         if (row.kind === "demand") hasUpcomingDemand = true;
@@ -1787,6 +1906,11 @@ export function buildFlatStatements(
       creditTotal += row.credit;
       return { ...row, balance };
     });
+    const { rows, closingPaidUpTo, todayPaidUpTo } = markPaidUpTo(
+      entries,
+      owners.flatMap((o) => o.charges),
+      { closingDue: balance, dueAsOfToday, now },
+    );
 
     const charges: FlatCharge[] = [];
     owners.forEach((o) =>
@@ -1826,6 +1950,8 @@ export function buildFlatStatements(
       creditTotal: round2(creditTotal),
       closingDue: balance,
       dueAsOfToday,
+      closingPaidUpTo,
+      todayPaidUpTo,
       hasUpcomingDemand,
       doubleCharged,
       otherEntries: owners.flatMap((o) =>
@@ -1850,17 +1976,29 @@ export function balanceStatus(balance: number): BalanceStatus {
   return "nil";
 }
 
-/** "₹140.00 Advance", "₹500.00 Due", "Nil". */
-export function formatDueBalance(balance: number): string {
+/** "Paid up to Apr 2026" */
+export const paidUpToLabel = (month: number) =>
+  `Paid up to ${monthYear(new Date(month))}`;
+
+/**
+ * "₹140.00 Advance", "₹500.00 Due", "Nil"; with `paidUpTo` (the balance is
+ * only for months still to come) "₹2,200.00 (paid up to Apr 2026)".
+ */
+export function formatDueBalance(balance: number, paidUpTo?: number): string {
   const status = balanceStatus(balance);
   if (status === "nil") return "Nil";
+  if (status === "due" && paidUpTo !== undefined) {
+    return `${formatMoney(balance)} (paid up to ${monthYear(new Date(paidUpTo))})`;
+  }
   return `${formatMoney(Math.abs(balance))} ${
     status === "due" ? "Due" : "Advance"
   }`;
 }
 
-export function balanceStatusLabel(balance: number): string {
+/** "Due", "Advance", "Nil" or "Paid up to Apr 2026". */
+export function balanceStatusLabel(balance: number, paidUpTo?: number): string {
   const status = balanceStatus(balance);
+  if (status === "due" && paidUpTo !== undefined) return paidUpToLabel(paidUpTo);
   return status === "due" ? "Due" : status === "advance" ? "Advance" : "Nil";
 }
 

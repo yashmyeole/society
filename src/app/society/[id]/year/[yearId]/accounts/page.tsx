@@ -592,6 +592,13 @@ export default function FinalAccountsPage() {
               <p className="mt-2 text-xs text-slate-500">
                 Dr = debit balance ({isDebitNature(accountInfo(account, chart).type) ? "normal for this account" : "unusual for this account"}), Cr = credit balance.
               </p>
+              {account === "members" && (
+                <p className="mt-1 text-xs text-slate-500">
+                  Money received from members is credited (Cr) as it comes in. What they were charged is entered once, on the
+                  last day: that entry makes it the year&apos;s income. The closing balance is what they still owe (Dr) or have
+                  paid in advance (Cr).
+                </p>
+              )}
             </>,
           )}
         </>

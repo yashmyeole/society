@@ -10,7 +10,7 @@ import { amountInWords, formatAmount, formatMoney } from "@/lib/format";
 import { formatDate } from "@/lib/dateFormat";
 import { formatMemberLocation, isIncomeFromMember } from "@/lib/memberDues";
 import { SendButtons } from "@/components/SendButtons";
-import { PAYMENT_METHOD_LABELS, receiptMessage, receiptSubject } from "@/lib/receiptMessage";
+import { PAYMENT_METHOD_LABELS, paidUpToText, receiptMessage, receiptSubject } from "@/lib/receiptMessage";
 import { useYearData } from "@/lib/useYearData";
 import { useAuth } from "@/context/AuthContext";
 import { useYearAccess } from "@/context/SocietyAccess";
@@ -75,6 +75,7 @@ export default function ReceiptPage() {
   const isCheque = t.paymentMethod === "cheque";
   const towards = [t.incomeType, t.reason].filter(Boolean).join(" – ") || "Contribution";
   const balance = statementRow?.balance;
+  const paidUpTo = statementRow?.paidUpTo;
 
   const message = receiptMessage({
     societyName: society.name,
@@ -88,6 +89,7 @@ export default function ReceiptPage() {
     chequeNumber: t.chequeNumber,
     towards,
     balance,
+    paidUpTo,
   });
 
   const contact = member ? data.members.find((m) => m.id === member.id) : undefined;
@@ -205,7 +207,9 @@ export default function ReceiptPage() {
           </div>
           {balance !== undefined && (
             <p className="text-sm text-slate-700">
-              {balance > 0.004 ? (
+              {balance > 0.004 && paidUpTo !== undefined ? (
+                paidUpToText(balance, paidUpTo)
+              ) : balance > 0.004 ? (
                 <>
                   Balance due after this payment:{" "}
                   <span className="font-semibold">{formatMoney(balance)}</span>

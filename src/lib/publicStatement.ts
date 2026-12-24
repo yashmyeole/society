@@ -20,6 +20,8 @@ export interface PublicStatementRow {
   b: number;
   /** Upcoming demand (dated after the day it was shared). */
   u?: boolean;
+  /** The balance is only for months still to come: the last month that is paid (its first day). */
+  to?: number;
 }
 
 export interface PublicStatement {
@@ -99,6 +101,7 @@ export function buildPublicStatement(input: {
       const out: PublicStatementRow = { d: row.date, p: row.particulars, dr: r2(row.debit), cr: r2(row.credit), b: r2(row.balance) };
       if (row.receiptNumber) out.r = row.receiptNumber;
       if (row.upcoming) out.u = true;
+      if (row.paidUpTo !== undefined) out.to = row.paidUpTo;
       return out;
     }),
     closingDue: r2(st.closingDue),

@@ -4,7 +4,8 @@ import { useState } from "react";
 import { formatDate } from "@/lib/dateFormat";
 import { formatMoney } from "@/lib/format";
 import type { PublicStatement } from "@/lib/publicStatement";
-import { dueOn, isUpcomingRow } from "@/lib/memberPortal";
+import { paidUpToLabel } from "@/lib/memberDues";
+import { dueOn, isUpcomingRow, paidUpToOn } from "@/lib/memberPortal";
 import { isUpiId, upiLink } from "@/lib/society";
 import { UpiQr } from "@/components/UpiQr";
 import { Icon } from "@/components/Icon";
@@ -32,6 +33,7 @@ export function StatementCopyView({ s }: { s: PublicStatement }) {
   const [now] = useState(() => Date.now());
   const rows = s.rows || [];
   const due = dueOn(s, now);
+  const paidUpTo = due > 0.005 ? paidUpToOn(s, now) : undefined;
   const pay = due > 0 ? due : 0;
   const canPay = pay > 0 && isUpiId(s.upiId);
   const note = `Dues ${s.location || s.memberName}`.slice(0, 50);
@@ -53,9 +55,16 @@ export function StatementCopyView({ s }: { s: PublicStatement }) {
         <div className="grid grid-cols-2 gap-4 text-sm">
           <div>
             <p className="text-slate-500">Balance today</p>
-            <p className={`tabular text-2xl font-bold ${due > 0.005 ? "text-red-600" : "text-emerald-700"}`}>
-              {balanceText(due)}
+            <p
+              className={`tabular text-2xl font-bold ${
+                due > 0.005 && paidUpTo === undefined ? "text-red-600" : "text-emerald-700"
+              }`}
+            >
+              {paidUpTo === undefined ? balanceText(due) : paidUpToLabel(paidUpTo)}
             </p>
+            {paidUpTo !== undefined && (
+              <p className="text-sm text-slate-700">{formatMoney(due)} is left for the months to come</p>
+            )}
             <p className="text-xs text-slate-500">Payments recorded up to {formatDate(s.updatedAt)}</p>
           </div>
           <div className="text-right">
@@ -115,7 +124,16 @@ export function StatementCopyView({ s }: { s: PublicStatement }) {
                     </td>
                     <td className="num">{r.dr ? formatMoney(r.dr) : ""}</td>
                     <td className="num">{r.cr ? formatMoney(r.cr) : ""}</td>
-                    <td className="num whitespace-nowrap">{balanceText(r.b)}</td>
+                    <td className="num whitespace-nowrap">
+                      {r.to ? (
+                        <>
+                          {formatMoney(r.b)}
+                          <span className="block text-xs text-emerald-700">{paidUpToLabel(r.to)}</span>
+                        </>
+                      ) : (
+                        balanceText(r.b)
+                      )}
+                    </td>
                   </tr>
                 );
               })}

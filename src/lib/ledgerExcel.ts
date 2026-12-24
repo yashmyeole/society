@@ -131,7 +131,7 @@ export function addMemberStatementSheet(
     { width: 14 },
     { width: 14 },
     { width: 14 },
-    { width: 10 },
+    { width: 20 },
   ];
 
   const { member } = statement;
@@ -154,7 +154,7 @@ export function addMemberStatementSheet(
     "Demand (₹)",
     "Paid (₹)",
     "Balance (₹)",
-    "Due/Adv",
+    "Status",
   ]);
 
   const openingRow = sheet.addRow([
@@ -177,7 +177,7 @@ export function addMemberStatementSheet(
       r.debit ? r.debit : "",
       r.credit ? r.credit : "",
       Math.abs(r.balance),
-      balanceStatusLabel(r.balance),
+      balanceStatusLabel(r.balance, r.paidUpTo),
     ]);
     setMoneyFormat(row, [4, 5, 6]);
     row.eachCell((c) => (c.border = thinBorder));
@@ -190,7 +190,7 @@ export function addMemberStatementSheet(
     statement.debitTotal,
     statement.creditTotal,
     Math.abs(statement.closingDue),
-    balanceStatusLabel(statement.closingDue),
+    balanceStatusLabel(statement.closingDue, statement.closingPaidUpTo),
   ]);
   setMoneyFormat(totalRow, [4, 5, 6]);
   styleTotalRow(totalRow);
@@ -219,7 +219,7 @@ export function addMemberStatementSheet(
   summary.push([
     "Closing balance",
     Math.abs(statement.closingDue),
-    balanceStatusLabel(statement.closingDue),
+    balanceStatusLabel(statement.closingDue, statement.closingPaidUpTo),
   ]);
   summary.forEach(([label, value, status]) => {
     const row = sheet.addRow(["", "", label, "", "", value, status || ""]);
@@ -292,7 +292,7 @@ export function addDuesSummarySheet(
     { width: 14 },
     { width: 14 },
     { width: 14 },
-    { width: 9 },
+    { width: 20 },
   ];
   addTitle(
     sheet,
@@ -309,7 +309,7 @@ export function addDuesSummarySheet(
     showHeads ? "Total Demand (₹)" : "Demand (₹)",
     "Paid (₹)",
     "Closing (₹)",
-    "Due/Adv",
+    "Status",
   ]);
 
   const moneyCols = [4, ...Array.from({ length: headCols }, (_, i) => 6 + i), demandCol, paidCol, closingCol];
@@ -338,7 +338,7 @@ export function addDuesSummarySheet(
       s.demandTotal,
       s.netPaid,
       Math.abs(s.closingDue),
-      balanceStatusLabel(s.closingDue),
+      balanceStatusLabel(s.closingDue, s.closingPaidUpTo),
     ]);
     setMoneyFormat(row, moneyCols);
     row.eachCell((c) => (c.border = thinBorder));
@@ -390,7 +390,7 @@ export function addFlatStatementSheet(
     { width: 14 },
     { width: 14 },
     { width: 14 },
-    { width: 10 },
+    { width: 20 },
   ];
   addTitle(
     sheet,
@@ -409,7 +409,7 @@ export function addFlatStatementSheet(
     "Demand (₹)",
     "Paid (₹)",
     "Balance (₹)",
-    "Due/Adv",
+    "Status",
   ]);
 
   const openingRow = sheet.addRow([
@@ -434,7 +434,7 @@ export function addFlatStatementSheet(
       r.debit ? r.debit : "",
       r.credit ? r.credit : "",
       Math.abs(r.balance),
-      balanceStatusLabel(r.balance),
+      balanceStatusLabel(r.balance, r.paidUpTo),
     ]);
     setMoneyFormat(row, [5, 6, 7]);
     row.eachCell((c) => (c.border = thinBorder));
@@ -458,7 +458,7 @@ export function addFlatStatementSheet(
     flat.debitTotal,
     flat.creditTotal,
     Math.abs(flat.closingDue),
-    balanceStatusLabel(flat.closingDue),
+    balanceStatusLabel(flat.closingDue, flat.closingPaidUpTo),
   ]);
   setMoneyFormat(totalRow, [5, 6, 7]);
   styleTotalRow(totalRow);
@@ -487,7 +487,7 @@ export function addFlatStatementSheet(
       "Demand (₹)",
       "Paid (₹)",
       "Closing (₹)",
-      "Due/Adv",
+      "Status",
     ]);
     flat.owners.forEach((o) => {
       const settle =
@@ -500,7 +500,7 @@ export function addFlatStatementSheet(
         o.demandTotal,
         o.netPaid,
         Math.abs(o.closingDue),
-        `${balanceStatusLabel(o.closingDue)}${settle ? " (settle with member)" : ""}`,
+        `${balanceStatusLabel(o.closingDue, o.closingPaidUpTo)}${settle ? " (settle with member)" : ""}`,
       ]);
       setMoneyFormat(row, [5, 6, 7]);
       row.eachCell((c) => (c.border = thinBorder));
@@ -568,7 +568,7 @@ export function addFlatSummarySheet(
     { width: 14 },
     { width: 14 },
     { width: 14 },
-    { width: 9 },
+    { width: 20 },
     { width: 44 },
   ];
   addTitle(
@@ -585,7 +585,7 @@ export function addFlatSummarySheet(
     showHeads ? "Total Demand (₹)" : "Demand (₹)",
     "Paid (₹)",
     "Closing (₹)",
-    "Due/Adv",
+    "Status",
     "Owner balances",
   ]);
 
@@ -620,7 +620,7 @@ export function addFlatSummarySheet(
     const ownerBalances =
       f.owners.length > 1
         ? f.owners
-            .map((o) => `${o.member.name}: ${formatDueBalance(o.closingDue)}`)
+            .map((o) => `${o.member.name}: ${formatDueBalance(o.closingDue, o.closingPaidUpTo)}`)
             .join("; ")
         : "";
     const row = sheet.addRow([
@@ -632,7 +632,7 @@ export function addFlatSummarySheet(
       f.demandTotal,
       f.netPaid,
       Math.abs(f.closingDue),
-      balanceStatusLabel(f.closingDue),
+      balanceStatusLabel(f.closingDue, f.closingPaidUpTo),
       ownerBalances,
     ]);
     setMoneyFormat(row, moneyCols);

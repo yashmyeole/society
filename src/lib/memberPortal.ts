@@ -82,6 +82,18 @@ export function dueOn(s: Pick<PublicStatement, "openingDue" | "rows">, now: numb
   return due;
 }
 
+/**
+ * The last month that is paid (its first day) when what is owed on `now` is
+ * only for months still to come. The copy says it for the day of its last
+ * entry, so it holds until the month after the one it names begins.
+ */
+export function paidUpToOn(s: Pick<PublicStatement, "rows">, now: number): number | undefined {
+  const to = (s.rows || []).filter((row) => !isUpcomingRow(row, now)).at(-1)?.to;
+  if (!to) return undefined;
+  const month = new Date(to);
+  return now < new Date(month.getFullYear(), month.getMonth() + 1, 1).getTime() ? to : undefined;
+}
+
 /** 53-bit string hash (cyrb53). */
 function hash53(text: string): number {
   let h1 = 0xdeadbeef;
@@ -116,7 +128,7 @@ export function statementFingerprint(s: PublicStatement): string {
       s.upiId,
       s.payee,
       s.paymentLines || [],
-      (s.rows || []).map((row) => [row.d ?? null, row.p, row.r || "", r2(row.dr), r2(row.cr), r2(row.b)]),
+      (s.rows || []).map((row) => [row.d ?? null, row.p, row.r || "", r2(row.dr), r2(row.cr), r2(row.b), ...(row.to ? [row.to] : [])]),
     ]),
   ).toString(36);
 }

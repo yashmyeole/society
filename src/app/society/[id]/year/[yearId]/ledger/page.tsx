@@ -57,6 +57,7 @@ import {
   normaliseDemands,
   normaliseInterest,
   orderMembersByFlat,
+  paidUpToLabel,
 } from "@/lib/memberDues";
 import {
   addDuesSummarySheet,
@@ -131,21 +132,39 @@ const FLAT_PREFIX = "f:";
 type LedgerView = "member" | "flat";
 const VIEW_STORAGE_KEY = "ledgerView";
 
-/** Due = red, advance = green, nil = neutral. */
-const balanceClass = (balance: number) => {
+/** Due = red, advance = green, nil or only later months left = neutral. */
+const balanceClass = (balance: number, paidUpTo?: number) => {
   const status = balanceStatus(balance);
+  if (status === "due" && paidUpTo !== undefined) return "text-slate-900";
   if (status === "due") return "text-out";
   if (status === "advance") return "text-in";
   return "text-slate-600";
 };
 
 /** StatCard tone for a dues balance (same colours as balanceClass). */
-const balanceTone = (balance: number): "red" | "green" | "default" => {
+const balanceTone = (balance: number, paidUpTo?: number): "red" | "green" | "default" => {
   const status = balanceStatus(balance);
+  if (status === "due" && paidUpTo !== undefined) return "default";
   if (status === "due") return "red";
   if (status === "advance") return "green";
   return "default";
 };
+
+/**
+ * "₹500.00 Due"; for someone who has paid every month so far, what is left
+ * of the bill and, below it, up to which month it is paid.
+ */
+function Balance({ amount, paidUpTo }: { amount: number; paidUpTo?: number }) {
+  if (paidUpTo === undefined) return formatDueBalance(amount);
+  return (
+    <>
+      {formatMoney(amount)}
+      <span className="block whitespace-nowrap text-xs font-medium text-in">
+        {paidUpToLabel(paidUpTo)}
+      </span>
+    </>
+  );
+}
 
 /** Link-styled button/anchor inside an Alert (inherits the alert colour). */
 const inlineLink = "font-semibold underline underline-offset-2 hover:no-underline";
@@ -1141,23 +1160,29 @@ export default function LedgerPage() {
           />
           <StatCard
             label="Closing balance"
-            value={formatDueBalance(statement.closingDue)}
-            tone={balanceTone(statement.closingDue)}
+            value={
+              statement.closingPaidUpTo === undefined
+                ? formatDueBalance(statement.closingDue)
+                : formatMoney(statement.closingDue)
+            }
+            tone={balanceTone(statement.closingDue, statement.closingPaidUpTo)}
             hint={
-              closingStatus === "due"
-                ? "Member owes the society"
-                : closingStatus === "advance"
-                  ? "Paid more than demand – adjusted next year"
-                  : "Fully settled"
+              statement.closingPaidUpTo !== undefined
+                ? `${paidUpToLabel(statement.closingPaidUpTo)} – this is for the months to come`
+                : closingStatus === "due"
+                  ? "Member owes the society"
+                  : closingStatus === "advance"
+                    ? "Paid more than demand – adjusted next year"
+                    : "Fully settled"
             }
           >
             {statement.hasUpcomingDemand && (
               <p className="mt-1 text-xs text-slate-600">
                 As of today:{" "}
                 <span
-                  className={`font-semibold ${balanceClass(statement.dueAsOfToday)}`}
+                  className={`font-semibold ${balanceClass(statement.dueAsOfToday, statement.todayPaidUpTo)}`}
                 >
-                  {formatDueBalance(statement.dueAsOfToday)}
+                  {formatDueBalance(statement.dueAsOfToday, statement.todayPaidUpTo)}
                 </span>
               </p>
             )}
@@ -1268,10 +1293,10 @@ export default function LedgerPage() {
                       </td>
                       <td
                         className={`num font-semibold ${
-                          row.upcoming ? "" : balanceClass(row.balance)
+                          row.upcoming ? "" : balanceClass(row.balance, row.paidUpTo)
                         }`}
                       >
-                        {formatDueBalance(row.balance)}
+                        <Balance amount={row.balance} paidUpTo={row.paidUpTo} />
                       </td>
                     </tr>
                   ))}
@@ -1286,9 +1311,9 @@ export default function LedgerPage() {
                       {formatMoney(statement.creditTotal)}
                     </td>
                     <td
-                      className={`num ${balanceClass(statement.closingDue)}`}
+                      className={`num ${balanceClass(statement.closingDue, statement.closingPaidUpTo)}`}
                     >
-                      {formatDueBalance(statement.closingDue)}
+                      <Balance amount={statement.closingDue} paidUpTo={statement.closingPaidUpTo} />
                     </td>
                   </tr>
                 </tfoot>
@@ -1436,25 +1461,31 @@ export default function LedgerPage() {
           />
           <StatCard
             label="Closing balance"
-            value={formatDueBalance(flat.closingDue)}
-            tone={balanceTone(flat.closingDue)}
+            value={
+              flat.closingPaidUpTo === undefined
+                ? formatDueBalance(flat.closingDue)
+                : formatMoney(flat.closingDue)
+            }
+            tone={balanceTone(flat.closingDue, flat.closingPaidUpTo)}
             hint={
-              multi
-                ? "All owners together"
-                : closingStatus === "due"
-                  ? "Owed to the society"
-                  : closingStatus === "advance"
-                    ? "Paid more than demand"
-                    : "Fully settled"
+              flat.closingPaidUpTo !== undefined
+                ? `${paidUpToLabel(flat.closingPaidUpTo)} – this is for the months to come`
+                : multi
+                  ? "All owners together"
+                  : closingStatus === "due"
+                    ? "Owed to the society"
+                    : closingStatus === "advance"
+                      ? "Paid more than demand"
+                      : "Fully settled"
             }
           >
             {flat.hasUpcomingDemand && (
               <p className="mt-1 text-xs text-slate-600">
                 As of today:{" "}
                 <span
-                  className={`font-semibold ${balanceClass(flat.dueAsOfToday)}`}
+                  className={`font-semibold ${balanceClass(flat.dueAsOfToday, flat.todayPaidUpTo)}`}
                 >
-                  {formatDueBalance(flat.dueAsOfToday)}
+                  {formatDueBalance(flat.dueAsOfToday, flat.todayPaidUpTo)}
                 </span>
               </p>
             )}
@@ -1515,9 +1546,9 @@ export default function LedgerPage() {
                           {formatMoney(o.netPaid)}
                         </td>
                         <td
-                          className={`num font-semibold ${balanceClass(o.closingDue)}`}
+                          className={`num font-semibold ${balanceClass(o.closingDue, o.closingPaidUpTo)}`}
                         >
-                          {formatDueBalance(o.closingDue)}
+                          <Balance amount={o.closingDue} paidUpTo={o.closingPaidUpTo} />
                           {settle && (
                             <span className="block text-xs font-normal text-slate-500">
                               to settle with this member
@@ -1615,10 +1646,10 @@ export default function LedgerPage() {
                       </td>
                       <td
                         className={`num font-semibold ${
-                          row.upcoming ? "" : balanceClass(row.balance)
+                          row.upcoming ? "" : balanceClass(row.balance, row.paidUpTo)
                         }`}
                       >
-                        {formatDueBalance(row.balance)}
+                        <Balance amount={row.balance} paidUpTo={row.paidUpTo} />
                       </td>
                     </tr>
                   ))}
@@ -1632,8 +1663,8 @@ export default function LedgerPage() {
                     <td className="num text-in">
                       {formatMoney(flat.creditTotal)}
                     </td>
-                    <td className={`num ${balanceClass(flat.closingDue)}`}>
-                      {formatDueBalance(flat.closingDue)}
+                    <td className={`num ${balanceClass(flat.closingDue, flat.closingPaidUpTo)}`}>
+                      <Balance amount={flat.closingDue} paidUpTo={flat.closingPaidUpTo} />
                     </td>
                   </tr>
                 </tfoot>
@@ -2241,9 +2272,9 @@ export default function LedgerPage() {
                             {formatMoney(f.netPaid)}
                           </td>
                           <td
-                            className={`num font-semibold ${balanceClass(f.closingDue)}`}
+                            className={`num font-semibold ${balanceClass(f.closingDue, f.closingPaidUpTo)}`}
                           >
-                            {formatDueBalance(f.closingDue)}
+                            <Balance amount={f.closingDue} paidUpTo={f.closingPaidUpTo} />
                             {multi &&
                               f.owners
                                 .filter(
@@ -2255,7 +2286,7 @@ export default function LedgerPage() {
                                     className="block text-xs font-normal text-slate-500"
                                   >
                                     {o.member.name}:{" "}
-                                    {formatDueBalance(o.closingDue)}
+                                    {formatDueBalance(o.closingDue, o.closingPaidUpTo)}
                                   </span>
                                 ))}
                           </td>
@@ -2359,9 +2390,9 @@ export default function LedgerPage() {
                             {formatMoney(s.netPaid)}
                           </td>
                           <td
-                            className={`num font-semibold ${balanceClass(s.closingDue)}`}
+                            className={`num font-semibold ${balanceClass(s.closingDue, s.closingPaidUpTo)}`}
                           >
-                            {formatDueBalance(s.closingDue)}
+                            <Balance amount={s.closingDue} paidUpTo={s.closingPaidUpTo} />
                           </td>
                         </tr>
                       );

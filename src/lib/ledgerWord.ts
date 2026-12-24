@@ -10,10 +10,19 @@ import {
   flatOwnersLabel,
   formatMemberLocation,
   membershipLabel,
+  monthYear,
 } from "@/lib/memberDues";
 import type { ExcelCell, ExcelTable } from "@/lib/tableExcel";
 
-const status = (balance: number) => balanceStatusLabel(balance);
+const status = (balance: number, paidUpTo?: number) => balanceStatusLabel(balance, paidUpTo);
+
+/** Says what "Paid up to …" means, when an account has it. */
+function paidUpToNote(rows: Array<{ paidUpTo?: number }>): string[] {
+  const first = rows.find((r) => r.paidUpTo !== undefined)?.paidUpTo;
+  return first === undefined
+    ? []
+    : [`“Paid up to ${monthYear(new Date(first))}”: every month till then is paid. The balance beside it is for the months still to come.`];
+}
 
 /** One member's account for the year: what was charged, what was paid. */
 export function memberStatementTable(s: MemberStatement, societyName: string, yearLabel: string): ExcelTable {
@@ -28,11 +37,12 @@ export function memberStatementTable(s: MemberStatement, societyName: string, ye
       r.debit || null,
       r.credit || null,
       Math.abs(r.balance),
-      status(r.balance),
+      status(r.balance, r.paidUpTo),
     ]),
   );
   const charged = s.charges.filter((c) => c.demand > 0);
   const notes = [
+    ...paidUpToNote(s.rows),
     ...(charged.length > 1 ? [`Charges: ${charged.map((c) => `${c.name} ${c.demand.toFixed(2)}`).join(", ")}.`] : []),
     ...(s.otherEntries.length
       ? [
@@ -52,14 +62,14 @@ export function memberStatementTable(s: MemberStatement, societyName: string, ye
     columns: [
       { header: "Date", width: 11 },
       { header: "Receipt no.", width: 10 },
-      { header: "Details", width: 36 },
+      { header: "Details", width: 33 },
       { header: "Charged (₹)", money: true, width: 13 },
       { header: "Paid (₹)", money: true, width: 13 },
       { header: "Balance (₹)", money: true, width: 13 },
-      { header: "Due / advance", width: 10 },
+      { header: "Status", width: 13 },
     ],
     rows,
-    footer: [["", "", "Total for the year / closing balance", s.debitTotal, s.creditTotal, Math.abs(s.closingDue), status(s.closingDue)]],
+    footer: [["", "", "Total for the year / closing balance", s.debitTotal, s.creditTotal, Math.abs(s.closingDue), status(s.closingDue, s.closingPaidUpTo)]],
     notes: notes.length ? notes : undefined,
   };
 }
@@ -77,7 +87,7 @@ export function duesSummaryTable(statements: MemberStatement[], societyName: str
     paid += s.netPaid;
     if (s.closingDue > 0) due += s.closingDue;
     else advance += -s.closingDue;
-    return [formatMemberLocation(s.member), s.member.name, s.openingDue, s.demandTotal, s.netPaid, Math.abs(s.closingDue), status(s.closingDue)];
+    return [formatMemberLocation(s.member), s.member.name, s.openingDue, s.demandTotal, s.netPaid, Math.abs(s.closingDue), status(s.closingDue, s.closingPaidUpTo)];
   });
   return {
     sheet: "Summary",
@@ -112,9 +122,10 @@ export function flatStatementTable(flat: FlatStatement, societyName: string, yea
       r.debit || null,
       r.credit || null,
       Math.abs(r.balance),
-      status(r.balance),
+      status(r.balance, r.paidUpTo),
     ]),
   );
+  const notes = paidUpToNote(flat.rows);
   return {
     sheet: flat.location,
     title: [societyName, `Flat account – ${flat.location}`, `Financial year ${yearLabel} · ${flatOwnersLabel(flat)}`],
@@ -122,14 +133,15 @@ export function flatStatementTable(flat: FlatStatement, societyName: string, yea
       { header: "Date", width: 11 },
       { header: "Member", width: 18 },
       { header: "Receipt no.", width: 10 },
-      { header: "Details", width: 30 },
+      { header: "Details", width: 28 },
       { header: "Charged (₹)", money: true, width: 13 },
       { header: "Paid (₹)", money: true, width: 13 },
       { header: "Balance (₹)", money: true, width: 13 },
-      { header: "Due / advance", width: 10 },
+      { header: "Status", width: 13 },
     ],
     rows,
-    footer: [["", "", "", "Total for the year / closing balance", flat.debitTotal, flat.creditTotal, Math.abs(flat.closingDue), status(flat.closingDue)]],
+    footer: [["", "", "", "Total for the year / closing balance", flat.debitTotal, flat.creditTotal, Math.abs(flat.closingDue), status(flat.closingDue, flat.closingPaidUpTo)]],
+    notes: notes.length ? notes : undefined,
   };
 }
 
@@ -144,7 +156,7 @@ export function flatSummaryTable(flats: FlatStatement[], societyName: string, ye
     paid += f.netPaid;
     if (f.closingDue > 0) due += f.closingDue;
     else advance += -f.closingDue;
-    return [f.location, flatOwnersLabel(f), f.openingDue, f.demandTotal, f.netPaid, Math.abs(f.closingDue), status(f.closingDue)];
+    return [f.location, flatOwnersLabel(f), f.openingDue, f.demandTotal, f.netPaid, Math.abs(f.closingDue), status(f.closingDue, f.closingPaidUpTo)];
   });
   return {
     sheet: "Summary",

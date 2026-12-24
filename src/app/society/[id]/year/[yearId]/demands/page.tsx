@@ -803,7 +803,16 @@ export default function DemandsPage() {
                       ))}
                     </datalist>
                   </Field>
-                  <Field label="Frequency" htmlFor="demand-frequency" required>
+                  <Field
+                    label="Frequency"
+                    htmlFor="demand-frequency"
+                    required
+                    hint={
+                      form.frequency === "monthly" || form.frequency === "one-time"
+                        ? undefined
+                        : "One bill for the whole period. If members pay every month, choose Monthly and enter the amount for one month."
+                    }
+                  >
                     <select
                       id="demand-frequency"
                       value={form.frequency}

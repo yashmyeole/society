@@ -4,6 +4,7 @@
  */
 import { formatDate } from "@/lib/dateFormat";
 import { formatMoney } from "@/lib/format";
+import { monthYear } from "@/lib/memberDues";
 
 export const PAYMENT_METHOD_LABELS: Record<string, string> = {
   cash: "Cash",
@@ -28,7 +29,13 @@ export interface ReceiptMessageInput {
   towards?: string;
   /** The member's balance after this payment, when known (negative: advance). */
   balance?: number;
+  /** Every month up to this one is paid; the balance is for later months (StatementRow.paidUpTo). */
+  paidUpTo?: number;
 }
+
+/** "Paid up to Apr 2026. ₹2,200.00 is left for the months to come." */
+export const paidUpToText = (balance: number, paidUpTo: number) =>
+  `Paid up to ${monthYear(new Date(paidUpTo))}. ${formatMoney(balance)} is left for the months to come.`;
 
 export const receiptSubject = (societyName?: string, receiptNumber?: string) =>
   `${societyName || "Society"} – Receipt no. ${receiptNumber || "—"}`;
@@ -44,11 +51,13 @@ export function receiptMessage(r: ReceiptMessageInput): string {
     } towards ${r.towards || "Contribution"}.`,
     isCheque ? "Cheque subject to realisation." : "",
     balance !== undefined
-      ? balance > 0.004
-        ? `Balance due after this payment: ${formatMoney(balance)}.`
-        : balance < -0.004
-          ? `Advance with the society: ${formatMoney(-balance)}.`
-          : "No dues after this payment. Thank you!"
+      ? balance > 0.004 && r.paidUpTo !== undefined
+        ? paidUpToText(balance, r.paidUpTo)
+        : balance > 0.004
+          ? `Balance due after this payment: ${formatMoney(balance)}.`
+          : balance < -0.004
+            ? `Advance with the society: ${formatMoney(-balance)}.`
+            : "No dues after this payment. Thank you!"
       : "",
     `– ${r.signatory || "Treasurer"}`,
   ]

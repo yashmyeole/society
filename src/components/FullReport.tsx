@@ -140,7 +140,9 @@ export function FullReport({
           name: info.name,
           note: monthly
             ? `received (debit) and paid (credit) in each month; the entries are in the ${info.id === "cash" ? "cash" : "bank"} book`
-            : info.group,
+            : info.id === "members"
+              ? "money received is credited; the year's charges are entered once, on the last day"
+              : info.group,
           ledger: monthly ? { ...ledger, lines: monthTotals(info.id) } : ledger,
         };
       })

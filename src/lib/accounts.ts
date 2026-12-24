@@ -527,12 +527,16 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
       charged.set(account, round2((charged.get(account) || 0) + r.debit));
     });
   });
+  // Entered once, on the last day (today in a running year), like the
+  // auditor's year-end entry: through the year the members' account then shows
+  // what it received, all on the credit side, and ends on what is owed or paid
+  // ahead. On the first day it would show everyone owing the whole year.
   charged.forEach((amount, account) => {
     postings.push({
-      date: input.yearStart,
+      date: asOf,
       source: "charge",
       ref: account,
-      narration: `Charged to members – ${accountInfo(account, chart).name}`,
+      narration: `Charged to members ${yearOver ? "for the year" : "so far"} – ${accountInfo(account, chart).name}`,
       lines: [
         { account: "members", amount },
         { account, amount: -amount },
