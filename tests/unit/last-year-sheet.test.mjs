@@ -160,8 +160,8 @@ describe("saving it", () => {
     assert.equal(last("right", "Shares of the federation"), 500);
     assert.equal(bs.left.previousTotal, bs.right.previousTotal, "the last-year column agrees on both sides");
     assert.equal(bs.left.previousTotal, sheetTotals(sheetOf(year, chart), { dues: 400, advances: 100 }).liabilities, "and is the total the form showed");
-    // Paying last year's bill this year isn't this year's expense.
-    assert.ok(accounts.postings.some((p) => p.source === "opening-reversal" && p.lines.some((l) => l.account === "exp:Water Bill" && l.amount === -600)));
+    // Known as last year's: paying it isn't this year's expense (unpaid-bills.test.mjs).
+    assert.deepEqual(accounts.unpaid.map((u) => [u.head, u.left]), [["Audit Fee & A/C Fee", 2500], ["Water Bill", 600]]);
   });
 
   it("the cash and bank typed there open the cash book and the Receipt & Payment account", () => {
@@ -237,7 +237,7 @@ describe("a field added under a heading", () => {
     has("Other funds", "Cultural fund", 130);
     has("Deposits & other liabilities", "Deposit of the contractor", 140);
     has("Outstanding liabilities & provision", "Provision for painting", 150);
-    has("Outstanding liabilities & provision", "Other outstanding expenses", 160);
+    has("Outstanding liabilities & provision", "Water Bill", 160);
     has("Investments", "Shares of the federation", 170);
     has("Deposits & advances", "Gas meter deposit", 180);
     has("Fixed assets", "Office cupboard", 190);
@@ -288,6 +288,12 @@ describe("a field added under a heading", () => {
     assert.match(problem("current", "Members' dues"), /has its own line/);
     assert.equal(problem("unpaid", "Provision for the lift"), "");
     assert.match(newItemProblem([item("unpaid", "", 5)], lines), /or write its name/);
+    assert.match(problem("unpaid", "Fixed deposit"), /Write a fuller name/, "its payment goes by the name, and that head is for deposits");
+  });
+
+  it("is offered in the words of the heading", () => {
+    const { title, add } = SECTIONS.liabilities.at(-1);
+    assert.equal(add.label, `Add ${title}`);
   });
 
   it("isn't offered for depreciation when it is money", () => {
@@ -309,7 +315,7 @@ describe("outstanding liabilities & provision", () => {
     assert.deepEqual(unpaid(sheetOf(year)), [
       ["A/c & audit fee", AUDIT, 0, true],
       ["Education fund", "exp:Education Fund", 30, true],
-      ["Other outstanding expenses", "exp:Water Bill", 70, false],
+      ["Water Bill", "exp:Water Bill", 70, true],
       ["Other outstanding expenses", "", 5, false],
     ]);
   });

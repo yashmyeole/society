@@ -10,7 +10,7 @@ import { useYearAccess } from "@/context/SocietyAccess";
 import { loadSocietyRecords, loadYearTransactions } from "@/lib/access";
 import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
 import { activeEntries, describeEntry } from "@/lib/entries";
-import { type ChartConfig, chartOfYear } from "@/lib/accounts";
+import { type ChartConfig, type Journal, type OpeningBalanceItem, chartOfYear, unpaidOfLastYear } from "@/lib/accounts";
 import { type BankAccount, MAIN_BANK, bankAccounts, bankAccountsOf, bankIdOf } from "@/lib/banks";
 import { isBankMethod } from "@/lib/cash";
 import { getFinancialYearRange } from "@/lib/memberDues";
@@ -102,6 +102,8 @@ interface FinancialYear {
   year: string;
   lock?: unknown;
   chartSnapshot?: ChartConfig | null;
+  openingBalances?: Record<string, OpeningBalanceItem>;
+  journals?: Record<string, Omit<Journal, "id">>;
 }
 
 interface Society {
@@ -401,8 +403,12 @@ export default function TransactionsPage() {
   useEffect(() => {
     if (loading || deepLinkHandled.current || !canEdit) return;
     deepLinkHandled.current = true;
-    const add = new URLSearchParams(window.location.search).get("add");
+    const asked = new URLSearchParams(window.location.search);
+    const add = asked.get("add");
     if (add !== "income" && add !== "expense") return;
+    // … and &head= with the expense it is for.
+    const head = asked.get("head");
+    if (add === "expense" && head) setExpenseForm((form) => ({ ...form, expenseType: head }));
     window.history.replaceState(null, "", window.location.pathname);
     if (add === "income") setIsIncomeModalOpen(true);
     else setIsExpenseModalOpen(true);
@@ -504,6 +510,30 @@ export default function TransactionsPage() {
     (yearBanks.length > 1 && yearBanks.find((b) => b.id === bankIdOf(t))?.name) || "";
   /** The entry in one line, with its bank account. */
   const describe = (t: Partial<Transaction>) => [describeEntry(t), bankNameOf(t)].filter(Boolean).join(" – ");
+
+  // Last year's unpaid bills and provisions: a payment under their head clears them first.
+  const unpaid = useMemo(
+    () =>
+      unpaidOfLastYear({
+        chart: chartOfYear(year, society?.accounts),
+        opening: year?.openingBalances,
+        journals: year?.journals,
+        transactions: activeEntries(transactions),
+      }).items,
+    [year, society, transactions],
+  );
+  /** The usual heads, after those that are only there to pay an amount of last year under its own name. */
+  const expenseHeadOptions = (every = false) => [
+    ...unpaid
+      .filter((u) => u.own && (every || u.left > 0.004))
+      .map((u) => ({ value: u.head, label: u.left > 0.004 ? `${u.head} – last year's unpaid ${formatMoney(u.left)}` : `${u.head} (last year's)` })),
+    ...expenseTypeOptions,
+  ];
+  const unpaidUnder = (head: string) => unpaid.reduce((sum, u) => (u.head === head && u.left > 0 ? sum + u.left : sum), 0);
+  const unpaidHint = (head: string) =>
+    unpaidUnder(head) > 0.004
+      ? `${formatMoney(unpaidUnder(head))} was left unpaid last year. This payment clears it first; only what is paid above it counts as this year's expense.`
+      : undefined;
 
   /** vendorId / tdsAmount / tdsSection of an expense (none for TDS payments and contra). */
   const tdsRecord = (value: TdsValue, head: string) => {
@@ -2733,7 +2763,7 @@ export default function TransactionsPage() {
           <Field
             label="Expense head"
             required
-            hint={expenseForm.expenseType === "Contra" ? contraHint : undefined}
+            hint={expenseForm.expenseType === "Contra" ? contraHint : unpaidHint(expenseForm.expenseType)}
           >
             <SearchableSelect
               value={expenseForm.expenseType}
@@ -2743,7 +2773,7 @@ export default function TransactionsPage() {
                   expenseType: value,
                 })
               }
-              options={expenseTypeOptions}
+              options={expenseHeadOptions()}
               placeholder="Select expense head"
               searchPlaceholder="Search expense heads..."
               emptyText="No expense heads found"
@@ -3184,7 +3214,7 @@ export default function TransactionsPage() {
                 onChange={(value) =>
                   setEditForm({ ...editForm, expenseType: value })
                 }
-                options={expenseTypeOptions}
+                options={expenseHeadOptions(true)}
                 placeholder="Select expense head"
                 searchPlaceholder="Search expense heads..."
                 emptyText="No expense heads found"

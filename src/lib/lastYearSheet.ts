@@ -18,6 +18,7 @@ import {
   ACCRUAL_ACCOUNTS,
   type ChartConfig,
   type FundDef,
+  OTHER_UNPAID,
   type OpeningBalanceItem,
   accountChoices,
   accountInfo,
@@ -27,6 +28,7 @@ import {
 } from "@/lib/accounts";
 import { neverWearsOut } from "@/lib/assetNames";
 import { type BankAccount, bankLedger, bankOpeningPath } from "@/lib/banks";
+import { expenseTypeOptions } from "@/lib/transactionHeads";
 
 const round2 = (n: number) => Math.round(n * 100) / 100 || 0;
 const differ = (a: number, b: number) => Math.abs(a - b) > 0.004;
@@ -49,7 +51,7 @@ export interface SheetLine {
   /** Outstanding, prepaid …: can name the head it is for. */
   accrual: boolean;
   head: string;
-  /** A line of its own for one head (PROVISIONS): what it is for needn't be asked. */
+  /** The line of one head (PROVISIONS, or an unpaid bill saved for it): what it is for needn't be asked. */
   named?: boolean;
   /** An item the society added for its Income & Expenditure A/c, before that could be typed. */
   surplus?: boolean;
@@ -92,7 +94,7 @@ export const SECTIONS: Record<SheetSide, SheetSection[]> = {
     {
       title: "Outstanding liabilities & provision",
       groups: ["Current liabilities"],
-      add: { kind: "unpaid", label: "Add an unpaid bill or provision" },
+      add: { kind: "unpaid", label: "Add Outstanding liabilities & provision" },
     },
   ],
   assets: [
@@ -158,17 +160,19 @@ export function lastYearSheet({
 
   const lineOf = (account: string, item?: [string, OpeningBalanceItem], provision?: (typeof provisions)[number]): SheetLine => {
     const info = accountInfo(account, chart);
+    // An unpaid bill goes by the name of its expense.
+    const bill = account === "payables" && item?.[1].head ? accountInfo(item[1].head, chart).name : "";
     return {
       id: item ? `item:${item[0]}` : provision ? `${account}:${provision.head}` : account,
       side: isDebitNature(info.type) ? "assets" : "liabilities",
       group: info.group,
-      label: provision?.label || (account === "payables" ? "Other outstanding expenses" : info.name),
+      label: provision?.label || bill || (account === "payables" ? OTHER_UNPAID : info.name),
       note: item?.[1].note || "",
       account,
       itemId: item?.[0],
       accrual: isAccrual(account),
       head: item?.[1].head || provision?.head || "",
-      ...(provision ? { named: true } : {}),
+      ...(provision || bill ? { named: true } : {}),
       ...(/^(custom|fund):/.test(account) && isSurplusName(info.name) ? { surplus: true } : {}),
       ...(account.startsWith("custom:") && isDebitNature(info.type) && neverWearsOut(info.name) === "members" ? { dues: true } : {}),
       amount: round2(Number(item?.[1].amount) || 0),
@@ -278,6 +282,10 @@ export function newItemProblem(added: NewItem[], lines: SheetLine[]): string {
     if (isSurplusName(name)) return "The Income & Expenditure A/c has its own lines below: enter it there.";
     if (OWNED.includes(item.kind) && neverWearsOut(name) === "members") {
       return "What members owe has its own line, Members' dues: press the button there and enter it member by member.";
+    }
+    // Its payment is entered under its name: that can't be a head with an account of its own ("Fixed Deposit").
+    if (item.kind === "unpaid" && expenseTypeOptions.some((o) => same(o.value, name))) {
+      return `“${name}” is a head for other payments too. Write a fuller name, e.g. “${name}, unpaid bill”.`;
     }
     const reserve = item.kind === "reserve" ? reservePart(name) : "";
     const taken =

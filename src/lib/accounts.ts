@@ -73,7 +73,7 @@ export const SYSTEM_ACCOUNTS: Record<string, Omit<AccountInfo, "id">> = {
   openingDifference: { name: "Difference in opening balances", type: "asset", group: "Suspense" },
 };
 
-/** Accounts whose opening items can reverse themselves on the first day. */
+/** Accounts whose opening items can be for one head: what is paid or received of them then doesn't count again. */
 export const ACCRUAL_ACCOUNTS = ["payables", "prepaid", "accruedIncome", "incomeInAdvance"] as const;
 
 export interface FundDef {
@@ -96,6 +96,8 @@ export interface CustomAccountDef {
   rate?: number | null;
   /** The heading of the balance sheet it stands under, one of OWN_GROUPS. Missing: "Other assets" or "Other liabilities". */
   group?: string | null;
+  /** Names it had before: payments of an unpaid amount entered under one of them still count as its payments. */
+  names?: string[] | null;
   note?: string;
   createdAt?: number;
 }
@@ -133,14 +135,16 @@ export interface ChartConfig {
   banks?: Record<string, BankAccountDef>;
   capital?: AuthorisedCapital | null;
   /**
-   * Which defaults the heads follow. Missing: today's. 1: those before the
-   * Reserve Fund heads (a year locked back then keeps its audited figures).
+   * Which defaults the books follow. Missing: today's. A year locked under
+   * older ones keeps its audited figures. 1: before the Reserve Fund heads.
+   * 2: last year's unpaid bills were taken off their expense on the first
+   * day; since 3 they stay in the balance sheet until paid (unpaidOfLastYear).
    */
   defaults?: number;
 }
 
 /** Today's defaults; stored with the setup a locked year keeps. */
-export const CHART_DEFAULTS = 2;
+export const CHART_DEFAULTS = 3;
 
 const NO_SETUP: ChartConfig = {};
 /** The same object for the same setup, so pages don't work the books out again on every draw. */
@@ -174,7 +178,7 @@ export interface OpeningBalanceItem {
   account: string;
   /** In the account's own direction (an asset's debit, a liability's credit). */
   amount: number;
-  /** Accruals: the income/expense head it belongs to (reversed on day one). */
+  /** Accruals: the income/expense head it belongs to (unpaidOfLastYear; the others are reversed on day one). */
   head?: string | null;
   note?: string;
 }
@@ -183,6 +187,8 @@ export interface JournalLine {
   account: string;
   debit: number;
   credit: number;
+  /** Outstanding expenses: whose unpaid amount it takes off ("exp:…"), when no other line says so. */
+  head?: string | null;
 }
 
 /** financialYears/{id}/journals/{id} */
@@ -192,7 +198,7 @@ export interface Journal {
   narration: string;
   lines: JournalLine[];
   preset?: string;
-  /** Outstanding / prepaid / accrued items: reversed at the start of next year. */
+  /** Outstanding / prepaid / accrued items: carried into next year with their head, so they don't count again. */
   reverseNextYear?: boolean;
   createdAt?: number;
   byEmail?: string;
@@ -353,6 +359,125 @@ export function accountChoices(chart?: ChartConfig, opts: { members?: boolean } 
 }
 
 // ---------------------------------------------------------------------------
+// Last year's unpaid bills and provisions
+// ---------------------------------------------------------------------------
+
+/** Outstanding expenses that aren't for one expense: what their payment is entered under. */
+export const OTHER_UNPAID = "Other outstanding expenses";
+/** Where an amount goes that needn't be paid any more. */
+export const WRITTEN_BACK = "inc:Liabilities written back";
+/** The adjustment that does it (Journal.preset). */
+export const WRITTEN_BACK_PRESET = "written-back";
+
+/** An outstanding amount of last year's balance sheet, and what became of it this year. */
+export interface UnpaidItem {
+  /** "Expense head" its payment is entered under: the expense it is for, or its own name. */
+  head: string;
+  /** Not one of the usual expense heads: "Add expense" has to offer it. */
+  own: boolean;
+  /** "payables", or an item of the society's own under "Outstanding liabilities & provision". */
+  account: string;
+  /** Its part of "payables": the expense account it is for. */
+  for: string | null;
+  note: string;
+  opening: number;
+  paid: number;
+  /** Taken off by an adjustment: it needn't be paid. */
+  writtenBack: number;
+  left: number;
+}
+
+const sameName = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
+
+/** Last year's outstanding amounts stay in the balance sheet until paid (see ChartConfig.defaults). */
+const staysUntilPaid = (chart: ChartConfig | undefined, item: OpeningBalanceItem) =>
+  (chart?.defaults ?? CHART_DEFAULTS) >= 3 && item.account === "payables" && !!item.head?.startsWith("exp:") && Number(item.amount) > 0;
+
+/**
+ * What last year left unpaid, and which of this year's payments clear it.
+ * Paying it is no expense of this year: it was last year's. So the payments
+ * entered under its head clear it first, the earliest one first; only what is
+ * paid above it is this year's expense. What isn't paid stays owed.
+ */
+export function unpaidOfLastYear<T extends AccountsTransaction>({
+  chart,
+  opening,
+  journals,
+  transactions,
+}: {
+  chart?: ChartConfig;
+  opening?: Record<string, OpeningBalanceItem> | null;
+  journals?: Record<string, Omit<Journal, "id">> | null;
+  transactions: T[];
+}): { items: UnpaidItem[]; cleared: Map<T, Array<{ item: UnpaidItem; amount: number }>> } {
+  const cleared = new Map<T, Array<{ item: UnpaidItem; amount: number }>>();
+  if ((chart?.defaults ?? CHART_DEFAULTS) < 3) return { items: [], cleared };
+  const items = new Map<string, UnpaidItem & { names: string[] }>();
+  Object.values(opening || {}).forEach((o) => {
+    const amount = round2(Number(o.amount) || 0);
+    if (!o.account || !(amount > 0)) return;
+    const forHead = staysUntilPaid(chart, o) ? (o.head as string) : null;
+    const custom = o.account.startsWith("custom:") ? chart?.custom?.[o.account.slice(7)] : undefined;
+    const own = custom?.side === "liability" && customGroup(custom) === "Current liabilities";
+    if (!forHead && !own && !(o.account === "payables" && !o.head)) return;
+    const key = own ? o.account : `payables|${forHead || ""}`;
+    const head = own ? custom.name.trim() : forHead ? forHead.slice(4) : OTHER_UNPAID;
+    const item = items.get(key) || {
+      head,
+      names: [head, ...(own ? custom.names || [] : [])],
+      own: !forHead,
+      account: o.account,
+      for: forHead,
+      note: "",
+      opening: 0,
+      paid: 0,
+      writtenBack: 0,
+      left: 0,
+    };
+    item.opening = round2(item.opening + amount);
+    item.note = item.note || o.note || "";
+    items.set(key, item);
+  });
+  if (!items.size) return { items: [], cleared };
+
+  Object.values(journals || {}).forEach((j) => {
+    const lines = j.lines || [];
+    const others = new Set(lines.filter((l) => l.account !== "payables").map((l) => l.account));
+    lines.forEach((l) => {
+      const amount = round2((Number(l.debit) || 0) - (Number(l.credit) || 0));
+      if (!(amount > 0)) return;
+      const item =
+        l.account === "payables"
+          ? items.get(`payables|${l.head || (others.size === 1 && items.has(`payables|${[...others][0]}`) ? [...others][0] : "")}`)
+          : items.get(l.account);
+      if (item) item.writtenBack = round2(item.writtenBack + amount);
+    });
+  });
+  const left = (item: UnpaidItem) => round2(item.opening - item.writtenBack - item.paid);
+
+  transactions
+    .filter((t) => t.transactionType !== "income")
+    .sort((a, b) => a.date - b.date)
+    .forEach((t) => {
+      const head = t.expenseType || "Other expenses";
+      let rest = round2((Number(t.amount) || 0) + Math.max(Number(t.tdsAmount) || 0, 0));
+      items.forEach((item) => {
+        const amount = Math.min(rest, left(item));
+        if (!(amount > 0) || !item.names.some((name) => sameName(name, head))) return;
+        item.paid = round2(item.paid + amount);
+        rest = round2(rest - amount);
+        cleared.set(t, [...(cleared.get(t) || []), { item, amount }]);
+      });
+      // A head the society sends straight to the liability itself.
+      const account = headAccount(chart, "expense", head, []);
+      const direct = rest ? items.get(account === "payables" ? "payables|" : account) : undefined;
+      if (direct) direct.paid = round2(direct.paid + rest);
+    });
+  items.forEach((item) => (item.left = left(item)));
+  return { items: Array.from(items.values()), cleared };
+}
+
+// ---------------------------------------------------------------------------
 // Postings
 // ---------------------------------------------------------------------------
 
@@ -360,6 +485,8 @@ export interface PostingLine {
   account: string;
   /** + debit, − credit. */
   amount: number;
+  /** Outstanding expenses: the expense the amount was for. */
+  head?: string;
 }
 
 export type PostingSource = "entry" | "charge" | "opening-reversal" | "journal";
@@ -437,6 +564,8 @@ export interface AccountsResult {
   /** As typed, it leaves the opening balances apart by this: + the liabilities are short, − the assets. */
   openingDifference: number;
   members: { dues: number; advances: number; booksNet: number; statementsNet: number; unlinked: number };
+  /** Last year's unpaid bills and provisions, and what became of them. */
+  unpaid: UnpaidItem[];
   /** The Reserve Fund's parts, then the society's funds. `account`: its ledger. */
   funds: Array<{ id: string; account: string; name: string; opening: number; added: number; used: number; closing: number }>;
   trial: Array<{ info: AccountInfo; debit: number; credit: number }>;
@@ -482,9 +611,10 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
     if (!item.account || !amount) return;
     const info = accountInfo(item.account, chart);
     addOpening(item.account, isDebitNature(info.type) ? amount : -amount);
-    if (item.head && (ACCRUAL_ACCOUNTS as readonly string[]).includes(item.account)) {
+    if (item.head && (ACCRUAL_ACCOUNTS as readonly string[]).includes(item.account) && !staysUntilPaid(chart, item)) {
       // Last year's accrual turns around on the first day, so this year's
-      // payment or receipt of it doesn't count again.
+      // payment or receipt of it doesn't count again. (An unpaid bill stays
+      // owed until it is paid instead.)
       const sign = isDebitNature(info.type) ? 1 : -1;
       postings.push({
         date: input.yearStart,
@@ -509,8 +639,9 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
   const openingDifference = round2(-(opening.get("openingDifference") || 0)) || 0;
 
   // Entries --------------------------------------------------------------------
-  input.transactions.forEach((t) => {
-    if (!yearOver && t.date > input.now) return;
+  const counted = yearOver ? input.transactions : input.transactions.filter((t) => t.date <= input.now);
+  const { items: unpaid, cleared } = unpaidOfLastYear({ chart, opening: input.opening, journals: input.journals, transactions: counted });
+  counted.forEach((t) => {
     const amount = round2(Number(t.amount) || 0);
     if (!amount) return;
     const bankId = bankIdOf(t);
@@ -541,8 +672,11 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
     } else {
       const account = headAccount(chart, "expense", t.expenseType || "", duesHeads);
       const tds = round2(Number(t.tdsAmount) || 0);
+      const forLastYear = cleared.get(t) || [];
+      const rest = round2(amount + (tds > 0 ? tds : 0) - forLastYear.reduce((sum, c) => sum + c.amount, 0));
       const lines: PostingLine[] = [
-        { account, amount: round2(amount + (tds > 0 ? tds : 0)) },
+        ...forLastYear.map((c) => ({ account: c.item.account, amount: c.amount, ...(c.item.for ? { head: c.item.for } : {}) })),
+        ...(rest || !forLastYear.length ? [{ account, amount: rest }] : []),
         { account: money, amount: -amount },
       ];
       if (tds > 0) lines.push({ account: "tdsPayable", amount: -tds });
@@ -590,7 +724,7 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
     const lines: PostingLine[] = [];
     (j.lines || []).forEach((l) => {
       const amount = round2((Number(l.debit) || 0) - (Number(l.credit) || 0));
-      if (l.account && amount) lines.push({ account: l.account, amount });
+      if (l.account && amount) lines.push({ account: l.account, amount, ...(l.head ? { head: l.head } : {}) });
     });
     if (!lines.length) return;
     postings.push({ date: Number(j.date) || input.yearEnd - 1, source: "journal", ref: id, narration: j.narration || "Adjustment", lines });
@@ -833,6 +967,35 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
           },
     );
   });
+  // Last year's unpaid amounts: what is still to be done about them.
+  const owed = unpaid.filter((u) => u.left > 0.004);
+  const notSplit = owed.find((u) => u.account === "payables" && !u.for);
+  if (notSplit) {
+    checks.push({
+      tone: "warning",
+      text: `${formatSigned(notSplit.left)} of last year's outstanding expenses isn't for any expense. Choose what it was for in “Last year's figures”, or enter its payment under “${OTHER_UNPAID}”; under another head the payment would count as this year's expense. Until it is paid it stays in the balance sheet.`,
+    });
+  }
+  const named = owed.filter((u) => u !== notSplit);
+  if (yearOver && named.length) {
+    checks.push({
+      tone: "info",
+      text: `Still unpaid from last year: ${named
+        .map((u) => `${u.head} ${formatSigned(u.left)}`)
+        .join("; ")}. It stays in the balance sheet and goes on into next year. If it was paid, enter the payment in “Add expense”; if it needn't be paid any more, press “Not payable” in “Last year's figures”.`,
+    });
+  }
+  owed.forEach((u) => {
+    if (!u.for) return;
+    const now = postings
+      .filter((p) => p.source === "journal" && p.lines.some((l) => l.account === u.for && l.amount > 0))
+      .reduce((sum, p) => sum - p.lines.reduce((x, l) => (l.account === "payables" && !l.head && l.amount < 0 ? x + l.amount : x), 0), 0);
+    if (now < 0.005) return;
+    checks.push({
+      tone: "info",
+      text: `“${u.head}” is unpaid twice: ${formatSigned(u.left)} from last year and ${formatSigned(now)} for this year (Adjustments). That is right when neither bill was paid. If it is the same bill, delete the adjustment: last year's amount stays in the balance sheet by itself.`,
+    });
+  });
   const cash = balances.get("cash")?.closing || 0;
   if (cash < -0.004) checks.push({ tone: "warning", text: `Cash in hand is negative (${formatSigned(cash)}). Some cash entries are missing or recorded as cash by mistake.` });
   if (Math.abs(unlinked) > 0.004) {
@@ -872,6 +1035,7 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
     openingGeneralFund,
     openingDifference,
     members: { dues: round2(dues), advances: round2(advances), booksNet, statementsNet: round2(statementsNet), unlinked },
+    unpaid,
     funds,
     trial,
     checks,
@@ -882,7 +1046,8 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
  * Last year's closing balance sheet as this year's opening items. Cash, bank
  * and members aren't among them: they come from the cash book and the
  * members' ledgers. Outstanding, prepaid and accrued amounts are listed by
- * the adjustment that made them, so each turns around on the first day.
+ * the adjustment that made them, so none counts again next year; and what
+ * was already unpaid when the year began, by the expense it was for.
  */
 export function closingAsOpening(
   previous: AccountsResult,
@@ -896,6 +1061,11 @@ export function closingAsOpening(
     const natural = isDebitNature(row.info.type) ? row.closing : -row.closing;
     if (Math.abs(natural) < 0.005) return;
     let rest = natural;
+    previous.unpaid.forEach((u) => {
+      if (u.account !== account || !u.for || !(u.left > 0.004)) return;
+      items.push({ account, amount: u.left, head: u.for, note: u.note || "From an earlier year" });
+      rest = round2(rest - u.left);
+    });
     if ((ACCRUAL_ACCOUNTS as readonly string[]).includes(account)) {
       Object.values(journals || {}).forEach((j) => {
         if (!j.reverseNextYear) return;

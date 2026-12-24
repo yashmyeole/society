@@ -62,9 +62,9 @@ test("accounts engine: postings, balances and final accounts", () => {
   eq(bal("contra"), 0, "contra nets");
   eq(bal("investments"), 60800, "investments 50000 + 10000 + 800");
   eq(bal("tdsPayable"), 0, "tds deducted 1000 then paid 1000");
-  // payables: opening 1200 credit, reversed day 1, + 450 outstanding -> -450
+  // payables: opening 1200 credit, paid, + 450 outstanding -> -450
   eq(bal("payables"), -450, "payables");
-  // expense: Lift Maintenance: -1200 (reversal) + 1200 paid = 0
+  // expense: Lift Maintenance: the 1200 paid was last year's = 0
   eq(bal("exp:Lift Maintenance"), 0, "lift last year's bill not counted twice");
   eq(bal("exp:Repair & Maintenance"), 10000, "repairs gross of TDS");
   eq(bal("exp:Electric Bill"), 5450, "electricity incl. outstanding");
@@ -293,22 +293,26 @@ test("bringing last year's balance sheet forward", () => {
     "not the same money: each account is named",
   );
 
-  // Last year's unpaid audit fee is taken off the head on the first day: until it is paid the head is below nothing, and the books say why.
+  // Last year's unpaid audit fee stays in the balance sheet until it is paid (unpaid-bills.test.mjs) …
   const about = (result) => result.checks.filter((c) => c.text.includes("Audit Fee & A/C Fee"));
-  assert.equal(tied.expenditure.find((l) => l.label === "Audit Fee & A/C Fee").amount, -2500);
-  assert.deepEqual(about(tied).map((c) => c.tone), ["info"], "the year is still running");
-  assert.match(about(tied)[0].text, /comes to −₹2,500\.00 so far\. Last year's unpaid ₹2,500\.00 was brought into this year/);
+  const fee = (result) => result.expenditure.find((l) => l.label === "Audit Fee & A/C Fee")?.amount;
+  assert.equal(fee(tied), undefined);
+  assert.equal(tied.balances.get("payables").closing, -2500);
+  assert.deepEqual(about(tied), [], "the year is still running: nothing to say yet");
+  // … but not in a year locked before that: there it was taken off the head on the first day, and it keeps its audited figures.
   const year = (transactions, now) =>
     a.buildAccounts({
       yearStart: d("01/04/2026"), yearEnd: d("01/04/2027"), now, bankOpening: 40000, cashOpening: 1100, statements: new Map(), demands: [], journals: {},
-      chart: { custom: { pump: { name: "Water pump", side: "asset", fixed: true, rate: 30 } } },
+      chart: { defaults: 2, custom: { pump: { name: "Water pump", side: "asset", fixed: true, rate: 30 } } },
       opening: Object.fromEntries(items.map((o, i) => [`o${i}`, o])), transactions,
     });
+  const locked = year([], d("16/12/2026"));
+  assert.deepEqual([fee(locked), locked.balances.get("payables").closing, locked.unpaid], [-2500, 0, []]);
+  assert.deepEqual(about(locked).map((c) => c.tone), ["info"]);
+  assert.match(about(locked)[0].text, /comes to −₹2,500\.00 so far\. Last year's unpaid ₹2,500\.00 was brought into this year/);
   assert.deepEqual(about(year([], d("16/12/2027"))).map((c) => c.tone), ["warning"], "still unpaid when the year is over");
-  const fee = { id: "p1", date: d("10/06/2026"), amount: 2500, transactionType: "expense", type: "debit", expenseType: "Audit Fee & A/C Fee", paymentMethod: "cheque" };
-  const paid = year([fee], d("16/12/2026"));
-  assert.deepEqual(about(paid), [], "paid under the head: it evens out");
-  assert.equal(paid.expenditure.find((l) => l.label === "Audit Fee & A/C Fee"), undefined, "and is no expense of this year");
+  const paid = year([{ id: "p1", date: d("10/06/2026"), amount: 2500, transactionType: "expense", type: "debit", expenseType: "Audit Fee & A/C Fee", paymentMethod: "cheque" }], d("16/12/2026"));
+  assert.deepEqual([about(paid), fee(paid)], [[], undefined], "paid under the head: it evens out");
 });
 
 test("the fixed deposits held on a day", () => {

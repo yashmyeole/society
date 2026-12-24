@@ -16,6 +16,7 @@ import {
   defaultHeadAccount,
   headKey,
   isFixedHead,
+  unpaidOfLastYear,
 } from "@/lib/accounts";
 import { saveChanges, saveErrorMessage } from "@/lib/audit";
 import { formatMoney } from "@/lib/format";
@@ -60,6 +61,11 @@ export default function HeadsPage() {
     return m;
   }, [data.transactions, data.demands, data.statements]);
 
+  const unpaid = useMemo(
+    () =>
+      unpaidOfLastYear({ chart, opening: data.year?.openingBalances, journals: data.year?.journals, transactions: data.transactions }).items,
+    [chart, data.year, data.transactions],
+  );
   const heads: Record<HeadKind, string[]> = useMemo(
     () => ({
       demand: unique([
@@ -74,9 +80,10 @@ export default function HeadsPage() {
         ...expenseTypeOptions.map((o) => o.value),
         TDS_PAID_HEAD,
         ...data.transactions.filter((t) => t.transactionType === "expense").map((t) => t.expenseType || ""),
-      ]),
+        // Paying an unpaid amount of last year under its own name: that has its place already.
+      ]).filter((name) => !unpaid.some((u) => u.own && u.head === name)),
     }),
-    [data.demands, data.interest, data.transactions],
+    [data.demands, data.interest, data.transactions, unpaid],
   );
 
   const choices = useMemo(() => accountChoices(chart), [chart]);

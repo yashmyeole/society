@@ -9,7 +9,14 @@ import { DatePicker } from "@/components/DatePicker";
 import { Alert, Badge, EmptyState, Field, PageHeader, PageLoader, Section } from "@/components/ui";
 import { useAuth } from "@/context/AuthContext";
 import { useYearAccess } from "@/context/SocietyAccess";
-import { type ChartConfig, type JournalLine, accountChoices, accountInfo, headAccount } from "@/lib/accounts";
+import {
+  type ChartConfig,
+  type JournalLine,
+  WRITTEN_BACK_PRESET,
+  accountChoices,
+  accountInfo,
+  headAccount,
+} from "@/lib/accounts";
 import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
 import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
 import { formatMoney } from "@/lib/format";
@@ -62,7 +69,7 @@ const PRESETS: Preset[] = [
   {
     id: "outstanding",
     title: "Bill for this year, not yet paid",
-    hint: "E.g. March's electricity bill paid in April. Counts as this year's expense; reversed on 1 April so the payment next year doesn't count again.",
+    hint: "E.g. March's electricity bill paid in April. Counts as this year's expense and stays in the balance sheet until it is paid; the payment next year then doesn't count again.",
     needs: ["expense"],
     reverseNextYear: true,
     lines: (f) => [dr(f.expense, f.amount), cr("payables", f.amount)],
@@ -163,7 +170,8 @@ type Form = {
   fund: string;
   credit: string;
   reverseNextYear: boolean;
-  lines: Array<{ account: string; debit: string; credit: string }>;
+  /** `head` is kept as it was saved (JournalLine). */
+  lines: Array<{ account: string; debit: string; credit: string; head?: string | null }>;
 };
 
 export default function AdjustmentsPage() {
@@ -237,7 +245,12 @@ export default function AdjustmentsPage() {
   const formLines = (f: Form): JournalLine[] => {
     if (f.preset === "free") {
       return f.lines
-        .map((l) => ({ account: l.account, debit: round2(Number(l.debit) || 0), credit: round2(Number(l.credit) || 0) }))
+        .map((l) => ({
+          account: l.account,
+          debit: round2(Number(l.debit) || 0),
+          credit: round2(Number(l.credit) || 0),
+          ...(l.head && l.account === "payables" ? { head: l.head } : {}),
+        }))
         .filter((l) => l.account && (l.debit || l.credit));
     }
     const p = PRESETS.find((x) => x.id === f.preset);
@@ -295,7 +308,8 @@ export default function AdjustmentsPage() {
       date,
       narration,
       lines,
-      preset: form.preset,
+      // Written back: known by it in “Last year's figures”.
+      preset: before?.preset === WRITTEN_BACK_PRESET ? WRITTEN_BACK_PRESET : form.preset,
       reverseNextYear: form.preset === "free" ? form.reverseNextYear : !!p?.reverseNextYear,
       createdAt: before?.createdAt || Date.now(),
       byEmail: user.email || "",
@@ -368,6 +382,7 @@ export default function AdjustmentsPage() {
         account: l.account,
         debit: l.debit ? String(l.debit) : "",
         credit: l.credit ? String(l.credit) : "",
+        head: l.head || null,
       })),
     });
   };
@@ -433,7 +448,9 @@ export default function AdjustmentsPage() {
                       </p>
                       {j.reverseNextYear && (
                         <div className="mt-1">
-                          <Badge tone="blue">Turns around on 1 April</Badge>
+                          <Badge tone="blue">
+                            {(j.lines || []).some((l) => l.account === "payables") ? "Unpaid: goes on into next year" : "Turns around on 1 April"}
+                          </Badge>
                         </div>
                       )}
                     </div>
@@ -640,7 +657,7 @@ export default function AdjustmentsPage() {
                     checked={form.reverseNextYear}
                     onChange={(e) => setForm({ ...form, reverseNextYear: e.target.checked })}
                   />
-                  Turn around on 1 April next year (outstanding, prepaid or accrued items)
+                  Take it into next year, so that it doesn&apos;t count again there (outstanding, prepaid or accrued items)
                 </label>
               </div>
             )}

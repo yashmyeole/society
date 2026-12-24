@@ -19,6 +19,7 @@ import {
   type AccountsTransaction,
   type ChartConfig,
   type FixedDeposit,
+  WRITTEN_BACK,
   fdValue,
   fdsHeldOn,
   hasBooks,
@@ -408,17 +409,22 @@ function balanceSheet({ accounts, statements, members, chart, demands, fds, rate
     if (!r || !name) return [itemOf(id)];
     const sign = isDebitNature(r.info.type) ? 1 : -1;
     const heads = new Map<string, { previous: number; amount: number }>();
+    const add = (head: string, change: number, previous = 0) => {
+      const h = heads.get(head) || { previous: 0, amount: 0 };
+      heads.set(head, { previous: round2(h.previous + previous), amount: round2(h.amount + change) });
+    };
+    accounts.unpaid.forEach((u) => u.account === id && u.for && add(u.for, 0, u.opening));
     accounts.postings.forEach((p) => {
-      const change = sign * p.lines.reduce((s, l) => (l.account === id ? s + l.amount : s), 0);
+      const lines = p.lines.filter((l) => l.account === id);
+      // Last year's bill paid, or not payable any more.
+      lines.forEach((l) => l.head && add(l.head, sign * l.amount));
+      const change = sign * lines.reduce((s, l) => (l.head ? s : s + l.amount), 0);
       const others = new Set(p.lines.filter((l) => l.account !== id).map((l) => l.account));
       const [head] = [...others];
       // Paid or received, or several heads at once: not for one head.
-      if (!change || others.size !== 1 || !/^(inc|exp):/.test(head)) return;
-      const h = heads.get(head) || { previous: 0, amount: 0 };
+      if (!change || others.size !== 1 || !/^(inc|exp):/.test(head) || head === WRITTEN_BACK) return;
       // Last year's amount turns around on the first day.
-      if (p.source === "opening-reversal") h.previous = round2(h.previous - change);
-      h.amount = round2(h.amount + change);
-      heads.set(head, h);
+      add(head, change, p.source === "opening-reversal" ? -change : 0);
     });
     const items: Item[] = Array.from(heads, ([head, h]) => ({
       label: name(head.slice(4)),

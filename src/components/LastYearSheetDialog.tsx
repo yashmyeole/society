@@ -36,7 +36,7 @@ const NAME_HINTS: Partial<Record<NewItemKind, string>> = {
   reserve: "e.g. Premium on transfer",
   fund: "e.g. Major repairs fund",
   owed: "e.g. Contractor's deposit",
-  unpaid: "e.g. Provision for repairs",
+  unpaid: "e.g. Water tanker bill",
   investment: "e.g. Shares of the federation",
   deposit: "e.g. Water meter deposit",
   asset: "e.g. Water pump",
@@ -341,7 +341,8 @@ export function LastYearSheetDialog({
           <>
             {nameInput}
             <p className="text-xs text-slate-500">
-              For an ordinary bill, choose the expense instead: paying it is then not counted as this year&apos;s expense.
+              When it is paid, choose this name as the expense head in “Add expense”: it is then not counted as this
+              year&apos;s expense. Money kept aside for repairs still to come goes under Other funds.
             </p>
           </>
         )}
@@ -360,14 +361,14 @@ export function LastYearSheetDialog({
       <div key={title} className="space-y-2 pt-2">
         <p className={groupTitle}>{title}</p>
         {own.map(lineRow)}
-        {groups.includes("Current liabilities") && membersLine("Advance A/c", "paid ahead by members, from their list", members.advances)}
-        {groups.includes("Current assets") && membersLine("Members' dues", "from the list of members' dues", members.dues)}
         {added.map((a, i) => a.kind === add?.kind && addedRow(a, i))}
         {adds && (
-          <button type="button" className="btn btn-ghost btn-sm -ml-3" onClick={adds}>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={adds}>
             <Icon name="plus" /> {add?.label}
           </button>
         )}
+        {groups.includes("Current liabilities") && membersLine("Advance A/c", "paid ahead by members, from their list", members.advances)}
+        {groups.includes("Current assets") && membersLine("Members' dues", "from the list of members' dues", members.dues)}
       </div>
     );
   };

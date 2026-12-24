@@ -10,11 +10,15 @@ import { LastYearSheetDialog } from "@/components/LastYearSheetDialog";
 import { Modal } from "@/components/Modal";
 import { type OpeningDue, type OwnDuesItem, OpeningDuesDialog } from "@/components/OpeningDuesDialog";
 import { Alert, Badge, Field, PageHeader, PageLoader, Section } from "@/components/ui";
+import { useAuth } from "@/context/AuthContext";
 import { useYearAccess } from "@/context/SocietyAccess";
 import {
   ACCRUAL_ACCOUNTS,
   type ChartConfig,
   type OpeningBalanceItem,
+  type UnpaidItem,
+  WRITTEN_BACK,
+  WRITTEN_BACK_PRESET,
   accountChoices,
   accountInfo,
   closingAsOpening,
@@ -58,6 +62,7 @@ export default function LastYearPage() {
   const yearId = params.yearId as string;
   const base = `/society/${societyId}/year/${yearId}`;
   const data = useYearData(societyId, yearId);
+  const { user } = useAuth();
   const { canEdit, canEditSociety, ownerId } = useYearAccess();
   const accounts = useAccounts(data);
   const previous = usePreviousAccounts(data);
@@ -165,9 +170,18 @@ export default function LastYearPage() {
     const id = (form as { id?: string }).id || newKey(`societies/${societyId}/accounts/${isFund ? "funds" : "custom"}`);
     const path = `societies/${societyId}/accounts/${isFund ? "funds" : "custom"}/${id}`;
     const existing = isFund ? chart.funds?.[id] : chart.custom?.[id];
+    const renamed =
+      !isFund && existing && existing.name !== form.name.trim() && accountInfo(`custom:${id}`, chart).group === "Current liabilities";
     const record = isFund
       ? { ...(existing || {}), name: form.name.trim(), kind: preset?.kind || (existing as { kind?: string })?.kind || "other", createdAt: existing?.createdAt || Date.now() }
-      : { ...(existing || {}), name: form.name.trim(), side: form.side, createdAt: existing?.createdAt || Date.now() };
+      : {
+          ...(existing || {}),
+          name: form.name.trim(),
+          side: form.side,
+          // Payments of an unpaid amount were entered under the name it had.
+          ...(renamed ? { names: unique([...(chart.custom?.[id]?.names || []), existing?.name || ""]) } : {}),
+          createdAt: existing?.createdAt || Date.now(),
+        };
     setBusy(true);
     setError("");
     try {
@@ -314,6 +328,68 @@ export default function LastYearPage() {
     } catch (err) {
       alert(saveErrorMessage(err));
     }
+  };
+
+  // ---- last year's unpaid bills and provisions --------------------------------------
+  const unpaid = accounts?.unpaid || [];
+  /** The adjustments that wrote one of them back. */
+  const writtenBackBy = (item: UnpaidItem) =>
+    Object.entries(data.year?.journals || {}).filter(
+      ([, j]) =>
+        j.preset === WRITTEN_BACK_PRESET &&
+        (j.lines || []).some((l) => l.account === item.account && (l.head || null) === item.for && Number(l.debit) > 0),
+    );
+  const changeUnpaid = async (updates: Record<string, unknown>, action: "create" | "delete", summary: string, id: string) => {
+    setBusy(true);
+    setError("");
+    try {
+      await saveChanges(updates, { societyId, yearId, action, entity: "journal", entityId: id, summary });
+      data.reload();
+    } catch (err) {
+      setError(saveErrorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const writeBack = (item: UnpaidItem) => {
+    if (!user || !range || !accounts) return;
+    const amount = formatMoney(item.left);
+    const ok = window.confirm(
+      `${item.head}: ${amount} needn't be paid any more?\n\n` +
+        `It is taken out of the balance sheet and counted as income of this year, under “${accountInfo(WRITTEN_BACK).name}”. You can undo this.`,
+    );
+    if (!ok) return;
+    const path = `financialYears/${yearId}/journals`;
+    const id = newKey(path);
+    changeUnpaid(
+      {
+        [`${path}/${id}`]: {
+          date: accounts.yearOver ? range.end - 86400000 : Date.now(),
+          narration: `${item.head} of last year not payable any more, written back`,
+          lines: [
+            { account: item.account, debit: item.left, credit: 0, ...(item.for ? { head: item.for } : {}) },
+            { account: WRITTEN_BACK, debit: 0, credit: item.left },
+          ],
+          preset: WRITTEN_BACK_PRESET,
+          reverseNextYear: false,
+          createdAt: Date.now(),
+          byEmail: user.email || "",
+        },
+      },
+      "create",
+      `${item.head} of last year: ${amount} not payable any more, written back`,
+      id,
+    );
+  };
+  const undoWriteBack = (item: UnpaidItem) => {
+    const written = writtenBackBy(item);
+    if (!written.length || !window.confirm(`${item.head}: put the amount back in the balance sheet as still to be paid?`)) return;
+    changeUnpaid(
+      Object.fromEntries(written.map(([id]) => [`financialYears/${yearId}/journals/${id}`, null])),
+      "delete",
+      `${item.head} of last year: payable again`,
+      written[0][0],
+    );
   };
 
   /**
@@ -549,6 +625,34 @@ export default function LastYearPage() {
         <Icon name="swap" /> Bring forward from FY {data.previousYear?.year}
       </button>
     );
+  const openItem = (itemId: string) => {
+    const item = data.year?.openingBalances?.[itemId];
+    if (!item) return;
+    setError("");
+    setOpeningForm({ id: itemId, account: item.account, amount: String(item.amount), head: item.head || "", note: item.note || "" });
+  };
+  /** The item of the outstanding expenses that isn't for one expense. */
+  const notSplit = openingItems.find((l) => l.account === "payables" && !l.head)?.itemId;
+  /** What can be done about an unpaid bill or provision of last year. */
+  const unpaidActions = (item: UnpaidItem) => (
+    <>
+      {item.left > 0.004 && (
+        <>
+          <Link href={`${base}/transactions?add=expense&head=${encodeURIComponent(item.head)}`} className="btn btn-secondary btn-sm">
+            Enter payment
+          </Link>
+          <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => writeBack(item)}>
+            Not payable
+          </button>
+        </>
+      )}
+      {writtenBackBy(item).length > 0 && (
+        <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => undoWriteBack(item)}>
+          Undo “Not payable”
+        </button>
+      )}
+    </>
+  );
   /** One line of the balance sheet. `edit`: a figure that isn't an item of its own opens its form. */
   const row = (
     key: string,
@@ -575,12 +679,7 @@ export default function LastYearPage() {
               type="button"
               className="btn btn-ghost btn-icon btn-sm"
               aria-label={`Edit ${name}`}
-              onClick={() => {
-                const item = data.year?.openingBalances?.[itemId];
-                if (!item) return;
-                setError("");
-                setOpeningForm({ id: itemId, account: item.account, amount: String(item.amount), head: item.head || "", note: item.note || "" });
-              }}
+              onClick={() => openItem(itemId)}
             >
               <Icon name="edit" />
             </button>
@@ -792,6 +891,65 @@ export default function LastYearPage() {
             </div>
           )}
         </Section>
+
+        {/* What became of the unpaid bills and provisions in it */}
+        {unpaid.length > 0 && (
+          <Section
+            title={`Unpaid bills and provisions of ${lastYear}`}
+            description={`What was still to be paid on ${lastDay}. Paying it isn't this year's expense; only what is paid above it is. What isn't paid stays in the balance sheet.`}
+            flush
+          >
+            <div className="overflow-x-auto">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>Item</th>
+                    <th className="num">Unpaid on {lastDay}</th>
+                    <th className="num">Paid this year</th>
+                    {unpaid.some((u) => u.writtenBack) && <th className="num">Not payable</th>}
+                    <th className="num">Still unpaid</th>
+                    {canEdit && <th className="hidden sm:table-cell" />}
+                  </tr>
+                </thead>
+                <tbody>
+                  {unpaid.map((u) => (
+                    <tr key={`${u.account}:${u.head}`}>
+                      <td className="min-w-[9.5rem]">
+                        {u.head}
+                        {u.account === "payables" && !u.for ? (
+                          <span className="block text-xs text-slate-500">
+                            Not for any expense yet.
+                            {canEdit && notSplit && (
+                              <>
+                                {" "}
+                                <button type="button" className="link text-left" onClick={() => openItem(notSplit)}>
+                                  Choose what it was for
+                                </button>
+                              </>
+                            )}
+                          </span>
+                        ) : (
+                          u.note && <span className="block text-xs text-slate-500">{u.note}</span>
+                        )}
+                        {/* On a phone the last column is out of sight. */}
+                        {canEdit && <div className="mt-2 flex flex-col items-start gap-1 sm:hidden">{unpaidActions(u)}</div>}
+                      </td>
+                      <td className="num">{formatMoney(u.opening)}</td>
+                      <td className="num">{u.paid ? formatMoney(u.paid) : "—"}</td>
+                      {unpaid.some((x) => x.writtenBack) && <td className="num">{u.writtenBack ? formatMoney(u.writtenBack) : "—"}</td>}
+                      <td className="num font-semibold">{u.left > 0.004 ? formatMoney(u.left) : "—"}</td>
+                      {canEdit && (
+                        <td className="hidden w-px whitespace-nowrap sm:table-cell">
+                          <div className="flex justify-end gap-2">{unpaidActions(u)}</div>
+                        </td>
+                      )}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </Section>
+        )}
 
         {/* Last year's income and expenditure */}
         <Section
