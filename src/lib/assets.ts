@@ -205,8 +205,9 @@ export function purchasesInExpenses(
 
 /**
  * What the balance sheet and the year's payments have that could be a fixed
- * asset too: the society's other items, unless their name says they are
- * money, and payments under a head named like a thing ("CCTV & Camera").
+ * asset too: the society's other items, unless their name or the heading
+ * they were added under says they are money, and payments under a head named
+ * like a thing ("CCTV & Camera").
  */
 export function maybeAssets(
   accounts: AccountsResult,
@@ -215,7 +216,7 @@ export function maybeAssets(
   const taken = new Set(purchasesInExpenses(accounts, chart).map((p) => p.key));
   return {
     items: Object.entries(chart?.custom || {})
-      .filter(([, c]) => c.side !== "liability" && !c.fixed && !neverWearsOut(c.name) && !isRunningCost(c.name))
+      .filter(([, c]) => c.side !== "liability" && !c.fixed && !c.group && !neverWearsOut(c.name) && !isRunningCost(c.name))
       .map(([id, c]) => ({ account: `custom:${id}`, name: c.name, amount: round2(accounts.balances.get(`custom:${id}`)?.closing || 0) }))
       .filter((i) => i.amount > 0.004),
     payments: accounts.expenditure

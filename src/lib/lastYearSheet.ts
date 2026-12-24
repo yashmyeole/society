@@ -23,6 +23,7 @@ import {
   accountInfo,
   headAccount,
   isDebitNature,
+  reserveAccount,
 } from "@/lib/accounts";
 import { neverWearsOut } from "@/lib/assetNames";
 import { type BankAccount, bankLedger, bankOpeningPath } from "@/lib/banks";
@@ -64,14 +65,61 @@ export const PROVISIONS: Array<{ label: string; head: string }> = [
   { label: "Education fund", head: "Education Fund" },
 ];
 
-/** The society's own name for the Income & Expenditure A/c. */
-export const isSurplusName = (name: string) => /^\s*income\s*(&|and|\/)?\s*exp/i.test(name);
+/** The society's own name for the Income & Expenditure A/c, "Incom and …" too. */
+export const isSurplusName = (name: string) => /^\s*income?\s*(&|and|\/)?\s*exp/i.test(name);
 
-/** The order of the printed balance sheet. */
-const GROUPS: Record<SheetSide, string[]> = {
-  liabilities: ["Capital", "Reserve fund", "Funds", "Other liabilities", "Deposits received", "Current liabilities"],
-  assets: ["Cash and bank", "Investments", "Deposits and advances", "Fixed assets", "Other assets", "Current assets", "Suspense"],
+/** What can be added under a heading; `bank` is added with its own form (BankAccountDialog). */
+export type NewItemKind = "capital" | "reserve" | "fund" | "owed" | "unpaid" | "investment" | "deposit" | "asset" | "owned" | "current";
+
+/** A heading of the printed balance sheet, with what stands under it (accounts.ts: AccountInfo.group). */
+export interface SheetSection {
+  title: string;
+  groups: string[];
+  add?: { kind: NewItemKind | "bank"; label: string };
+}
+
+/** In the printed order. */
+export const SECTIONS: Record<SheetSide, SheetSection[]> = {
+  liabilities: [
+    { title: "Share capital", groups: ["Capital"], add: { kind: "capital", label: "Add to share capital" } },
+    { title: "Reserve fund", groups: ["Reserve fund"], add: { kind: "reserve", label: "Add to reserve fund" } },
+    { title: "Other funds", groups: ["Funds"], add: { kind: "fund", label: "Add a fund" } },
+    {
+      title: "Deposits & other liabilities",
+      groups: ["Other liabilities", "Deposits received"],
+      add: { kind: "owed", label: "Add a deposit or liability" },
+    },
+    {
+      title: "Outstanding liabilities & provision",
+      groups: ["Current liabilities"],
+      add: { kind: "unpaid", label: "Add an unpaid bill or provision" },
+    },
+  ],
+  assets: [
+    { title: "Cash & bank balance", groups: ["Cash and bank"], add: { kind: "bank", label: "Add a bank account" } },
+    { title: "Investments", groups: ["Investments"], add: { kind: "investment", label: "Add an investment" } },
+    { title: "Deposits & advances", groups: ["Deposits and advances"], add: { kind: "deposit", label: "Add a deposit or advance" } },
+    { title: "Fixed assets", groups: ["Fixed assets"], add: { kind: "asset", label: "Add a fixed asset" } },
+    { title: "Other assets", groups: ["Other assets"], add: { kind: "owned", label: "Add another asset" } },
+    { title: "Current assets", groups: ["Current assets"], add: { kind: "current", label: "Add a current asset" } },
+    { title: "Suspense", groups: ["Suspense"] },
+  ],
 };
+
+const GROUPS: Record<SheetSide, string[]> = {
+  liabilities: SECTIONS.liabilities.flatMap((s) => s.groups),
+  assets: SECTIONS.assets.flatMap((s) => s.groups),
+};
+
+/** The heading an item of the society's own is kept with (CustomAccountDef.group); the others need none. */
+const OWN_GROUP: Partial<Record<NewItemKind, string>> = {
+  capital: "Capital",
+  unpaid: "Current liabilities",
+  investment: "Investments",
+  deposit: "Deposits and advances",
+  current: "Current assets",
+};
+const OWNED: NewItemKind[] = ["investment", "deposit", "asset", "owned", "current"];
 
 const isAccrual = (account: string) => (ACCRUAL_ACCOUNTS as readonly string[]).includes(account);
 
@@ -193,25 +241,10 @@ export const surplusBalance = ({ last, year }: Surplus): number | null =>
 
 // ---- items the balance sheet has and the app doesn't yet ----------------------
 
-export type NewItemKind = "fund" | "unpaid" | "owed" | "asset" | "owned";
-
-/** What can be added to each side, in the words of someone reading a balance sheet. */
-export const NEW_ITEMS: Record<SheetSide, Array<{ kind: NewItemKind; label: string }>> = {
-  liabilities: [
-    { kind: "fund", label: "A fund" },
-    { kind: "unpaid", label: "A bill not yet paid" },
-    { kind: "owed", label: "Something else the society owed" },
-  ],
-  assets: [
-    { kind: "asset", label: "A fixed asset (pump, furniture, CCTV …)" },
-    { kind: "owned", label: "Something else the society owned" },
-  ],
-};
-
 export interface NewItem {
   kind: NewItemKind;
   name: string;
-  /** An unpaid bill: the expense head it is for ("exp:…"). */
+  /** An unpaid bill: the expense head it is for ("exp:…"); without one it is an item of its own, with a name. */
   head: string;
   amount: number;
 }
@@ -226,14 +259,16 @@ export const STANDARD_FUNDS: Array<{ name: string; kind: NonNullable<FundDef["ki
 
 const same = (a: string, b: string) => a.trim().toLowerCase().replace(/\s+/g, " ") === b.trim().toLowerCase().replace(/\s+/g, " ");
 const RESERVE_FUND = /^(statutory\s+)?reserve\s+fund$/i;
+/** Its account, from the name typed: "Reserve fund – Premium" is the part "Premium". */
+const reservePart = (name: string) => reserveAccount(name.trim().replace(/^reserve\s+fund\s*[-–:]\s*/i, ""));
 
 /** What is wrong with the added items, in words; "" when they can be saved. */
 export function newItemProblem(added: NewItem[], lines: SheetLine[]): string {
   const named: string[] = [];
   for (const item of added) {
     const name = item.name.trim();
-    if (item.kind === "unpaid") {
-      if (item.amount && !item.head) return "Choose what the unpaid bill is for.";
+    if (item.kind === "unpaid" && (item.head || !name)) {
+      if (item.amount && !item.head) return "Choose what the unpaid bill is for, or write its name.";
       continue;
     }
     if (!name) {
@@ -241,10 +276,14 @@ export function newItemProblem(added: NewItem[], lines: SheetLine[]): string {
       continue;
     }
     if (isSurplusName(name)) return "The Income & Expenditure A/c has its own lines below: enter it there.";
-    if ((item.kind === "asset" || item.kind === "owned") && neverWearsOut(name) === "members") {
+    if (OWNED.includes(item.kind) && neverWearsOut(name) === "members") {
       return "What members owe has its own line, Members' dues: press the button there and enter it member by member.";
     }
-    const taken = lines.some((l) => same(l.label, name)) || named.some((n) => same(n, name)) || (item.kind === "fund" && RESERVE_FUND.test(name));
+    const reserve = item.kind === "reserve" ? reservePart(name) : "";
+    const taken =
+      lines.some((l) => same(l.label, name) || (reserve && same(l.account, reserve))) ||
+      named.some((n) => same(n, name)) ||
+      ((item.kind === "fund" || item.kind === "reserve") && RESERVE_FUND.test(name));
     if (taken) return `${name} is already in the list: enter its amount there.`;
     named.push(name);
   }
@@ -342,18 +381,31 @@ export function sheetUpdates({
     const amount = round2(item.amount);
     const name = item.name.trim();
     if (!amount) return;
-    changed.push({ name: item.kind === "unpaid" ? `${item.head.slice(4)} not yet paid` : name, before: 0, after: amount });
-    if (item.kind === "unpaid") {
+    const unpaid = item.kind === "unpaid" && !!item.head;
+    changed.push({ name: unpaid ? `${item.head.slice(4)} not yet paid` : item.kind === "reserve" ? `Reserve fund – ${reservePart(name).slice(8)}` : name, before: 0, after: amount });
+    if (unpaid) {
       create({ account: "payables", amount, head: item.head, note: "" });
       return;
     }
+    // A part of the Reserve Fund is its name: nothing to set up.
+    if (item.kind === "reserve") {
+      create({ account: reservePart(name), amount, head: null, note: "" });
+      return;
+    }
+    const group = OWN_GROUP[item.kind];
     const place = item.kind === "fund" ? "funds" : "custom";
     const path = `societies/${societyId}/accounts/${place}`;
     const id = newKey(path);
     updates[`${path}/${id}`] =
       item.kind === "fund"
         ? { name, kind: STANDARD_FUNDS.find((f) => same(f.name, name))?.kind || "other", createdAt: now }
-        : { name, side: item.kind === "owed" ? "liability" : "asset", ...(item.kind === "asset" && !neverWearsOut(name) ? { fixed: true } : {}), createdAt: now };
+        : {
+            name,
+            side: OWNED.includes(item.kind) ? "asset" : "liability",
+            ...(item.kind === "asset" && !neverWearsOut(name) ? { fixed: true } : {}),
+            ...(group ? { group } : {}),
+            createdAt: now,
+          };
     create({ account: `${item.kind === "fund" ? "fund" : "custom"}:${id}`, amount, head: null, note: "" });
   });
   return { updates, changed };

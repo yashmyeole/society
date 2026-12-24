@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
+import { BankAccountDialog } from "@/components/BankAccountDialog";
 import { Icon } from "@/components/Icon";
 import { LastYearDialog } from "@/components/LastYearDialog";
 import { LastYearSheetDialog } from "@/components/LastYearSheetDialog";
@@ -25,7 +26,7 @@ import {
 } from "@/lib/accounts";
 import { assetRegister, ratesChangedSince, ratesOf } from "@/lib/assets";
 import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
-import { bankAccountsOf, bankBalances, bankLedger, bankOpeningPath, bankOpenings, openingsFromLastYear } from "@/lib/banks";
+import { bankAccounts, bankAccountsOf, bankBalances, bankLedger, bankOpeningPath, bankOpenings, openingsFromLastYear } from "@/lib/banks";
 import { cashBalances } from "@/lib/cash";
 import { formatDate } from "@/lib/dateFormat";
 import { type StatementsInput, lastYearHeads, typedLastYear, yearLabelBefore } from "@/lib/finalStatements";
@@ -57,7 +58,7 @@ export default function LastYearPage() {
   const yearId = params.yearId as string;
   const base = `/society/${societyId}/year/${yearId}`;
   const data = useYearData(societyId, yearId);
-  const { canEdit, canEditSociety } = useYearAccess();
+  const { canEdit, canEditSociety, ownerId } = useYearAccess();
   const accounts = useAccounts(data);
   const previous = usePreviousAccounts(data);
   const previousMembers = usePreviousStatements(data);
@@ -80,6 +81,7 @@ export default function LastYearPage() {
 
   // ---- last year's income and expenditure ----------------------------------------
   const [typing, setTyping] = useState<"sheet" | "income" | null>(null);
+  const [addingBank, setAddingBank] = useState(false);
   /** The members' list can be opened from the balance sheet form too, on top of it. */
   const [typingDues, setTypingDues] = useState(false);
   const yearChart = chartFor(data);
@@ -1185,8 +1187,25 @@ export default function LastYearPage() {
           members={members}
           heads={accrualHeads}
           onMembers={editDues}
+          onAddBank={canEditSociety && ownerId ? () => setAddingBank(true) : undefined}
           onClose={() => setTyping(null)}
           onSaved={saved}
+        />
+      )}
+      {addingBank && ownerId && (
+        <BankAccountDialog
+          account={null}
+          banks={bankAccounts(chart)}
+          year={data.year}
+          present={{ name: data.society.bankName, number: data.society.bankAccountNumber }}
+          societyId={societyId}
+          yearId={yearId}
+          ownerId={ownerId}
+          onClose={() => setAddingBank(false)}
+          onSaved={() => {
+            setAddingBank(false);
+            data.reload();
+          }}
         />
       )}
       {typing === "income" && (

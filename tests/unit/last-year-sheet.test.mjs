@@ -3,10 +3,11 @@
 // Every name and amount is made up.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { buildAccounts, closingAsOpening, headKey, openingDifferences } from "../../src/lib/accounts.ts";
+import { accountInfo, buildAccounts, closingAsOpening, headKey, openingDifferences } from "../../src/lib/accounts.ts";
+import { maybeAssets } from "../../src/lib/assets.ts";
 import { bankAccounts, bankOpenings } from "../../src/lib/banks.ts";
 import { buildFinalStatements } from "../../src/lib/finalStatements.ts";
-import { isSurplusName, lastYearSheet, newItemProblem, savedSurplus, sheetTotals, sheetUpdates, surplusBalance } from "../../src/lib/lastYearSheet.ts";
+import { SECTIONS, isSurplusName, lastYearSheet, newItemProblem, savedSurplus, sheetTotals, sheetUpdates, surplusBalance } from "../../src/lib/lastYearSheet.ts";
 import { buildYearStatements, membersCarriedForward, membersOnFirstDay } from "../../src/lib/memberDues.ts";
 import { buildTallyBooks } from "../../src/lib/tally.ts";
 import { ledgerOf } from "../../src/components/LedgerTable.tsx";
@@ -201,6 +202,100 @@ describe("what members owe, added as an item of its own", () => {
   });
 });
 
+describe("a field added under a heading", () => {
+  const item = (kind, name, amount, head = "") => ({ kind, name, head, amount });
+  const added = [
+    item("capital", "Share application money", 110),
+    item("reserve", "Premium on nomination", 120),
+    item("fund", "Cultural fund", 130),
+    item("owed", "Deposit of the contractor", 140),
+    item("unpaid", "Provision for painting", 150),
+    item("unpaid", "", 160, "exp:Water Bill"),
+    item("investment", "Shares of the federation", 170),
+    item("deposit", "Gas meter deposit", 180),
+    item("asset", "Office cupboard", 190),
+    item("owned", "Stamps in hand", 200),
+    item("current", "Insurance claim due", 210),
+  ];
+  const { updates, changed } = save(sheetOf(), {}, added);
+  const { year, chart } = apply(YEAR, CHART, updates);
+  const under = Object.fromEntries(
+    Object.values(SECTIONS).flat().map((s) => [s.title, sheetOf(year, chart).filter((l) => s.groups.includes(l.group) && l.amount).map((l) => [l.label, l.amount])]),
+  );
+
+  it("can be added under every heading of the form", () => {
+    const kinds = Object.values(SECTIONS).flat().flatMap((s) => (s.add ? [s.add.kind] : []));
+    assert.deepEqual(kinds.filter((k) => k !== "bank").sort(), [...new Set(added.map((a) => a.kind))].sort());
+    assert.ok(sheetOf().every((l) => Object.values(SECTIONS).flat().some((s) => s.groups.includes(l.group))), "every line has its heading");
+    assert.equal(changed.length, added.length);
+  });
+
+  it("stands under that heading when the form is opened again", () => {
+    const has = (title, ...line) => assert.ok(under[title].some((l) => l[0] === line[0] && l[1] === line[1]), `${line[0]} under ${title}: ${JSON.stringify(under[title])}`);
+    has("Share capital", "Share application money", 110);
+    has("Reserve fund", "Reserve fund – Premium on nomination", 120);
+    has("Other funds", "Cultural fund", 130);
+    has("Deposits & other liabilities", "Deposit of the contractor", 140);
+    has("Outstanding liabilities & provision", "Provision for painting", 150);
+    has("Outstanding liabilities & provision", "Other outstanding expenses", 160);
+    has("Investments", "Shares of the federation", 170);
+    has("Deposits & advances", "Gas meter deposit", 180);
+    has("Fixed assets", "Office cupboard", 190);
+    has("Other assets", "Stamps in hand", 200);
+    has("Current assets", "Insurance claim due", 210);
+  });
+
+  it("is printed under it too, and the sides agree", () => {
+    const { bs } = booksOf(year, chart);
+    const headingOf = (side, label) => {
+      const at = bs[side].rows.findIndex((r) => r.label === label);
+      assert.ok(at >= 0, `${label} is printed`);
+      return bs[side].rows.slice(0, at + 1).findLast((r) => r.heading).label;
+    };
+    assert.equal(headingOf("left", "Share application money"), "Share capital");
+    assert.equal(headingOf("left", "Premium on nomination"), "Reserve fund");
+    assert.equal(headingOf("left", "Provision for painting"), "Outstanding liabilities & provision");
+    assert.equal(headingOf("left", "Water Bill payable"), "Outstanding liabilities & provision");
+    assert.equal(headingOf("right", "Gas meter deposit"), "Deposits & advances");
+    assert.equal(headingOf("right", "Insurance claim due"), "Current assets");
+    // These print as lines of their own.
+    for (const [side, label] of [["left", "Cultural fund"], ["left", "Deposit of the contractor"], ["right", "Shares of the federation"], ["right", "Office cupboard"], ["right", "Stamps in hand"]]) {
+      assert.equal(headingOf(side, label), label);
+    }
+    assert.equal(bs.left.total, bs.right.total);
+    assert.equal(bs.left.previousTotal, bs.right.previousTotal);
+    for (const side of ["left", "right"]) {
+      assert.equal(bs[side].rows.reduce((s, r) => s + (r.previous || 0), 0), bs[side].previousTotal);
+      assert.equal(bs[side].rows.reduce((s, r) => s + (r.amount || 0), 0), bs[side].total);
+    }
+  });
+
+  it("opens the next year under the same heading", () => {
+    const next = closingAsOpening(booksOf(year, chart).accounts);
+    const of = (name) => next.find((o) => accountInfo(o.account, chart).name === name);
+    for (const [name, group, amount] of [["Provision for painting", "Current liabilities", 150], ["Gas meter deposit", "Deposits and advances", 180], ["Reserve fund – Premium on nomination", "Reserve fund", 120]]) {
+      assert.deepEqual([of(name).amount, accountInfo(of(name).account, chart).group], [amount, group]);
+    }
+  });
+
+  it("isn't added twice, nor under a name that has its own line", () => {
+    const lines = sheetOf(year, chart);
+    const problem = (kind, name) => newItemProblem([item(kind, name, 5)], lines);
+    assert.match(problem("reserve", "Reserve fund - premium on nomination"), /already in the list/);
+    assert.match(problem("reserve", "Entrance fees"), /already in the list/);
+    assert.match(problem("reserve", "Reserve Fund"), /already in the list/);
+    assert.match(problem("unpaid", "Provision for painting"), /already in the list/);
+    assert.match(problem("current", "Members' dues"), /has its own line/);
+    assert.equal(problem("unpaid", "Provision for the lift"), "");
+    assert.match(newItemProblem([item("unpaid", "", 5)], lines), /or write its name/);
+  });
+
+  it("isn't offered for depreciation when it is money", () => {
+    const { accounts } = booksOf(year, chart);
+    assert.deepEqual(maybeAssets(accounts, chart).items.map((i) => i.name), ["Stamps in hand"]);
+  });
+});
+
 describe("outstanding liabilities & provision", () => {
   const unpaid = (lines) => lines.filter((l) => l.account === "payables").map((l) => [l.label, l.head, l.amount, !!l.named]);
 
@@ -309,7 +404,7 @@ describe("the Income & Expenditure A/c, typed", () => {
   });
 
   it("takes over an item the society had added for it", () => {
-    for (const name of ["Income and Expenditure", "Income & Expenditure A/c", "INCOME AND EXPENDITURE A/C"]) assert.ok(isSurplusName(name), name);
+    for (const name of ["Income and Expenditure", "Incom And Expenditure", "Income & Expenditure A/c", "INCOME AND EXPENDITURE A/C"]) assert.ok(isSurplusName(name), name);
     for (const name of ["Income received in advance", "Other income", "Expenditure payable"]) assert.ok(!isSurplusName(name), name);
     const chart = { ...CHART, custom: { ...CHART.custom, ie: { name: "Income and Expenditure", side: "liability" } } };
     const year = { ...YEAR, openingBalances: { ...YEAR.openingBalances, mine: { account: "custom:ie", amount: 2100 } } };

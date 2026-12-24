@@ -479,10 +479,12 @@ function balanceSheet({ accounts, statements, members, chart, demands, fds, rate
 
   // Share capital: what may be issued (no amount), then what members hold.
   const shareCapital = (): StatementRow[] => {
-    const [issued] = group("Capital");
+    const items = group("Capital");
+    const issued = items.find((i) => i.account === "shareCapital");
+    const others = items.filter((i) => i !== issued);
     const allowed = Number(chart.capital?.shares) || 0;
     const face = Number(chart.capital?.shareValue) || 0;
-    if (!issued && !(allowed > 0 && face > 0)) return [];
+    if (!items.length && !(allowed > 0 && face > 0)) return [];
     const held = issued ? sharesIssued(members, issued.amount, accounts.asOf) : "";
     return [
       { label: "Share capital", heading: true },
@@ -490,6 +492,7 @@ function balanceSheet({ accounts, statements, members, chart, demands, fds, rate
         ? [{ label: `Authorised: ${allowed} shares of ${formatMoneyShort(face)} each`, indent: true }]
         : []),
       ...(issued ? ownRows({ ...issued, label: `Issued and paid up${held ? `: ${held}` : ""}` }, { indent: true }) : []),
+      ...others.flatMap((item) => ownRows(item, { indent: true })),
     ];
   };
 
@@ -505,10 +508,13 @@ function balanceSheet({ accounts, statements, members, chart, demands, fds, rate
     return groupRows("Reserve fund", items, true);
   };
 
-  // Fixed deposits one by one, when the register comes to what the books hold.
   const investments = (): StatementRow[] => {
-    const [item] = group("Investments");
-    if (!item) return [];
+    const items = group("Investments");
+    const deposits = items.find((i) => i.account === "investments");
+    return [...(deposits ? fixedDeposits(deposits) : []), ...items.filter((i) => i !== deposits).flatMap((item) => ownRows(item))];
+  };
+  // One by one, when the register comes to what the books hold.
+  const fixedDeposits = (item: Item): StatementRow[] => {
     const held = fdsHeldOn(fds || [], accounts.asOf);
     const worth = (cumulative: boolean) =>
       held.map((f) => (cumulative && f.payout === "cumulative" ? fdValue(f, accounts.asOf) : round2(Number(f.principal) || 0)));

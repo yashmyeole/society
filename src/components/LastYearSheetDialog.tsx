@@ -7,10 +7,11 @@ import { Alert } from "@/components/ui";
 import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
 import { formatMoney } from "@/lib/format";
 import {
-  NEW_ITEMS,
   type NewItem,
   type NewItemKind,
+  SECTIONS,
   type SheetLine,
+  type SheetSection,
   type SheetSide,
   type Surplus,
   newItemProblem,
@@ -24,27 +25,27 @@ const SIDES: Array<{ id: SheetSide; title: string }> = [
   { id: "assets", title: "Assets" },
 ];
 
-/** Shown above the lines of a group. */
-const GROUP_TITLES: Record<string, string> = {
-  Capital: "Share capital",
-  "Reserve fund": "Reserve fund",
-  Funds: "Other funds",
-  "Other liabilities": "Deposits & other liabilities",
-  "Deposits received": "Deposits & other liabilities",
-  "Current liabilities": "Outstanding liabilities & provision",
-  "Cash and bank": "Cash & bank balance",
-  Investments: "Investments",
-  "Deposits and advances": "Deposits & advances",
-  "Fixed assets": "Fixed assets",
-  "Other assets": "Other assets",
-  "Current assets": "Current assets",
-};
-
 type Row = { amount: string; head: string };
 type Added = { side: SheetSide; kind: NewItemKind; name: string; head: string; amount: string };
 
+/** An unpaid amount that isn't for one of the expense heads: its name is typed. */
+const OWN_NAME = "own";
+/** Examples, where the heading alone may not say what is meant. */
+const NAME_HINTS: Partial<Record<NewItemKind, string>> = {
+  capital: "e.g. Share application money",
+  reserve: "e.g. Premium on transfer",
+  fund: "e.g. Major repairs fund",
+  owed: "e.g. Contractor's deposit",
+  unpaid: "e.g. Provision for repairs",
+  investment: "e.g. Shares of the federation",
+  deposit: "e.g. Water meter deposit",
+  asset: "e.g. Water pump",
+  owned: "e.g. Stamps in hand",
+  current: "e.g. Insurance claim due",
+};
+
 const amountText = (n: number) => (n ? String(n) : "");
-const groupTitle = "pt-2 text-xs font-semibold tracking-wide text-slate-500 uppercase";
+const groupTitle = "text-sm font-semibold tracking-wide text-slate-900 uppercase";
 
 /**
  * Last year's balance sheet on one form, laid out like the printed one. What
@@ -60,6 +61,7 @@ export function LastYearSheetDialog({
   members,
   heads,
   onMembers,
+  onAddBank,
   onClose,
   onSaved,
 }: {
@@ -75,6 +77,8 @@ export function LastYearSheetDialog({
   members: { dues: number; advances: number };
   /** Opens the list those come from, on top of this form. */
   onMembers?: () => void;
+  /** Opens the form for another bank account, on top of this one. */
+  onAddBank?: () => void;
   /** Income and expense heads an outstanding or prepaid amount can be for. */
   heads: { expenditure: string[]; income: string[] };
   onClose: () => void;
@@ -100,9 +104,11 @@ export function LastYearSheetDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
-  const change = (id: string, value: Partial<Row>) => {
+  /** What the form holds for a line; a bank account added meanwhile shows what is saved for it. */
+  const rowOf = (l: SheetLine): Row => rows[l.id] || { amount: amountText(l.amount), head: l.head };
+  const change = (line: SheetLine, value: Partial<Row>) => {
     setTouched(true);
-    setRows((all) => ({ ...all, [id]: { ...all[id], ...value } }));
+    setRows((all) => ({ ...all, [line.id]: { ...rowOf(line), ...all[line.id], ...value } }));
   };
   const changeAdded = (index: number, value: Partial<Added>) => {
     setTouched(true);
@@ -126,7 +132,7 @@ export function LastYearSheetDialog({
     () =>
       sheetTotals(
         [
-          ...lines.map((l) => ({ side: l.side, amount: Number(rows[l.id]?.amount) || 0 })),
+          ...lines.map((l) => ({ side: l.side, amount: Number(rows[l.id]?.amount ?? l.amount) || 0 })),
           ...added.map((a) => ({ side: a.side, amount: Number(a.amount) || 0 })),
         ],
         members,
@@ -142,7 +148,14 @@ export function LastYearSheetDialog({
 
   const save = async (e: React.FormEvent) => {
     e.preventDefault();
-    const items: NewItem[] = added.map((a) => ({ ...a, amount: Number(a.amount) || 0 }));
+    const items: NewItem[] = added.map((a) => {
+      const amount = Number(a.amount) || 0;
+      if (a.kind !== "unpaid") return { ...a, amount };
+      if (a.head !== OWN_NAME) return { ...a, name: "", amount };
+      // Its name typed though it is one of the expenses: the same as choosing it.
+      const head = heads.expenditure.find((h) => h.trim().toLowerCase() === a.name.trim().toLowerCase());
+      return head ? { ...a, name: "", head: `exp:${head}`, amount } : { ...a, head: "", amount };
+    });
     const problem = newItemProblem(items, lines);
     if (problem) {
       setError(problem);
@@ -196,13 +209,21 @@ export function LastYearSheetDialog({
     />
   );
 
-  const headSelect = (id: string, account: string, value: string, onChange: (value: string) => void) => {
+  const headSelect = (id: string, account: string, value: string, onChange: (value: string) => void, ownName = false) => {
     const income = account === "accruedIncome" || account === "incomeInAdvance";
     const list = (income ? heads.income : heads.expenditure).map((h) => `${income ? "inc" : "exp"}:${h}`);
     return (
-      <select id={id} className="input" aria-label="What it is for" value={value} onChange={(e) => onChange(e.target.value)}>
+      <select
+        id={id}
+        className="input"
+        aria-label="What it is for"
+        value={value}
+        autoFocus={ownName}
+        onChange={(e) => onChange(e.target.value)}
+      >
         <option value="">What is it for?</option>
-        {(value && !list.includes(value) ? [value, ...list] : list).map((h) => (
+        {ownName && <option value={OWN_NAME}>Other: write name</option>}
+        {(value && value !== OWN_NAME && !list.includes(value) ? [value, ...list] : list).map((h) => (
           <option key={h} value={h}>
             {h.slice(4)}
           </option>
@@ -243,7 +264,7 @@ export function LastYearSheetDialog({
   /** The Income & Expenditure A/c in its two printed lines. */
   const surplusLines = (
     <div className="space-y-2">
-      <p className={groupTitle}>Income &amp; Expenditure A/c</p>
+      <p className={`${groupTitle} pt-2`}>Income &amp; Expenditure A/c</p>
       <div className="flex items-center gap-2">
         <label htmlFor="sheet-surplus-last" className="min-w-0 flex-1 text-sm text-slate-700">
           As per last balance sheet
@@ -268,85 +289,95 @@ export function LastYearSheetDialog({
     </div>
   );
 
+  const lineRow = (line: SheetLine) => {
+    const row = rowOf(line);
+    return (
+      <div key={line.id} className="space-y-2">
+        <div className="flex items-center gap-2">
+          <label htmlFor={`sheet-${line.id}`} className="min-w-0 flex-1 text-sm text-slate-700">
+            {line.account === "shareCapital" ? "Issued and paid up" : line.label}
+            {line.note && <span className="block text-xs text-slate-500">{line.note}</span>}
+          </label>
+          {amountInput(`sheet-${line.id}`, row.amount, (amount) => change(line, { amount }))}
+        </div>
+        {line.accrual && !line.named && Number(row.amount) !== 0 &&
+          headSelect(`sheet-head-${line.id}`, line.account, row.head, (head) => change(line, { head }))}
+      </div>
+    );
+  };
+
+  /** A field added under a heading: its name, as printed, and its amount. */
+  const addedRow = (a: Added, i: number) => {
+    const nameInput = (
+      <input
+        className="input"
+        aria-label="Name, as printed"
+        placeholder={NAME_HINTS[a.kind] || "Name, as printed"}
+        value={a.name}
+        maxLength={80}
+        autoFocus
+        onChange={(e) => changeAdded(i, { name: e.target.value })}
+      />
+    );
+    return (
+      <div key={i} className="space-y-2">
+        <div className="flex items-center gap-2">
+          <div className="min-w-0 flex-1">
+            {a.kind === "unpaid"
+              ? headSelect(`sheet-added-${i}`, "payables", a.head, (head) => changeAdded(i, { head }), true)
+              : nameInput}
+          </div>
+          <button
+            type="button"
+            className="btn btn-danger-ghost btn-icon btn-sm shrink-0"
+            aria-label={`Take out ${a.name || "this field"}`}
+            onClick={() => setAdded((all) => all.filter((_, at) => at !== i))}
+          >
+            <Icon name="trash" />
+          </button>
+          {amountInput(`sheet-added-amount-${i}`, a.amount, (amount) => changeAdded(i, { amount }), "Amount")}
+        </div>
+        {a.kind === "unpaid" && a.head === OWN_NAME && (
+          <>
+            {nameInput}
+            <p className="text-xs text-slate-500">
+              For an ordinary bill, choose the expense instead: paying it is then not counted as this year&apos;s expense.
+            </p>
+          </>
+        )}
+      </div>
+    );
+  };
+
+  const section = (id: SheetSide, { title, groups, add }: SheetSection) => {
+    const own = lines.filter((l) => l.side === id && groups.includes(l.group));
+    const adds = add?.kind === "bank" ? onAddBank : add && (() => {
+      setError("");
+      setAdded((all) => [...all, { side: id, kind: add.kind as NewItemKind, name: "", head: "", amount: "" }]);
+    });
+    if (!own.length && !add) return null;
+    return (
+      <div key={title} className="space-y-2 pt-2">
+        <p className={groupTitle}>{title}</p>
+        {own.map(lineRow)}
+        {groups.includes("Current liabilities") && membersLine("Advance A/c", "paid ahead by members, from their list", members.advances)}
+        {groups.includes("Current assets") && membersLine("Members' dues", "from the list of members' dues", members.dues)}
+        {added.map((a, i) => a.kind === add?.kind && addedRow(a, i))}
+        {adds && (
+          <button type="button" className="btn btn-ghost btn-sm -ml-3" onClick={adds}>
+            <Icon name="plus" /> {add?.label}
+          </button>
+        )}
+      </div>
+    );
+  };
+
   const side = ({ id, title }: (typeof SIDES)[number]) => {
-    const own = lines.filter((l) => l.side === id);
     const liabilities = id === "liabilities";
     return (
       <fieldset key={id} className="min-w-0 space-y-2">
-        <legend className="mb-1 font-semibold text-slate-900">{title}</legend>
-        {own.map((line, i) => (
-          <div key={line.id} className="space-y-2">
-            {GROUP_TITLES[line.group] !== GROUP_TITLES[own[i - 1]?.group] && (
-              <p className={groupTitle}>{GROUP_TITLES[line.group]}</p>
-            )}
-            <div className="flex items-center gap-2">
-              <label htmlFor={`sheet-${line.id}`} className="min-w-0 flex-1 text-sm text-slate-700">
-                {line.account === "shareCapital" ? "Issued and paid up" : line.label}
-                {line.note && <span className="block text-xs text-slate-500">{line.note}</span>}
-              </label>
-              {amountInput(`sheet-${line.id}`, rows[line.id].amount, (amount) => change(line.id, { amount }))}
-            </div>
-            {line.accrual && !line.named && Number(rows[line.id].amount) !== 0 &&
-              headSelect(`sheet-head-${line.id}`, line.account, rows[line.id].head, (head) => change(line.id, { head }))}
-          </div>
-        ))}
-        {liabilities
-          ? membersLine("Advance A/c", "paid ahead by members, from their list", members.advances)
-          : membersLine("Members' dues", "from the list of members' dues", members.dues)}
-        {added.map(
-          (a, i) =>
-            a.side === id && (
-              <div key={i} className="space-y-2 rounded-lg border border-slate-200 p-2">
-                <div className="flex items-center gap-2">
-                  <select
-                    className="input min-w-0 flex-1"
-                    aria-label="What it is"
-                    value={a.kind}
-                    onChange={(e) => changeAdded(i, { kind: e.target.value as NewItemKind })}
-                  >
-                    {NEW_ITEMS[id].map((k) => (
-                      <option key={k.kind} value={k.kind}>
-                        {k.label}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    className="btn btn-danger-ghost btn-icon btn-sm"
-                    aria-label="Take this item out"
-                    onClick={() => setAdded((all) => all.filter((_, at) => at !== i))}
-                  >
-                    <Icon name="trash" />
-                  </button>
-                </div>
-                <div className="flex items-center gap-2">
-                  <div className="min-w-0 flex-1">
-                    {a.kind === "unpaid" ? (
-                      headSelect(`sheet-added-${i}`, "payables", a.head, (head) => changeAdded(i, { head }))
-                    ) : (
-                      <input
-                        className="input"
-                        aria-label="Name"
-                        placeholder="Name, as printed"
-                        value={a.name}
-                        maxLength={80}
-                        autoFocus
-                        onChange={(e) => changeAdded(i, { name: e.target.value })}
-                      />
-                    )}
-                  </div>
-                  {amountInput(`sheet-added-amount-${i}`, a.amount, (amount) => changeAdded(i, { amount }), "Amount")}
-                </div>
-              </div>
-            ),
-        )}
-        <button
-          type="button"
-          className="btn btn-ghost btn-sm"
-          onClick={() => setAdded((all) => [...all, { side: id, kind: NEW_ITEMS[id][0].kind, name: "", head: "", amount: "" }])}
-        >
-          <Icon name="plus" /> Add another item
-        </button>
+        <legend className="mb-1 text-lg font-semibold text-slate-900">{title}</legend>
+        {SECTIONS[id].map((s) => section(id, s))}
         <div className="space-y-2 pt-1">
           {liabilities
             ? surplusLines

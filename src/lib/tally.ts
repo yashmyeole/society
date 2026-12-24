@@ -72,6 +72,10 @@ function tallyGroup(account: string, chart?: ChartConfig): string {
   const info = accountInfo(account, chart);
   // The society's own assets kept for years (pump, furniture, CCTV …).
   if (info.group === "Fixed assets") return GROUPS.fixedAssets;
+  // … and what it added under another heading of the balance sheet.
+  if (info.group === "Capital") return GROUPS.shareCapital;
+  if (info.group === "Investments") return GROUPS.investments;
+  if (info.group === "Deposits and advances") return GROUPS.depositsPaid;
   switch (info.type) {
     case "income":
       return "Indirect Incomes";

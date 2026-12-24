@@ -221,7 +221,7 @@ export default function AdjustmentsPage() {
   const bsChoices = useMemo(() => accountChoices(chart), [chart]);
   // The Reserve Fund as one fund here; its parts (entrance fees …) fill themselves from the receipts.
   const funds = bsChoices.filter((c) => c.type === "fund" && !c.id.startsWith("reserve:"));
-  const assets = bsChoices.filter((c) => c.id === "fixedAssets" || (c.id.startsWith("custom:") && c.type === "asset"));
+  const assets = bsChoices.filter((c) => c.id === "fixedAssets" || (c.id.startsWith("custom:") && ["Fixed assets", "Other assets"].includes(c.group)));
 
   const preset = PRESETS.find((p) => p.id === form?.preset) || PRESETS[0];
 

@@ -94,9 +94,23 @@ export interface CustomAccountDef {
   fixed?: boolean | null;
   /** Depreciation, % a year on the written-down value. */
   rate?: number | null;
+  /** The heading of the balance sheet it stands under, one of OWN_GROUPS. Missing: "Other assets" or "Other liabilities". */
+  group?: string | null;
   note?: string;
   createdAt?: number;
 }
+
+/** Headings an item of the society's own can be added under, besides the usual one. */
+export const OWN_GROUPS: Record<CustomAccountDef["side"], string[]> = {
+  liability: ["Capital", "Current liabilities"],
+  asset: ["Investments", "Deposits and advances", "Current assets"],
+};
+
+const customGroup = (c: CustomAccountDef | undefined): string => {
+  if (isFixedAsset(c)) return "Fixed assets";
+  const side = c?.side === "liability" ? "liability" : "asset";
+  return c?.group && OWN_GROUPS[side].includes(c.group) ? c.group : side === "liability" ? "Other liabilities" : "Other assets";
+};
 
 /** Depreciated on the Assets page. An item whose name says it is money ("Member dues") never is. */
 export const isFixedAsset = (item: CustomAccountDef | null | undefined): boolean =>
@@ -288,7 +302,7 @@ export function accountInfo(id: string, chart?: ChartConfig): AccountInfo {
       id,
       name: c?.name || "Account (removed)",
       type: c?.side === "liability" ? "liability" : "asset",
-      group: c?.side === "liability" ? "Other liabilities" : isFixedAsset(c) ? "Fixed assets" : "Other assets",
+      group: customGroup(c),
     };
   }
   if (isBankLedger(id)) {
