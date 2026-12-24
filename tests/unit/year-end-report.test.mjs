@@ -8,17 +8,23 @@ import { buildAccounts, headKey } from "../../src/lib/accounts.ts";
 import {
   DEPRECIATION,
   DEPRECIATION_JOURNAL,
-  USUAL_RATES,
   assetRegister,
   depreciationAt,
   depreciationByHand,
   depreciationJournal,
   depreciationSaved,
   fixedAssets,
+  maybeAssets,
   movementOf,
+  notAssets,
   purchasesInExpenses,
   rateCharged,
+  ratesChangedSince,
+  ratesOf,
+  usualRateFor,
+  usualRates,
 } from "../../src/lib/assets.ts";
+import { neverWearsOut } from "../../src/lib/assetNames.ts";
 import { buildYearStatements, findPreviousYear } from "../../src/lib/memberDues.ts";
 import { duesByHead } from "../../src/lib/reports.ts";
 import {
@@ -95,7 +101,69 @@ describe("depreciation", () => {
     assert.equal(on(100, 1234), 1234);
     assert.equal(on(150, 1234), 1234, "never more than the asset");
     assert.equal(on(12.5, 800), 100);
-    assert.ok(USUAL_RATES.every((r, i, all) => r.rate > 0 && (i === 0 || r.rate > all[i - 1].rate)), "the rates to choose from, smallest first");
+  });
+
+  it("offers the usual rates of the year it is for", () => {
+    const rates = (start) => usualRates(start).map((r) => r.rate);
+    assert.deepEqual(rates(2025), [5, 10, 15, 30, 40]);
+    assert.deepEqual(rates(2016), [5, 10, 15, 30, 60, 80], "computers and solar equipment were higher before April 2017");
+    assert.deepEqual(rates(1995), [5, 10, 25, 30, 60, 100], "and so was machinery before April 2005");
+    assert.equal(usualRateFor("Water pump", 2025), 15);
+    assert.equal(usualRateFor("Office computer", 2012), 60);
+    assert.equal(usualRateFor("Furniture & Fixture", 2012), 10);
+    assert.equal(usualRateFor("Land & building", 2025), null, "its own auditor's choice");
+    assert.equal(usualRateFor("Statue", 2025), null, "the name doesn't say");
+  });
+
+  it("never lists money as a thing that wears out", () => {
+    const yes = ["Water pump", "Land & building", "Lift", "Water meter", "Cash counting machine", "Bank counter", "Deep freezer", "Old society office", "CCTV & Camera", "Fan", "Conveyance deed"];
+    const no = {
+      members: ["Member dues", "Members' Dues", "Maintenance dues", "Dues from members", "Arrears", "Member outstanding"],
+      money: ["Water meter deposit", "Lift fund", "Fixed Deposit", "F.D.R.", "FDs", "Shares of the federation", "Cash in hand", "Bank balance", "Prepaid insurance", "TDS receivable", "Advance to the plumber", "Interest accrued", "Sundry debtors", "Income and Expenditure"],
+    };
+    assert.deepEqual(yes.filter((name) => neverWearsOut(name)), []);
+    Object.entries(no).forEach(([kind, names]) => assert.deepEqual(names.map((n) => [n, neverWearsOut(n)]), names.map((n) => [n, kind])));
+
+    // Added as a fixed asset by mistake: out of the list and out of its heading, still in the balance sheet.
+    const chart = { custom: { ...CHART.custom, dues: { name: "Member dues", side: "asset", fixed: true, rate: 10, createdAt: 9 } } };
+    const accounts = books({}, { chart, opening: { ...OPENING, d: { account: "custom:dues", amount: 640 } } });
+    assert.ok(!assetRegister(accounts, chart).some((a) => a.name === "Member dues"));
+    assert.deepEqual(notAssets(accounts, chart), [{ name: "Member dues", kind: "members" }]);
+    assert.deepEqual(accounts.assets.filter((l) => l.label === "Member dues").map((l) => [l.group, l.amount]), [["Other assets", 640]]);
+    assert.deepEqual(notAssets(books(), chart), [], "nothing to say once it holds nothing");
+  });
+
+  it("keeps each year's own rates and passes them on", () => {
+    const of = (year, previous) => ratesOf(CHART, year, previous);
+    assert.deepEqual(of(), { "custom:shed": 10, "custom:pump": 30, "custom:land": 0 });
+    const before = { depreciationRates: { "custom:pump": 25, "custom:shed": 0, "custom:gone": 40 } };
+    assert.deepEqual(of(null, before), { "custom:shed": 0, "custom:pump": 25, "custom:land": 0 }, "as the year before had them, nil too");
+    assert.deepEqual(of({ depreciationRates: { "custom:pump": 15, fixedAssets: 12.5 } }, before), { "custom:shed": 0, "custom:pump": 15, "custom:land": 0, fixedAssets: 12.5 });
+    const accounts = books();
+    assert.deepEqual(assetRegister(accounts, CHART, of(null, before)).map((a) => [a.name, a.rate, a.worked]), [["Pump set", 25, 500], ["Terrace shed", 0, 0], ["Land & building", 0, 0]]);
+    // Corrected in last year's books after this year was started: said, not changed by itself.
+    assert.deepEqual(ratesChangedSince(CHART, { depreciationRates: { "custom:pump": 15, "custom:shed": 0 } }, before), [{ account: "custom:pump", name: "Pump set", now: 15, last: 25 }]);
+    assert.deepEqual(ratesChangedSince(CHART, null, before), [], "a year without its own follows last year's");
+    // The one figure of older books can have a rate too.
+    const lump = books({}, { opening: { o1: { account: "fixedAssets", amount: 7000 } }, chart: {} });
+    assert.deepEqual(assetRegister(lump, {}, { fixedAssets: 10 }).map((a) => [a.rate, a.worked]), [[10, 700]]);
+  });
+
+  it("asks about other things that may wear out, not about money or upkeep", () => {
+    const chart = {
+      custom: {
+        ...CHART.custom,
+        inverter: { name: "Inverter", side: "asset", createdAt: 6 },
+        nil: { name: "Old gate", side: "asset", createdAt: 7 },
+        repairs: { name: "Building repairs", side: "asset", createdAt: 8 },
+      },
+    };
+    const opening = { ...OPENING, a: { account: "custom:inverter", amount: 900 }, b: { account: "custom:repairs", amount: 800 }, c: { account: "custom:meter", amount: 700 } };
+    const paid = (id, expenseType, amount) => ({ id, date: day("10/06/2025"), amount, transactionType: "expense", type: "debit", expenseType, paymentMethod: "cash", reason: "" });
+    const accounts = books({}, { chart, opening, transactions: [paid("1", "CCTV & Camera", 1200), paid("2", "Lift Maintenance", 300), paid("3", "Pump Operator Salary", 400), paid("4", "Pump set", 500)] });
+    const found = maybeAssets(accounts, chart);
+    assert.deepEqual(found.items, [{ account: "custom:inverter", name: "Inverter", amount: 900 }]);
+    assert.deepEqual(found.payments, [{ key: "exp:CCTV & Camera", head: "CCTV & Camera", amount: 1200 }], "a head with an asset's own name is asked about by itself");
   });
 
   it("knows the fixed assets and how each one moved in the year", () => {

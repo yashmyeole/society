@@ -14,16 +14,26 @@ export function formatMoney(value: number): string {
   return `${n < 0 ? "-" : ""}₹${inr.format(Math.abs(n))}`;
 }
 
-/** Financial year label that follows "2025-2026" / "2025-26". */
-export function nextFinancialYearLabel(labels: string[]): string {
-  const starts = labels
-    .map((l) => Number(l.match(/(\d{4})/)?.[1]))
-    .filter((n) => Number.isFinite(n) && n > 0);
-  const now = new Date();
-  // Indian FY starts in April
-  const currentStart = now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1;
-  const start = starts.length ? Math.max(...starts) + 1 : currentStart;
-  return `${start}-${start + 1}`;
+/** The oldest financial year that can be added starts in this year. */
+export const FIRST_FINANCIAL_YEAR = 1990;
+
+const startYear = (label: string) => Number(label.match(/(\d{4})/)?.[1]) || 0;
+
+/** Every financial year (April to March) there is to add, this year's first, back to 1990-1991. */
+export function financialYearChoices(labels: string[], now = new Date()): Array<{ label: string; added: boolean }> {
+  const added = new Set(labels.map(startYear));
+  const current = now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1;
+  return Array.from({ length: Math.max(current - FIRST_FINANCIAL_YEAR + 1, 0) }, (_, i) => current - i).map((start) => ({
+    label: `${start}-${start + 1}`,
+    added: added.has(start),
+  }));
+}
+
+/** The year to offer first: the one after the society's latest, else the latest it doesn't have. "" when it has them all. */
+export function nextFinancialYearLabel(labels: string[], now = new Date()): string {
+  const choices = financialYearChoices(labels, now);
+  const next = Math.max(0, ...labels.map(startYear)) + 1;
+  return (choices.find((c) => startYear(c.label) === next && !c.added) || choices.find((c) => !c.added))?.label || "";
 }
 
 const ONES = [

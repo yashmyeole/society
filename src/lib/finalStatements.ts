@@ -26,7 +26,7 @@ import {
   headKey,
   isDebitNature,
 } from "@/lib/accounts";
-import { DEPRECIATION, assetRegister, movementOf, rateCharged } from "@/lib/assets";
+import { DEPRECIATION, type RatesOfYear, assetRegister, movementOf, rateCharged } from "@/lib/assets";
 import {
   type BankYear,
   bankAccountsOf,
@@ -105,6 +105,8 @@ export interface StatementsInput {
   statements: Map<string, MemberStatement>;
   demands: DemandHead[];
   chart: ChartConfig;
+  /** Depreciation rates of the year (ratesOf in assets.ts); the assets' own when left out. */
+  rates?: RatesOfYear;
   /** For the number of shares issued. */
   members?: Array<{
     exitDate?: number | null;
@@ -381,8 +383,8 @@ const ACCRUAL_LABELS: Record<string, (head: string) => string> = {
   incomeInAdvance: (head) => `${head} received in advance`,
 };
 
-function balanceSheet({ accounts, statements, members, chart, demands, fds }: StatementsInput, start: number): Statement {
-  const rates = new Map(assetRegister(accounts, chart).map((a) => [a.account, rateCharged(a)]));
+function balanceSheet({ accounts, statements, members, chart, demands, fds, rates: yearRates }: StatementsInput, start: number): Statement {
+  const rates = new Map(assetRegister(accounts, chart, yearRates).map((a) => [a.account, rateCharged(a)]));
   const itemOf = (id: string): Item => {
     const r = accounts.balances.get(id);
     const m = movementOf(accounts, id);

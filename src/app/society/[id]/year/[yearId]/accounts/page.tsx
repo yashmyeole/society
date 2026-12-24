@@ -23,7 +23,7 @@ import {
   openingBookDifferences,
   openingDifferences,
 } from "@/lib/accounts";
-import { assetRegister, purchasesInExpenses } from "@/lib/assets";
+import { assetRegister, purchasesInExpenses, ratesOf } from "@/lib/assets";
 import { bankAccountsOf, bankIdOf, bankOpenings } from "@/lib/banks";
 import { monthlyBooks } from "@/lib/books";
 import { formatDate } from "@/lib/dateFormat";
@@ -160,6 +160,7 @@ export default function FinalAccountsPage() {
     window.print();
   };
 
+  const rates = useMemo(() => ratesOf(chart, data.year, data.previousYear), [chart, data.year, data.previousYear]);
   const input = useMemo<StatementsInput | null>(
     () =>
       accounts && data.year
@@ -171,11 +172,12 @@ export default function FinalAccountsPage() {
             statements: data.statements,
             demands: data.demands,
             chart,
+            rates,
             members: data.members,
             fds: data.fds,
           }
         : null,
-    [accounts, previousAccounts, data.previousYear, data.year, data.transactions, data.statements, data.demands, data.members, data.fds, chart],
+    [accounts, previousAccounts, data.previousYear, data.year, data.transactions, data.statements, data.demands, data.members, data.fds, chart, rates],
   );
   const statements = useMemo(() => (input ? buildFinalStatements(input) : null), [input]);
 
@@ -186,12 +188,12 @@ export default function FinalAccountsPage() {
     const heading = { society: data.society.name || "Society", yearLabel: data.year.year, start: range.start, asOf: accounts.asOf };
     const members = membersOfYear(data.statements.values(), data.year.year);
     return {
-      schedules: scheduleTables({ accounts, chart, fds: data.fds, ...heading }),
+      schedules: scheduleTables({ accounts, chart, fds: data.fds, rates, ...heading }),
       dues: membersDuesTable(members, accounts.yearOver, heading),
       contribution: membersContributionTable(members, accounts.yearOver, heading, chargesToMembers(accounts, chart)),
       memberAccounts: view === "all" && options.parts.members ? memberAccountTables(members, heading) : [],
     };
-  }, [accounts, chart, data.year, data.society.name, data.statements, data.fds, view, options.parts.members]);
+  }, [accounts, chart, rates, data.year, data.society.name, data.statements, data.fds, view, options.parts.members]);
 
   /** The bank and cash books of every month, for the full report. */
   const books = useMemo(() => {
@@ -242,7 +244,7 @@ export default function FinalAccountsPage() {
   // Locked before entrance fees and the like went to the Reserve Fund: still income here, as audited.
   const asAudited =
     chart.defaults === 1 && accounts.income.filter((l) => isReserveHead(l.label) && !chart.heads?.[headKey("income", l.label)]);
-  const notDepreciated = accounts.yearOver ? assetRegister(accounts, chart).filter((a) => a.worked > 0 && a.depreciation < 0.005) : [];
+  const notDepreciated = accounts.yearOver ? assetRegister(accounts, chart, rates).filter((a) => a.worked > 0 && a.depreciation < 0.005) : [];
   const maybeBought = purchasesInExpenses(accounts, chart);
   // Only once last year is over: until then it has no closing balances to start from.
   const lastYearClosed = lastYearInApp && !!previousAccounts?.yearOver;

@@ -14,6 +14,14 @@ export interface OpeningDue {
   opening: number;
 }
 
+/** Members' dues entered as one balance-sheet item, before this list was filled in. */
+export interface OwnDuesItem {
+  name: string;
+  amount: number;
+  /** Its opening balances: financialYears/{id}/openingBalances/{itemId}. */
+  itemIds: string[];
+}
+
 type Row = { due: string; advance: string };
 
 const round2 = (n: number) => Math.round(n * 100) / 100 || 0;
@@ -25,6 +33,7 @@ export function OpeningDuesDialog({
   label,
   date,
   members,
+  replaces,
   onClose,
   onSaved,
 }: {
@@ -34,6 +43,8 @@ export function OpeningDuesDialog({
   label: string;
   date: string;
   members: OpeningDue[];
+  /** Taken out when the list is saved with amounts, so that nothing is counted twice. */
+  replaces?: OwnDuesItem;
   onClose: () => void;
   onSaved: () => void;
 }) {
@@ -62,11 +73,13 @@ export function OpeningDuesDialog({
   const save = async (e: React.FormEvent) => {
     e.preventDefault();
     const changed = members.filter((m) => Math.abs(openingOf(m.memberId) - m.opening) > 0.004);
-    if (!changed.length) {
+    const takeOut = replaces && total("due") > 0.004 ? replaces : undefined;
+    if (!changed.length && !takeOut) {
       onClose();
       return;
     }
     const updates: Record<string, unknown> = {};
+    takeOut?.itemIds.forEach((id) => (updates[`financialYears/${yearId}/openingBalances/${id}`] = null));
     changed.forEach((m) => {
       const path = `financialYears/${yearId}/memberDues/${m.memberId}`;
       updates[`${path}/openingDue`] = openingOf(m.memberId);
@@ -84,7 +97,9 @@ export function OpeningDuesDialog({
         action: "update",
         entity: "opening",
         entityId: yearId,
-        summary: `Members' dues of ${label}: opening balance of ${changed.length} member${changed.length === 1 ? "" : "s"} entered or changed`,
+        summary: `Members' dues of ${label}: opening balance of ${changed.length} member${changed.length === 1 ? "" : "s"} entered or changed${
+          takeOut ? `, in place of the item “${takeOut.name}” ${formatMoney(takeOut.amount)}` : ""
+        }`,
         before: changed.map((m) => line(m, m.opening)),
         after: changed.map((m) => line(m, openingOf(m.memberId))),
       });
@@ -117,6 +132,12 @@ export function OpeningDuesDialog({
       description={`What each member owed, or had paid ahead, on ${date}. Leave both empty for a member with nothing pending.`}
     >
       <form onSubmit={save} className="space-y-5">
+        {replaces && (
+          <Alert tone="info">
+            “{replaces.name}” is in the balance sheet as one amount, {formatMoney(replaces.amount)}. Enter here which members
+            owed it. When you save, that one amount is taken out, so it isn&apos;t counted twice.
+          </Alert>
+        )}
         <div className="-mx-5 overflow-x-auto">
           <table className="table">
             <thead>

@@ -2,7 +2,9 @@
  * Fixed assets and their depreciation.
  *
  * A fixed asset (pump, furniture, CCTV …) is an account the society adds
- * with a depreciation rate (accounts.ts: custom:<id> with `fixed`). Once a
+ * (accounts.ts: custom:<id> with `fixed`); older books can have one figure
+ * for all of them ("fixedAssets"). Each year keeps the rates it used
+ * (ratesOf), so a rate changed later leaves the older years alone. Once a
  * year it loses that share of its written-down value: what the last balance
  * sheet showed plus what was bought in the year, to the rupee, the way
  * housing societies' auditors work it out.
@@ -11,7 +13,16 @@
  * each asset), so the auditor's own figure can replace a figure worked out
  * here, and nothing is charged that nobody has seen.
  */
-import { type AccountsResult, type ChartConfig, type Journal, type JournalLine, accountInfo, isDebitNature } from "@/lib/accounts";
+import {
+  type AccountsResult,
+  type ChartConfig,
+  type Journal,
+  type JournalLine,
+  accountInfo,
+  isDebitNature,
+  isFixedAsset,
+} from "@/lib/accounts";
+import { assetKind, isRunningCost, neverWearsOut, soundsBought } from "@/lib/assetNames";
 
 export const DEPRECIATION = "exp:Depreciation";
 
@@ -20,16 +31,37 @@ export const DEPRECIATION_JOURNAL = "depreciation";
 
 /**
  * Usual rates on the written-down value, to choose from. No law fixes a
- * rate: the auditor's own scale comes first (many take 10% and 30%), the
- * income-tax scale otherwise (5, 10, 15, 40%).
+ * rate for a society: the rates its auditor already uses come first and are
+ * kept from year to year. Otherwise the income-tax scale is followed, which
+ * was different in older years: `start` is the calendar year the financial
+ * year starts in.
  */
-export const USUAL_RATES: Array<{ rate: number; label: string }> = [
-  { rate: 5, label: "5% – building, when the society depreciates it" },
-  { rate: 10, label: "10% – furniture, fittings, sheds, fire-fighting system" },
-  { rate: 15, label: "15% – pumps, lift, generator, other machinery" },
-  { rate: 30, label: "30% – many auditors' rate for pump sets, CCTV, inverter" },
-  { rate: 40, label: "40% – computer, printer, solar equipment" },
-];
+export function usualRates(start: number): Array<{ rate: number; label: string }> {
+  const plant = plantRate(start);
+  const computer = computerRate(start);
+  const solar = solarRate(start);
+  return [
+    { rate: 5, label: "5% – building, water tank" },
+    { rate: 10, label: "10% – furniture, fittings, shed, fire-fighting, intercom" },
+    { rate: plant, label: `${plant}% – pump, lift, generator, CCTV, other machinery` },
+    { rate: 30, label: "30% – many auditors' rate for CCTV, inverter, pump set" },
+    ...(computer === solar
+      ? [{ rate: computer, label: `${computer}% – computer, printer, solar equipment` }]
+      : [
+          { rate: computer, label: `${computer}% – computer, printer` },
+          { rate: solar, label: `${solar}% – solar equipment` },
+        ]),
+  ];
+}
+const plantRate = (start: number) => (start >= 2005 ? 15 : 25);
+const computerRate = (start: number) => (start >= 2017 ? 40 : 60);
+const solarRate = (start: number) => (start >= 2017 ? 40 : start >= 2002 ? 80 : 100);
+
+/** The usual rate for something of this name in that year; null when the name doesn't say what it is. */
+export function usualRateFor(name: string, start: number): number | null {
+  const kind = assetKind(name);
+  return kind && { fittings: 10, plant: plantRate(start), computer: computerRate(start), solar: solarRate(start) }[kind];
+}
 
 const round2 = (n: number) => Math.round(n * 100) / 100 || 0;
 
@@ -75,12 +107,43 @@ export interface FixedAsset {
   rate: number;
 }
 
+/** financialYears/{id}/depreciationRates: account → % a year (0: none). */
+export type RatesOfYear = Record<string, number>;
+type YearWithRates = { depreciationRates?: RatesOfYear | null } | null | undefined;
+
+const asRate = (n: unknown) => Math.min(Math.max(Number(n) || 0, 0), 100);
+
+/**
+ * The rate of each asset for a year: as saved with that year, else as the
+ * year before had it, else the one the asset was added with.
+ */
+export function ratesOf(chart: ChartConfig | null | undefined, year?: YearWithRates, previousYear?: YearWithRates): RatesOfYear {
+  const own = Object.entries(chart?.custom || {})
+    .filter(([, c]) => isFixedAsset(c))
+    .map(([id, c]) => [`custom:${id}`, asRate(c.rate)] as const);
+  const saved = { ...(previousYear?.depreciationRates || {}), ...(year?.depreciationRates || {}) };
+  const listed = new Set([...own.map(([account]) => account), "fixedAssets"]);
+  return {
+    ...Object.fromEntries(own),
+    ...Object.fromEntries(Object.entries(saved).filter(([account]) => listed.has(account)).map(([account, rate]) => [account, asRate(rate)])),
+  };
+}
+
+/** Rates this year has that last year's books have differently since, e.g. corrected there afterwards. */
+export function ratesChangedSince(chart: ChartConfig | null | undefined, year: YearWithRates, previousYear: YearWithRates): { account: string; name: string; now: number; last: number }[] {
+  const now = ratesOf(chart, year, previousYear);
+  const last = previousYear?.depreciationRates || {};
+  return Object.keys(now)
+    .filter((account) => last[account] !== undefined && asRate(last[account]) !== now[account])
+    .map((account) => ({ account, name: chart?.custom?.[account.slice(7)]?.name || "Fixed assets (net of depreciation)", now: now[account], last: asRate(last[account]) }));
+}
+
 /** The society's fixed assets, in the order they were added. */
-export function fixedAssets(chart: ChartConfig | null | undefined): FixedAsset[] {
+export function fixedAssets(chart: ChartConfig | null | undefined, rates: RatesOfYear = ratesOf(chart)): FixedAsset[] {
   return Object.entries(chart?.custom || {})
-    .filter(([, c]) => c.side !== "liability" && c.fixed)
+    .filter(([, c]) => isFixedAsset(c))
     .sort(([, a], [, b]) => (a.createdAt || 0) - (b.createdAt || 0))
-    .map(([id, c]) => ({ account: `custom:${id}`, name: c.name, rate: Number(c.rate) > 0 ? Number(c.rate) : 0 }));
+    .map(([id, c]) => ({ account: `custom:${id}`, name: c.name, rate: rates[`custom:${id}`] || 0 }));
 }
 
 /**
@@ -106,11 +169,15 @@ export interface AssetLine extends FixedAsset, Movement {
  * Every fixed asset with its year: the assets with a rate, and the single
  * "Fixed assets" figure when the books use it.
  */
-export function assetRegister(accounts: AccountsResult, chart: ChartConfig | null | undefined): AssetLine[] {
-  const list = fixedAssets(chart);
+export function assetRegister(
+  accounts: AccountsResult,
+  chart: ChartConfig | null | undefined,
+  rates: RatesOfYear = ratesOf(chart),
+): AssetLine[] {
+  const list = fixedAssets(chart, rates);
   const lump = accounts.balances.get("fixedAssets");
   if (lump && (lump.opening || lump.debit || lump.credit)) {
-    list.push({ account: "fixedAssets", name: accountInfo("fixedAssets", chart || undefined).name, rate: 0 });
+    list.push({ account: "fixedAssets", name: accountInfo("fixedAssets", chart || undefined).name, rate: rates.fixedAssets || 0 });
   }
   return list.map((asset) => {
     const movement = movementOf(accounts, asset.account);
@@ -135,6 +202,35 @@ export function purchasesInExpenses(
     return line ? [{ account: asset.account, name: asset.name, key: line.key, head: line.label, amount: line.amount }] : [];
   });
 }
+
+/**
+ * What the balance sheet and the year's payments have that could be a fixed
+ * asset too: the society's other items, unless their name says they are
+ * money, and payments under a head named like a thing ("CCTV & Camera").
+ */
+export function maybeAssets(
+  accounts: AccountsResult,
+  chart: ChartConfig | null | undefined,
+): { items: Array<{ account: string; name: string; amount: number }>; payments: Array<{ key: string; head: string; amount: number }> } {
+  const taken = new Set(purchasesInExpenses(accounts, chart).map((p) => p.key));
+  return {
+    items: Object.entries(chart?.custom || {})
+      .filter(([, c]) => c.side !== "liability" && !c.fixed && !neverWearsOut(c.name) && !isRunningCost(c.name))
+      .map(([id, c]) => ({ account: `custom:${id}`, name: c.name, amount: round2(accounts.balances.get(`custom:${id}`)?.closing || 0) }))
+      .filter((i) => i.amount > 0.004),
+    payments: accounts.expenditure
+      .filter((l) => l.key.startsWith("exp:") && l.amount > 0.004 && !taken.has(l.key) && soundsBought(l.label))
+      .map((l) => ({ key: l.key, head: l.label, amount: l.amount })),
+  };
+}
+
+/** In the year's books and added as a fixed asset, though the name says it is money: kept out of the list. */
+export const notAssets = (accounts: AccountsResult, chart: ChartConfig | null | undefined): Array<{ name: string; kind: "members" | "money" }> =>
+  Object.entries(chart?.custom || {}).flatMap(([id, c]) => {
+    const kind = c.fixed && c.side !== "liability" ? neverWearsOut(c.name) : null;
+    const balance = accounts.balances.get(`custom:${id}`);
+    return kind && (balance?.opening || balance?.closing) ? [{ name: c.name, kind }] : [];
+  });
 
 /** "@ 10%" when the depreciation charged is what the asset's rate comes to. */
 export function rateCharged(asset: Pick<AssetLine, "rate" | "worked" | "depreciation">): string {

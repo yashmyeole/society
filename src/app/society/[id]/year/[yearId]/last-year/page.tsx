@@ -7,7 +7,7 @@ import { Icon } from "@/components/Icon";
 import { LastYearDialog } from "@/components/LastYearDialog";
 import { LastYearSheetDialog } from "@/components/LastYearSheetDialog";
 import { Modal } from "@/components/Modal";
-import { type OpeningDue, OpeningDuesDialog } from "@/components/OpeningDuesDialog";
+import { type OpeningDue, type OwnDuesItem, OpeningDuesDialog } from "@/components/OpeningDuesDialog";
 import { Alert, Badge, Field, PageHeader, PageLoader, Section } from "@/components/ui";
 import { useYearAccess } from "@/context/SocietyAccess";
 import {
@@ -19,9 +19,11 @@ import {
   closingAsOpening,
   hasBooks,
   isDebitNature,
+  isFixedAsset,
   openingBookDifferences,
   openingDifferences,
 } from "@/lib/accounts";
+import { assetRegister, ratesChangedSince, ratesOf } from "@/lib/assets";
 import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
 import { bankAccountsOf, bankBalances, bankLedger, bankOpeningPath, bankOpenings, openingsFromLastYear } from "@/lib/banks";
 import { cashBalances } from "@/lib/cash";
@@ -335,8 +337,23 @@ export default function LastYearPage() {
         last: amount,
       })),
     ].filter((m) => Math.abs(m.last - m.now) > 0.004 && (hasBooks(previous) || m.last));
-    return { items: closingAsOpening(previous, last.journals), money };
-  }, [previous, data.previousYear, data.previousTransactions, data.year, chart, yearId]);
+    // Without last year's charges every payment would look like an advance: then the list is left alone.
+    const carried =
+      previousMembers && hasAnyDemand(previousMembers.demands)
+        ? membersCarriedForward(data.members, data.year?.year, previousMembers.statements)
+        : null;
+    const members = Object.entries(carried?.dues || {}).filter(
+      ([id, d]) => Math.abs((data.statements.get(id)?.openingDue || 0) - (d.openingDue || 0)) > 0.004,
+    );
+    return { items: closingAsOpening(previous, last.journals), money, members, carried };
+  }, [previous, previousMembers, data.previousYear, data.previousTransactions, data.year, data.members, data.statements, chart, yearId]);
+  /** Depreciation not charged yet last year: its assets would come forward at too high a value. */
+  const undepreciated = useMemo(() => {
+    if (!previous?.yearOver || !data.previousYear) return [];
+    const lastChart = chartFor(data, "previous");
+    return assetRegister(previous, lastChart, ratesOf(lastChart, data.previousYear)).filter((a) => a.worked > 0 && a.depreciation < 0.005);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- the chart comes from these
+  }, [previous, data.previousYear, data.chart]);
   /** Accounts that didn't start the year with what last year's books closed with. */
   const differences = useMemo(
     // Only when last year's books are kept here and it is over: until then it has no closing balances.
@@ -352,8 +369,10 @@ export default function LastYearPage() {
 
   const bringForward = async () => {
     if (!data.previousYear || !forward) return;
-    const { items, money } = forward;
+    const { items, money, members: owing, carried } = forward;
     const label = `FY ${data.previousYear.year}`;
+    // Once this year's depreciation is charged, its rates are its own.
+    const newRates = data.year?.journals?.depreciation ? [] : ratesChangedSince(yearChart, data.year, data.previousYear);
     // With them the Income & Expenditure A/c, if it was typed: last year's books give it.
     const entered = Object.keys(data.year?.openingBalances || {}).length;
     const questions = [
@@ -366,13 +385,28 @@ export default function LastYearPage() {
       ...(money.some((m) => m.now)
         ? [`These change too:\n${money.map((m) => `${m.name}: ${formatMoney(m.now)} → ${formatMoney(m.last)}`).join("\n")}`]
         : []),
+      ...(owing.length && carried
+        ? [
+            `What ${owing.length} member${owing.length === 1 ? "" : "s"} owed or had paid ahead changes too. All members then: owed ${formatMoney(carried.arrears)}, in advance ${formatMoney(carried.advance)}.`,
+          ]
+        : []),
+      ...(newRates.length
+        ? [`The depreciation rates become last year's too:\n${newRates.map((r) => `${r.name}: ${r.now}% → ${r.last}%`).join("\n")}`]
+        : []),
     ];
     if (questions.length && !window.confirm(questions.join("\n\n"))) return;
     const updates: Record<string, unknown> = Object.fromEntries(money.map((m) => [m.path, m.last]));
+    newRates.forEach((r) => {
+      updates[`financialYears/${yearId}/depreciationRates/${r.account}`] = r.last;
+    });
     if (items.length) {
       const path = `financialYears/${yearId}/openingBalances`;
       updates[path] = Object.fromEntries(items.map((item) => [newKey(path), item]));
     }
+    owing.forEach(([memberId, d]) => {
+      updates[`financialYears/${yearId}/memberDues/${memberId}/openingDue`] = d.openingDue;
+      updates[`financialYears/${yearId}/memberDues/${memberId}/openingInterest`] = d.openingInterest;
+    });
     if (!Object.keys(updates).length) return;
     const names = (key: "now" | "last") => Object.fromEntries(money.map((m) => [m.name, m[key]]));
     setBusy(true);
@@ -384,7 +418,9 @@ export default function LastYearPage() {
         action: "update",
         entity: "opening",
         entityId: yearId,
-        summary: `Balance sheet brought forward from ${label} (${items.length + money.length} balances)`,
+        summary: `Balance sheet brought forward from ${label} (${items.length + money.length} balances${
+          owing.length ? `, ${owing.length} member${owing.length === 1 ? "" : "s"}` : ""
+        })`,
         before: { openingBalances: data.year?.openingBalances || null, ...names("now") },
         after: { openingBalances: items, ...names("last") },
       });
@@ -470,6 +506,12 @@ export default function LastYearPage() {
   const totals = sheetTotals(sheet, members, surplusTyped);
   /** Added as an item of its own when this account couldn't be typed: the form moves it. */
   const ownSurplus = surplusTyped === null ? sheet.find((l) => l.surplus && l.amount) : undefined;
+  /** What members owe, added as one amount: the members' list takes its place. */
+  const duesItems = sheet.filter((l) => l.dues && l.amount && l.itemId);
+  const ownDues: OwnDuesItem | undefined = duesItems.length
+    ? { name: duesItems[0].label, amount: duesItems.reduce((s, l) => s + l.amount, 0), itemIds: duesItems.map((l) => l.itemId as string) }
+    : undefined;
+  const assetRates = ratesOf(yearChart, data.year, data.previousYear);
   const firstDay = formatDate(range.start);
   const lastDay = formatDate(range.start - 1);
   const lastYear = data.previousYear?.year || yearLabelBefore(data.year?.year || "");
@@ -500,7 +542,7 @@ export default function LastYearPage() {
   const forwardButton = (primary: boolean) =>
     canEdit &&
     forward &&
-    forward.items.length + forward.money.length > 0 && (
+    forward.items.length + forward.money.length + forward.members.length > 0 && (
       <button type="button" className={`btn btn-sm ${primary ? "btn-primary" : "btn-secondary"}`} disabled={busy} onClick={bringForward}>
         <Icon name="swap" /> Bring forward from FY {data.previousYear?.year}
       </button>
@@ -702,6 +744,22 @@ export default function LastYearPage() {
                 : "Both sides agree. Check the total against last year's printed balance sheet."}
             </p>
           )}
+          {undepreciated.length > 0 && (
+            <div className="px-4 pb-4 sm:px-5">
+              <Alert
+                tone="warning"
+                title={`FY ${data.previousYear?.year}'s depreciation isn't charged yet`}
+                action={
+                  <Link href={`/society/${societyId}/year/${data.previousYear?.id}/assets`} className="btn btn-secondary btn-sm">
+                    Open its assets
+                  </Link>
+                }
+              >
+                {undepreciated.map((a) => a.name).join(", ")}: save the depreciation there first, then press “Bring forward” here,
+                so that this year starts with the right value.
+              </Alert>
+            </div>
+          )}
           {differences.length > 0 && (
             <div className="px-4 pb-4 sm:px-5">
               <Alert
@@ -803,6 +861,25 @@ export default function LastYearPage() {
               </dd>
             </div>
           </dl>
+          {ownDues && (
+            <div className="mt-4">
+              <Alert
+                tone="info"
+                title={`“${ownDues.name}” is one amount in the balance sheet, ${formatMoney(ownDues.amount)}`}
+                action={
+                  canEdit &&
+                  openingDues.length > 0 && (
+                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => setTypingDues(true)}>
+                      Enter the list
+                    </button>
+                  )
+                }
+              >
+                Enter here which members owed it, so that each member&apos;s own account starts with it. The one amount is taken
+                out when you save the list.
+              </Alert>
+            </div>
+          )}
           {membersDiffer && (
             <div className="mt-4">
               <Alert tone="warning" title={`Not the same as FY ${data.previousYear?.year}'s closing balances`}>
@@ -963,9 +1040,9 @@ export default function LastYearPage() {
               {Object.entries(chart.custom || {}).map(([id, c]) => (
                 <li key={id} className="flex items-center gap-3 px-3 py-2">
                   <span className="flex-1 font-medium text-slate-900">{c.name}</span>
-                  {c.fixed ? (
+                  {isFixedAsset(c) ? (
                     <Link href={`${base}/assets`} className="badge badge-blue">
-                      Fixed asset{c.rate ? ` · ${c.rate}% a year` : ""}
+                      Fixed asset{assetRates[`custom:${id}`] ? ` · ${assetRates[`custom:${id}`]}% a year` : ""}
                     </Link>
                   ) : (
                     <Badge tone="slate">{c.side === "asset" ? "Asset" : "Liability"}</Badge>
@@ -1131,6 +1208,7 @@ export default function LastYearPage() {
           label={lastYear}
           date={lastDay}
           members={openingDues}
+          replaces={ownDues}
           onClose={() => setTypingDues(false)}
           onSaved={() => {
             setTypingDues(false);

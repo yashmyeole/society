@@ -8,7 +8,7 @@
  * every ledger and book starts on a new page.
  */
 import { type AccountsResult, type ChartConfig, type FixedDeposit, accountInfo, fdValue, fdsHeldOn } from "@/lib/accounts";
-import { assetRegister } from "@/lib/assets";
+import { type RatesOfYear, assetRegister } from "@/lib/assets";
 import { formatDate } from "@/lib/dateFormat";
 import { formatAmount } from "@/lib/format";
 import { memberStatementTable } from "@/lib/ledgerWord";
@@ -243,8 +243,8 @@ export const memberAccountTables = (statements: MemberStatement[], h: Pick<Headi
 // ---- schedules ----------------------------------------------------------------------
 
 /** Fixed assets: last year's value, what was bought and sold, the year's depreciation. */
-export function assetsTable(accounts: AccountsResult, chart: ChartConfig, h: Heading): ExcelTable | null {
-  const assets = assetRegister(accounts, chart);
+export function assetsTable(accounts: AccountsResult, chart: ChartConfig, h: Heading, rates?: RatesOfYear): ExcelTable | null {
+  const assets = assetRegister(accounts, chart, rates);
   if (!assets.length) return null;
   const withLess = assets.some((a) => a.less > 0.004);
   const sum = (pick: (a: (typeof assets)[number]) => number) => round2(assets.reduce((s, a) => s + pick(a), 0));
@@ -346,9 +346,11 @@ export function fundsTable(accounts: AccountsResult, h: Heading): ExcelTable | n
 }
 
 /** The schedules a year has something to show in. */
-export function scheduleTables(input: { accounts: AccountsResult; chart: ChartConfig; fds: FixedDeposit[] } & Heading): ExcelTable[] {
-  const { accounts, chart, fds, ...h } = input;
-  return [fundsTable(accounts, h), assetsTable(accounts, chart, h), depositsTable(fds, accounts, h)].filter(
+export function scheduleTables(
+  input: { accounts: AccountsResult; chart: ChartConfig; fds: FixedDeposit[]; rates?: RatesOfYear } & Heading,
+): ExcelTable[] {
+  const { accounts, chart, fds, rates, ...h } = input;
+  return [fundsTable(accounts, h), assetsTable(accounts, chart, h, rates), depositsTable(fds, accounts, h)].filter(
     (t): t is ExcelTable => t !== null,
   );
 }

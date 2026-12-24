@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import Link from "next/link";
 import { useRouter, useParams } from "next/navigation";
 import { ref, get } from "firebase/database";
@@ -17,8 +17,10 @@ import { ProtectedRoute } from "@/components/ProtectedRoute";
 import { AppShell } from "@/components/AppShell";
 import { Icon, type IconName } from "@/components/Icon";
 import { Alert, EmptyState, Field, PageHeader, PageLoader } from "@/components/ui";
+import { carriedFromRecords, openingFields } from "@/lib/carryForward";
 import { formatDate } from "@/lib/dateFormat";
-import { nextFinancialYearLabel } from "@/lib/format";
+import { financialYearChoices, nextFinancialYearLabel } from "@/lib/format";
+import { findPreviousYear, getFinancialYearStart } from "@/lib/memberDues";
 import {
   type SocietyProfile,
   INDIAN_STATES,
@@ -26,6 +28,7 @@ import {
   hasPaymentDetails,
   normaliseSociety,
 } from "@/lib/society";
+import { loadYearRecords } from "@/lib/useYearData";
 
 interface FinancialYear {
   id: string;
@@ -197,11 +200,19 @@ export default function SocietyPage() {
     setAddError("");
     try {
       const id = newKey("financialYears");
+      const owner = ownerId || user.uid;
+      // It starts with what the year before closed with, when that year is here.
+      const carried = yearBefore
+        ? carriedFromRecords(await loadYearRecords(societyId, yearBefore.id, owner), year)
+        : null;
+      const opening = carried ? openingFields(carried, () => newKey(`financialYears/${id}/openingBalances`)) : {};
+      const filled = Object.keys(opening).length > 0;
       const record = {
         year,
         societyId,
-        userId: ownerId || user.uid,
+        userId: owner,
         createdAt: Date.now(),
+        ...opening,
       };
       await saveChanges(
         { [`financialYears/${id}`]: record },
@@ -211,14 +222,15 @@ export default function SocietyPage() {
           action: "create",
           entity: "year",
           entityId: id,
-          summary: `Added financial year ${year}`,
+          summary: `Added financial year ${year}${filled ? `, starting with the closing balances of FY ${yearBefore?.year}` : ""}`,
           after: record,
         },
       );
 
       setYear("");
       setIsModalOpen(false);
-      router.push(`/society/${societyId}/year/${id}`);
+      // To see what was filled in.
+      router.push(`/society/${societyId}/year/${id}${filled ? "/last-year" : ""}`);
     } catch (error) {
       console.error("Error adding year:", error);
       setAddError(saveErrorMessage(error));
@@ -280,9 +292,11 @@ export default function SocietyPage() {
     setDeleteError("");
   };
 
-  const duplicateYear = years.some(
-    (y) => y.year.trim().toLowerCase() === year.trim().toLowerCase(),
-  );
+  const yearLabels = useMemo(() => years.map((y) => y.year), [years]);
+  const yearChoices = useMemo(() => financialYearChoices(yearLabels), [yearLabels]);
+  const yearBefore = year ? findPreviousYear(years, { id: "", year }) : undefined;
+  const chosenStart = getFinancialYearStart(year)?.getFullYear() || 0;
+  const yearAfter = years.find((y) => getFinancialYearStart(y.year)?.getFullYear() === chosenStart + 1);
 
   const quickLinks: Array<{ path: string; label: string; icon: IconName }> = [
     { path: "/transactions", label: "Money in & out", icon: "transactions" },
@@ -495,23 +509,39 @@ export default function SocietyPage() {
               label="Financial year"
               htmlFor="fy-label"
               required
-              hint="Write it as start year–end year, e.g. 2025-2026."
             >
-              <input
+              <select
                 id="fy-label"
-                type="text"
                 required
                 value={year}
                 onChange={(e) => setYear(e.target.value)}
                 className="input"
-                placeholder="e.g. 2025-2026"
                 disabled={submitting}
                 autoFocus
-              />
+              >
+                {!year && <option value="">Choose…</option>}
+                {yearChoices.map((c) => (
+                  <option key={c.label} value={c.label} disabled={c.added}>
+                    {c.label}
+                    {c.added ? " – already added" : ""}
+                  </option>
+                ))}
+              </select>
             </Field>
-            {duplicateYear && (
-              <Alert tone="warning">
-                FY {year.trim()} already exists for this society.
+            {year && (
+              <Alert tone="info" title={yearBefore ? `Filled in from FY ${yearBefore.year}` : undefined}>
+                {yearBefore ? (
+                  <>
+                    Cash, bank, funds, assets after depreciation, unpaid bills and what each member owes are copied from the
+                    end of FY {yearBefore.year}, and so are the depreciation rates. You can change any of them later.
+                  </>
+                ) : (
+                  <>
+                    FY {chosenStart - 1}-{chosenStart} isn&apos;t in the app, so nothing can be filled in from it. Enter its
+                    printed balance sheet once, in “Last year&apos;s figures”.
+                  </>
+                )}
+                {yearAfter && ` FY ${yearAfter.year} is already here; its opening figures stay as they are.`}
               </Alert>
             )}
             {addError && <Alert tone="danger">{addError}</Alert>}
@@ -526,10 +556,10 @@ export default function SocietyPage() {
               </button>
               <button
                 type="submit"
-                disabled={submitting || !year.trim()}
+                disabled={submitting || !year}
                 className="btn btn-primary"
               >
-                {submitting ? "Adding…" : "Add and open"}
+                {submitting ? (yearBefore ? "Filling in…" : "Adding…") : "Add and open"}
               </button>
             </div>
           </form>

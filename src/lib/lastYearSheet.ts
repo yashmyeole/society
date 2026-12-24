@@ -24,6 +24,7 @@ import {
   headAccount,
   isDebitNature,
 } from "@/lib/accounts";
+import { neverWearsOut } from "@/lib/assetNames";
 import { type BankAccount, bankLedger, bankOpeningPath } from "@/lib/banks";
 
 const round2 = (n: number) => Math.round(n * 100) / 100 || 0;
@@ -51,6 +52,8 @@ export interface SheetLine {
   named?: boolean;
   /** An item the society added for its Income & Expenditure A/c, before that could be typed. */
   surplus?: boolean;
+  /** What members owe, added as one item: the members' list is the place for it. */
+  dues?: boolean;
   /** As saved now. */
   amount: number;
 }
@@ -119,6 +122,7 @@ export function lastYearSheet({
       head: item?.[1].head || provision?.head || "",
       ...(provision ? { named: true } : {}),
       ...(/^(custom|fund):/.test(account) && isSurplusName(info.name) ? { surplus: true } : {}),
+      ...(account.startsWith("custom:") && isDebitNature(info.type) && neverWearsOut(info.name) === "members" ? { dues: true } : {}),
       amount: round2(Number(item?.[1].amount) || 0),
     };
   };
@@ -237,6 +241,9 @@ export function newItemProblem(added: NewItem[], lines: SheetLine[]): string {
       continue;
     }
     if (isSurplusName(name)) return "The Income & Expenditure A/c has its own lines below: enter it there.";
+    if ((item.kind === "asset" || item.kind === "owned") && neverWearsOut(name) === "members") {
+      return "What members owe has its own line, Members' dues: press the button there and enter it member by member.";
+    }
     const taken = lines.some((l) => same(l.label, name)) || named.some((n) => same(n, name)) || (item.kind === "fund" && RESERVE_FUND.test(name));
     if (taken) return `${name} is already in the list: enter its amount there.`;
     named.push(name);
@@ -346,7 +353,7 @@ export function sheetUpdates({
     updates[`${path}/${id}`] =
       item.kind === "fund"
         ? { name, kind: STANDARD_FUNDS.find((f) => same(f.name, name))?.kind || "other", createdAt: now }
-        : { name, side: item.kind === "owed" ? "liability" : "asset", ...(item.kind === "asset" ? { fixed: true } : {}), createdAt: now };
+        : { name, side: item.kind === "owed" ? "liability" : "asset", ...(item.kind === "asset" && !neverWearsOut(name) ? { fixed: true } : {}), createdAt: now };
     create({ account: `${item.kind === "fund" ? "fund" : "custom"}:${id}`, amount, head: null, note: "" });
   });
   return { updates, changed };

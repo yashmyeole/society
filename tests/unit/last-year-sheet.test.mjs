@@ -182,6 +182,25 @@ describe("saving it", () => {
   });
 });
 
+describe("what members owe, added as an item of its own", () => {
+  const chart = { ...CHART, custom: { ...CHART.custom, dues: { name: "Member dues", side: "asset", fixed: true } } };
+  it("is known in the sheet, and is no fixed asset", () => {
+    const year = { ...YEAR, openingBalances: { ...YEAR.openingBalances, d: { account: "custom:dues", amount: 640 } } };
+    const line = sheetOf(year, chart).find((l) => l.label === "Member dues");
+    assert.deepEqual([line.dues, line.group, line.itemId, line.amount], [true, "Other assets", "d", 640]);
+    assert.ok(sheetOf().every((l) => !l.dues));
+  });
+  it("can't be added again, and money isn't saved as a fixed asset", () => {
+    const add = (kind, name) => [{ kind, name, head: "", amount: 100 }];
+    assert.match(newItemProblem(add("asset", "Members' dues"), sheetOf()), /has its own line/);
+    assert.match(newItemProblem(add("owned", "Maintenance arrears"), sheetOf()), /member by member/);
+    assert.equal(newItemProblem(add("asset", "Water meter deposit"), sheetOf()), "");
+    const { updates } = save(sheetOf(), {}, [...add("asset", "Water meter deposit"), ...add("asset", "Water meter")]);
+    const made = Object.values(updates).filter((v) => v?.name).map((v) => [v.name, !!v.fixed]);
+    assert.deepEqual(made, [["Water meter deposit", false], ["Water meter", true]]);
+  });
+});
+
 describe("outstanding liabilities & provision", () => {
   const unpaid = (lines) => lines.filter((l) => l.account === "payables").map((l) => [l.label, l.head, l.amount, !!l.named]);
 

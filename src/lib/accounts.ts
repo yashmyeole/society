@@ -28,6 +28,7 @@ import {
   isBankLedger,
   openingsFromLastYear,
 } from "@/lib/banks";
+import { neverWearsOut } from "@/lib/assetNames";
 import { incomeTypeOptions } from "@/lib/transactionHeads";
 import {
   ADVANCE_REFUND_EXPENSE_TYPE,
@@ -96,6 +97,10 @@ export interface CustomAccountDef {
   note?: string;
   createdAt?: number;
 }
+
+/** Depreciated on the Assets page. An item whose name says it is money ("Member dues") never is. */
+export const isFixedAsset = (item: CustomAccountDef | null | undefined): boolean =>
+  !!item?.fixed && item.side !== "liability" && !neverWearsOut(item.name);
 
 /** societies/{id}/accounts/capital: what the bye-laws allow the society to issue. */
 export interface AuthorisedCapital {
@@ -283,7 +288,7 @@ export function accountInfo(id: string, chart?: ChartConfig): AccountInfo {
       id,
       name: c?.name || "Account (removed)",
       type: c?.side === "liability" ? "liability" : "asset",
-      group: c?.side === "liability" ? "Other liabilities" : c?.fixed ? "Fixed assets" : "Other assets",
+      group: c?.side === "liability" ? "Other liabilities" : isFixedAsset(c) ? "Fixed assets" : "Other assets",
     };
   }
   if (isBankLedger(id)) {
