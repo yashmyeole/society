@@ -36,6 +36,7 @@
  */
 
 import { formatDate } from "./dateFormat";
+import { type DuesPart, openingParts, partsOf, unpaidLots } from "./duesKinds";
 import { formatMoney } from "./format";
 import { PREVIOUS_DUES_HEAD, demandHeadOptions } from "./transactionHeads";
 
@@ -80,6 +81,8 @@ export interface MemberDuesRecord {
   monthlyCharge?: number | null;
   /** Part of a positive openingDue that is unpaid interest (never earns interest). */
   openingInterest?: number | null;
+  /** What a positive openingDue is for (duesKinds.ts); counts only while the parts add up to it. */
+  openingParts?: DuesPart[] | null;
   /** Dues given up for good during the year (see writeOffs.ts). */
   writeOffs?: Record<string, WriteOffRecord> | null;
 }
@@ -145,6 +148,8 @@ export interface DuesTransaction {
   bounceOf?: string | null;
   /** Date the bank actually credited / debited the entry (bank reconciliation). */
   clearedOn?: number | null;
+  /** Last year's dues received: the balance-sheet item they were in, when there are several (previousDues.ts). */
+  duesOf?: string | null;
 }
 
 export type StatementRowKind =
@@ -226,6 +231,8 @@ export interface MemberStatement {
   member: DuesMember;
   charges: MemberCharge[];
   openingDue: number;
+  /** What the opening dues are for, when that is known. */
+  openingParts?: DuesPart[];
   openingIsLegacy: boolean;
   rows: StatementRow[];
   /** Total demand of the year (all heads, only this member's months; includes interest). */
@@ -1646,10 +1653,12 @@ export function buildMemberStatement({
     now,
   });
 
+  const parts = openingParts(dues?.openingParts, openingDue);
   return {
     member,
     charges,
     openingDue,
+    ...(parts.length ? { openingParts: parts } : {}),
     openingIsLegacy: isLegacy,
     rows,
     demandTotal: round2(demandTotal),
@@ -1796,7 +1805,7 @@ export function buildYearStatements({
 
 export interface MembersCarriedForward {
   /** Member id → what the year starts with. Unpaid interest is kept apart so that it never earns interest. */
-  dues: Record<string, { openingDue: number; openingInterest: number | null }>;
+  dues: Record<string, { openingDue: number; openingInterest: number | null; openingParts?: DuesPart[] }>;
   count: number;
   arrears: number;
   advance: number;
@@ -1804,18 +1813,22 @@ export interface MembersCarriedForward {
   interest: number;
 }
 
-/** What each member closed last year with, as this year's opening balances. */
+/** What each member closed last year with, as this year's opening balances. `demands`: last year's charges, for what is owed. */
 export function membersCarriedForward(
   members: DuesMember[],
   yearLabel: string | undefined,
   lastYear: Map<string, MemberStatement>,
+  demands: DemandHead[] = [],
 ): MembersCarriedForward {
+  const lots = unpaidLots(lastYear.values(), true);
   const out: MembersCarriedForward = { dues: {}, count: 0, arrears: 0, advance: 0, interest: 0 };
   members.forEach((m) => {
     const closing = lastYear.get(m.id)?.closingDue ?? 0;
     if (!isMemberActiveInYear(m, yearLabel) && closing === 0) return;
     const interest = lastYear.get(m.id)?.closingInterestDue ?? 0;
-    out.dues[m.id] = { openingDue: closing, openingInterest: interest > 0 ? interest : null };
+    const statement = lastYear.get(m.id);
+    const parts = openingParts(demands.length && statement ? partsOf(lots.get(statement), demands) : null, closing);
+    out.dues[m.id] = { openingDue: closing, openingInterest: interest > 0 ? interest : null, ...(parts.length ? { openingParts: parts } : {}) };
     out.interest += interest;
     out.count++;
     if (closing > 0) out.arrears += closing;

@@ -86,6 +86,7 @@ export function FullReport({
   schedules,
   dues,
   contribution,
+  duesKinds,
   memberAccounts,
   options,
 }: {
@@ -97,9 +98,10 @@ export function FullReport({
   books: MonthBooks[];
   /** Fixed assets, fixed deposits, funds. */
   schedules: ExcelTable[];
-  /** The list of members' dues, how the year's contribution is worked out from it, and each member's own account. */
+  /** The list of members' dues, how the year's contribution is worked out from it, what the dues are for, and each member's own account. */
   dues: ExcelTable;
   contribution: ExcelTable | null;
+  duesKinds: ExcelTable | null;
   memberAccounts: ExcelTable[];
   options: ReportOptions;
 }) {
@@ -178,11 +180,18 @@ export function FullReport({
         </Part>
       )}
 
-      {parts.dues && dues.rows.length > 0 && (
+      {parts.dues && (dues.rows.length > 0 || duesKinds) && (
         <Part society={society} title="Members' dues" subtitle={`${fy} · ${asOn}`}>
-          <Unit lines={dues.rows.length + 3}>
-            <ReportTable table={dues} />
-          </Unit>
+          {dues.rows.length > 0 && (
+            <Unit lines={dues.rows.length + 3}>
+              <ReportTable table={dues} />
+            </Unit>
+          )}
+          {duesKinds && (
+            <Unit lines={duesKinds.rows.length + 4}>
+              <ReportTable table={duesKinds} title={duesKinds.title[1]} />
+            </Unit>
+          )}
           {contribution && (
             <Unit lines={contribution.rows.length + 4}>
               <div className="max-w-xl">

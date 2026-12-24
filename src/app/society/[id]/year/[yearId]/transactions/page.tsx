@@ -16,6 +16,7 @@ import {
   type FixedDeposit,
   type Journal,
   type OpeningBalanceItem,
+  FD_HEADS,
   chartOfYear,
   fixedDeposits,
   unpaidOfLastYear,
@@ -27,6 +28,7 @@ import { type LastYearFigures, lastYearExpenditure } from "@/lib/finalStatements
 import { findPreviousYear, getFinancialYearRange } from "@/lib/memberDues";
 import { Modal } from "@/components/Modal";
 import { DatePicker } from "@/components/DatePicker";
+import { BLANK_DEPOSIT, DepositFields } from "@/components/DepositFields";
 import { FdRenewalForm } from "@/components/FdRenewalForm";
 import { SearchableSelect } from "@/components/SearchableSelect";
 import { TdsFields, type TdsValue } from "@/components/TdsFields";
@@ -52,6 +54,7 @@ import {
   incomeTypeOptions,
 } from "@/lib/transactionHeads";
 import { duesInOneAmount } from "@/lib/membersContribution";
+import { type NewDeposit, newDepositProblem, newDepositRecord } from "@/lib/newDeposit";
 import { previousDuesHint } from "@/lib/previousDues";
 import { accountsOfYear, statementsOfYear } from "@/lib/yearBooks";
 import { isReceiptNumberUsed, isVoucherNumberUsed, lastReceiptNumber, yearMonths } from "@/lib/reports";
@@ -117,6 +120,10 @@ interface Transaction {
   /** Set on the reversal that a bounced cheque created. */
   bounceOf?: string | null;
   vendorId?: string | null;
+  /** Last year's dues received: which of them (see previousDues.ts). */
+  duesOf?: string | null;
+  /** Money put into a fixed deposit: the deposit in the F.D. register that was added with it. */
+  fdId?: string | null;
   /** TDS held back from the bill (the amount is what was paid). */
   tdsAmount?: number | null;
   tdsSection?: string | null;
@@ -359,6 +366,11 @@ export default function TransactionsPage() {
     bankId: "",
     chequeNumber: "",
   });
+  /** Previous Year Member Dues: which of last year's dues, in the add and in the edit form. */
+  const [duesOf, setDuesOf] = useState("");
+  const [editDuesOf, setEditDuesOf] = useState("");
+  /** Fixed Deposit: the receipt. */
+  const [deposit, setDeposit] = useState(BLANK_DEPOSIT);
   const { user } = useAuth();
   const { ownerId, canEdit, canEditSociety } = useYearAccess();
   /** What was just saved without a line in this list: a renewed deposit. */
@@ -623,8 +635,13 @@ export default function TransactionsPage() {
       : undefined;
   };
 
+  /** Add income → several members. */
+  const membersOn = bulk.members && incomeForm.type === "credit";
+
   // Last year's dues: what is still to come, and what the money goes against.
-  const asksPreviousDues = isIncomeModalOpen && incomeForm.incomeType === PREVIOUS_DUES_HEAD;
+  const asksPreviousDues =
+    (isIncomeModalOpen && incomeForm.incomeType === PREVIOUS_DUES_HEAD) ||
+    (isEditModalOpen && editForm.transactionType === "income" && editForm.incomeType === PREVIOUS_DUES_HEAD);
   const earlier = useMemo(() => {
     if (!asksPreviousDues || !year) return null;
     const entries = activeEntries(transactions);
@@ -635,7 +652,8 @@ export default function TransactionsPage() {
     return {
       statements: books.statements,
       byMember: Array.from(books.statements.values()).some((st) => st.openingDue > 0),
-      oneAmount: lump && lump.opening > 0 ? { name: lump.name, left: lump.left } : null,
+      /** Dues the balance sheet has as one amount each. */
+      items: (lump?.items || []).filter((i) => i.opening > 0),
     };
   }, [asksPreviousDues, year, yearId, members, transactions, legacyOpening, society]);
   /** Under the income head: what the money does. */
@@ -647,8 +665,39 @@ export default function TransactionsPage() {
     if (!earlier) return undefined;
     if (membersOn && earlier.byMember) return "The money clears what each member owed from last year.";
     const own = !membersOn && incomeForm.memberId ? earlier.statements.get(incomeForm.memberId) : undefined;
-    return previousDuesHint({ ...earlier, memberOwed: own ? own.openingDue : null }, formatMoney);
+    const { items, byMember } = earlier;
+    const item = items.length > 1 ? items.find((i) => i.account === duesOf) : items[0];
+    return previousDuesHint(
+      { byMember, oneAmount: item || null, choose: items.length > 1 && !item, memberOwed: own ? own.openingDue : null },
+      formatMoney,
+    );
   };
+  /** Several kinds of last year's dues, and the money isn't for a member's own ledger: which of them is it for? */
+  const asksDuesOf = (memberId: string, several = false) =>
+    !!earlier && earlier.items.length > 1 && !(memberId && (earlier.statements.get(memberId)?.openingDue || 0) > 0) && !(several && earlier.byMember);
+  const incomeAsksDuesOf = incomeForm.incomeType === PREVIOUS_DUES_HEAD && asksDuesOf(membersOn ? "" : incomeForm.memberId, membersOn);
+  const editAsksDuesOf = editForm.incomeType === PREVIOUS_DUES_HEAD && asksDuesOf(editForm.memberId);
+  const duesOfField = (value: string, onChange: (account: string) => void) => (
+    <Field label="Which dues of last year?" required>
+      <SearchableSelect
+        value={value}
+        onChange={onChange}
+        options={(earlier?.items || []).map((i) => ({
+          value: i.account,
+          label: `${i.name} – ${i.left > 0.004 ? `${formatMoney(i.left)} to come` : "all received"}`,
+        }))}
+        placeholder="Choose the dues"
+        searchPlaceholder="Search dues..."
+        emptyText="No dues found"
+      />
+    </Field>
+  );
+  /** Money put into a fixed deposit: its receipt can be entered with it. */
+  const asksDeposit = canEditSociety && expenseForm.expenseType === FD_HEADS.placed && !expenseBulk.months;
+  const typedDeposit: NewDeposit | null =
+    asksDeposit && (deposit.number.trim() || deposit.bank.trim() || deposit.maturity)
+      ? { ...deposit, start: deposit.start || expenseForm.date, amount: Number(expenseForm.amount) || 0, rate: Number(deposit.rate) || 0 }
+      : null;
 
   /** vendorId / tdsAmount / tdsSection of an expense (none for TDS payments and contra). */
   const tdsRecord = (value: TdsValue, head: string) => {
@@ -673,6 +722,7 @@ export default function TransactionsPage() {
     if (!incomeForm.date) missingFields.push("Date");
     if (!incomeForm.receiptNumber) missingFields.push("Receipt no.");
     if (!incomeForm.incomeType) missingFields.push("Income head");
+    if (incomeAsksDuesOf && !duesOf) missingFields.push("Which dues of last year");
     if (!incomeForm.paymentMethod) missingFields.push("Payment method");
     if (bankMissing(incomeForm)) missingFields.push("Bank account");
     if (!incomeForm.amount) missingFields.push("Amount");
@@ -758,6 +808,7 @@ export default function TransactionsPage() {
         memberName: memberName,
         memberId: memberId,
         incomeType: incomeForm.incomeType,
+        ...(incomeAsksDuesOf ? { duesOf } : {}),
         type: incomeForm.type,
         paymentMethod: incomeForm.paymentMethod,
         bankId: bankIdToSave(incomeForm),
@@ -874,6 +925,7 @@ export default function TransactionsPage() {
           memberName: member?.name || incomeForm.incomeType,
           memberId: member ? member.id : "",
           incomeType: incomeForm.incomeType,
+          ...(incomeAsksDuesOf ? { duesOf } : {}),
           type: "credit",
           paymentMethod: incomeForm.paymentMethod,
           bankId: bankIdToSave(incomeForm),
@@ -998,9 +1050,16 @@ export default function TransactionsPage() {
       return;
     }
 
+    const problem = typedDeposit && newDepositProblem(typedDeposit, Object.values(society?.fds || {}).map((f) => f.number));
+    if (problem) {
+      alert(problem);
+      return;
+    }
+
     setSubmitting(true);
     try {
       const id = newKey("transactions");
+      const fdId = typedDeposit ? newKey(`societies/${societyId}/fds`) : "";
 
       // Parse date from dd/mm/yyyy format to timestamp
       const dateParts = expenseForm.date.split("/");
@@ -1028,20 +1087,24 @@ export default function TransactionsPage() {
         memberName: expenseForm.expenseType,
         memberId: "",
         ...tdsRecord(expenseTds, expenseForm.expenseType),
+        ...(fdId ? { fdId } : {}),
         societyId,
         yearId,
         userId: ownerId || user.uid,
         createdAt: Date.now(),
       };
       await saveChanges(
-        { [`transactions/${id}`]: record },
+        {
+          [`transactions/${id}`]: record,
+          ...(typedDeposit ? { [`societies/${societyId}/fds/${fdId}`]: newDepositRecord(typedDeposit) } : {}),
+        },
         {
           societyId,
           yearId,
           action: "create",
           entity: "transaction",
           entityId: id,
-          summary: describe(record as Partial<Transaction>),
+          summary: `${describe(record as Partial<Transaction>)}${typedDeposit ? ` – F.D. receipt ${deposit.number.trim() || deposit.bank.trim()}` : ""}`,
           after: record,
         },
       );
@@ -1056,6 +1119,7 @@ export default function TransactionsPage() {
         bankId: "",
         chequeNumber: "",
       });
+      setDeposit(BLANK_DEPOSIT);
       setExpenseTds(blankTds);
       setIsExpenseModalOpen(false);
       fetchData();
@@ -1193,7 +1257,6 @@ export default function TransactionsPage() {
   // Several months of income: the year's months, one row each, what's wrong.
   const fyMonths = useMemo(() => yearMonths(year?.year).map(monthKey), [year?.year]);
   const monthsOn = bulk.months && incomeForm.type === "credit";
-  const membersOn = bulk.members && incomeForm.type === "credit";
   const bulkOn = monthsOn || membersOn;
   // Several members by cheque: each brings their own cheque.
   const bulkCheque = membersOn && incomeForm.paymentMethod === "cheque";
@@ -1253,6 +1316,7 @@ export default function TransactionsPage() {
     setConfirmingBulk(false);
     setBulk(blankBulk);
     setBulkSearch("");
+    setDuesOf("");
   };
 
   // Add expense → several months.
@@ -1362,6 +1426,7 @@ export default function TransactionsPage() {
     setIsExpenseModalOpen(false);
     setConfirmingExpense(false);
     setExpenseBulk(blankExpenseBulk);
+    setDeposit(BLANK_DEPOSIT);
   };
   const incomeReceiptTaken =
     incomeForm.type !== "debit" &&
@@ -1389,6 +1454,7 @@ export default function TransactionsPage() {
       type: transaction.type || "credit",
       transactionType: transaction.transactionType,
     });
+    setEditDuesOf(transaction.duesOf || "");
     const tds = Number(transaction.tdsAmount) || 0;
     setEditTds({
       vendorId: transaction.vendorId || "",
@@ -1403,6 +1469,10 @@ export default function TransactionsPage() {
     if (!editingTransaction || !user) return;
     if (bankMissing(editForm)) {
       alert("Please choose the bank account.");
+      return;
+    }
+    if (editAsksDuesOf && !editDuesOf) {
+      alert("Please choose which dues of last year the money is for.");
       return;
     }
     setSubmitting(true);
@@ -1432,12 +1502,19 @@ export default function TransactionsPage() {
           editForm.paymentMethod === "cheque" ? editForm.chequeNumber : "",
         type: editForm.type,
         transactionType: editForm.transactionType,
+        ...(before.duesOf || editAsksDuesOf ? { duesOf: editAsksDuesOf ? editDuesOf : null } : {}),
         ...(editForm.transactionType === "expense" ? tdsRecord(editTds, editForm.expenseType) : {}),
       } as Omit<Transaction, "id">;
+      // The deposit that was added with the entry has its amount.
+      const fd = before.fdId ? society?.fds?.[before.fdId] : undefined;
+      const sameDeposit = fd && canEditSociety && Number(fd.principal) === before.amount && after.amount !== before.amount;
       const bankWas = bankNameOf(before);
       const moved = !!bankWas && !!bankNameOf(after) && bankNameOf(after) !== bankWas;
       await saveChanges(
-        { [`transactions/${editingTransaction.id}`]: after },
+        {
+          [`transactions/${editingTransaction.id}`]: after,
+          ...(sameDeposit ? { [`societies/${societyId}/fds/${before.fdId}/principal`]: after.amount } : {}),
+        },
         {
           societyId,
           yearId,
@@ -1460,6 +1537,11 @@ export default function TransactionsPage() {
     }
   };
 
+  const deletingFdId = transactions.find((t) => t.id === deletingTransactionId)?.fdId;
+  const deletingFd = deletingFdId && canEditSociety ? society?.fds?.[deletingFdId] : undefined;
+  /** The deposit that was added with the entry being deleted; one that was closed or renewed since stays. */
+  const deletingDeposit = deletingFd && deletingFd.status !== "closed" ? { ...deletingFd, id: deletingFdId as string } : null;
+
   const handleDeleteTransaction = (transactionId: string) => {
     setDeletingTransactionId(transactionId);
     setIsDeleteConfirmOpen(true);
@@ -1476,6 +1558,7 @@ export default function TransactionsPage() {
         ? transactions.find((t) => t.id === deleting.bounceOf)
         : undefined;
       if (original) paths[`transactions/${original.id}/bounced`] = null;
+      if (deletingDeposit) paths[`societies/${societyId}/fds/${deletingDeposit.id}`] = null;
       await saveChanges(
         paths,
         {
@@ -2350,6 +2433,7 @@ export default function TransactionsPage() {
           </div>
 
           {incomeHeadField}
+          {incomeAsksDuesOf && duesOfField(duesOf, setDuesOf)}
 
           <Field
             label={membersOn ? "Paid by (members)" : "Paid by (member)"}
@@ -2936,6 +3020,7 @@ export default function TransactionsPage() {
               emptyText="Not in the list. Bad debts and other provisions are entered in Adjustments."
             />
           </Field>
+          {asksDeposit && <DepositFields value={deposit} date={expenseForm.date} onChange={setDeposit} />}
 
           {expenseForm.expenseType !== "TDS Paid" && expenseForm.expenseType !== "Contra" && (
             <TdsFields
@@ -3359,6 +3444,7 @@ export default function TransactionsPage() {
               />
             </Field>
           )}
+          {editForm.transactionType === "income" && editAsksDuesOf && duesOfField(editDuesOf, setEditDuesOf)}
 
           {editForm.transactionType === "expense" && (
             <Field
@@ -3670,6 +3756,12 @@ export default function TransactionsPage() {
             This {deleteKind} entry will be removed and will no longer count
             in the cashbook or ledger. This can&apos;t be undone.
           </p>
+          {deletingDeposit && (
+            <Alert tone="info">
+              The fixed deposit entered with it
+              {deletingDeposit.number ? `, receipt no. ${deletingDeposit.number},` : ""} is taken out of the F.D. register too.
+            </Alert>
+          )}
           <div className={footerClass}>
             <button
               type="button"

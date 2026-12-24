@@ -16,7 +16,8 @@
  * is shown here and taken off again; it never makes this year's income more.
  */
 import type { AccountsResult } from "@/lib/accounts";
-import type { MemberStatement } from "@/lib/memberDues";
+import { EARLIER_DUES, type NamedKind, TAKEN_OVER_DUES, duesName, kindsOfDues, unpaidLots } from "@/lib/duesKinds";
+import { type DemandHead, INTEREST_HEAD_ID, type MemberStatement } from "@/lib/memberDues";
 import { isDuesInOneAmount } from "@/lib/previousDues";
 
 const round2 = (n: number) => Math.round(n * 100) / 100 || 0;
@@ -85,9 +86,20 @@ export function earlierDues(statements: Iterable<MemberStatement>, wholeYear: bo
   return { opening: round2(total.opening), received: round2(total.received), writtenOff: round2(total.writtenOff), left: round2(total.left) };
 }
 
-/** The same for dues that last year's balance sheet has as one amount (previousDues.ts). */
+export interface OneAmount {
+  account: string;
+  name: string;
+  opening: number;
+  /** Still owed. */
+  left: number;
+}
+
+/** The same for dues that last year's balance sheet has as one amount, or one for each kind (previousDues.ts). */
 export function duesInOneAmount(accounts: AccountsResult): EarlierDues & {
   accounts: string[];
+  /** Each such item. */
+  items: OneAmount[];
+  /** Their names. */
   name: string;
   /** Other changes, from adjustments: + owed, − taken off. */
   adjusted: number;
@@ -101,7 +113,63 @@ export function duesInOneAmount(accounts: AccountsResult): EarlierDues & {
       .filter((p) => p.source === "entry")
       .reduce((s, p) => p.lines.reduce((x, l) => (ids.includes(l.account) ? x - l.amount : x), s), 0),
   );
-  return { accounts: ids, name: rows[0]?.info.name || "", opening, received, writtenOff: 0, left, adjusted: round2(left - opening + received) };
+  return {
+    accounts: ids,
+    items: rows.map((r) => ({ account: r.info.id, name: r.info.name, opening: r.opening, left: r.closing })),
+    name: rows.map((r) => r.info.name).join(", "),
+    opening,
+    received,
+    writtenOff: 0,
+    left,
+    adjusted: round2(left - opening + received),
+  };
+}
+
+export interface KindOfDues extends NamedKind {
+  /** Its item in the balance sheet, when it has one and no member's ledger has any of it. */
+  account?: string;
+  /** What last year's dues were for is known. */
+  named: boolean;
+  /** Owed on the first day. */
+  opening: number;
+  /** Still owed of that. */
+  left: number;
+  /** Owed on the last day. */
+  closing: number;
+}
+
+/**
+ * What members owe, kind by kind: last year's dues (items of the balance
+ * sheet and the members' own opening balances) and this year's charges, the
+ * same kind on one line.
+ */
+export function duesByKind(accounts: AccountsResult, statements: Map<string, MemberStatement>, demands: DemandHead[]): KindOfDues[] {
+  const { named, ofLot, compare } = kindsOfDues(demands);
+  const kinds = new Map<string, KindOfDues>();
+  const add = ({ key, name }: NamedKind, more: { opening?: number; left?: number; closing?: number }, account?: string) => {
+    const kind = kinds.get(key) || { key, name, account, named: key !== EARLIER_DUES && key !== TAKEN_OVER_DUES, opening: 0, left: 0, closing: 0 };
+    kinds.set(key, {
+      ...kind,
+      // The name last year's balance sheet has.
+      name: account ? name : kind.name,
+      account: kind.account === account ? account : undefined,
+      opening: round2(kind.opening + (more.opening || 0)),
+      left: round2(kind.left + (more.left || 0)),
+      closing: round2(kind.closing + (more.closing || 0)),
+    });
+  };
+  duesInOneAmount(accounts).items.forEach((i) => add({ key: named(i.name).key, name: i.name }, { opening: i.opening, left: i.left, closing: i.left }, i.account));
+  statements.forEach((s) => {
+    if (!(s.openingDue > 0)) return;
+    (s.openingParts?.length ? s.openingParts : [{ name: "", amount: s.openingDue }]).forEach((p) => add(named(p.name), { opening: p.amount }));
+  });
+  unpaidLots(statements.values(), accounts.yearOver).forEach((lots) =>
+    lots.forEach((lot) => add(ofLot(lot), { left: lot.before ? lot.amount : 0, closing: lot.amount })),
+  );
+  return Array.from(kinds.values())
+    .filter((k) => some(k.opening) || some(k.closing))
+    .sort(compare)
+    .map((k) => ({ ...k, name: k.named && k.key !== INTEREST_HEAD_ID ? duesName(k.name) : k.name }));
 }
 
 export interface ContributionFigures {

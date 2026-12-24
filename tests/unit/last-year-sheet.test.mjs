@@ -8,7 +8,7 @@ import { READY_ASSETS } from "../../src/lib/assetNames.ts";
 import { assetRegister, fixedAssets, maybeAssets, proposedRate, ratesOf, usualRateFor } from "../../src/lib/assets.ts";
 import { bankAccounts, bankOpenings } from "../../src/lib/banks.ts";
 import { buildFinalStatements } from "../../src/lib/finalStatements.ts";
-import { SECTIONS, isSurplusName, lastYearSheet, newItemProblem, rateProblem, savedSurplus, sheetTotals, sheetUpdates, surplusBalance } from "../../src/lib/lastYearSheet.ts";
+import { SECTIONS, depositsTotal, isSurplusName, lastYearSheet, newItemProblem, rateProblem, receiptsProblem, savedSurplus, sheetTotals, sheetUpdates, surplusBalance } from "../../src/lib/lastYearSheet.ts";
 import { buildYearStatements, membersCarriedForward, membersOnFirstDay } from "../../src/lib/memberDues.ts";
 import { buildTallyBooks } from "../../src/lib/tally.ts";
 import { ledgerOf } from "../../src/components/LedgerTable.tsx";
@@ -227,13 +227,13 @@ describe("what members owe, added as an item of its own", () => {
   it("is known in the sheet, and is no fixed asset", () => {
     const year = { ...YEAR, openingBalances: { ...YEAR.openingBalances, d: { account: "custom:dues", amount: 640 } } };
     const line = sheetOf(year, chart).find((l) => l.label === "Member dues");
-    assert.deepEqual([line.dues, line.group, line.itemId, line.amount], [true, "Other assets", "d", 640]);
+    assert.deepEqual([line.dues, line.group, line.itemId, line.amount], [true, "Members' dues", "d", 640]);
     assert.ok(sheetOf().every((l) => !l.dues));
   });
   it("can't be added again, and money isn't saved as a fixed asset", () => {
     const add = (kind, name) => [{ kind, name, head: "", amount: 100 }];
-    assert.match(newItemProblem(add("asset", "Members' dues"), sheetOf()), /has its own line/);
-    assert.match(newItemProblem(add("owned", "Maintenance arrears"), sheetOf()), /member by member/);
+    assert.match(newItemProblem(add("asset", "Members' dues"), sheetOf()), /has its own heading/);
+    assert.match(newItemProblem(add("owned", "Maintenance arrears"), sheetOf()), /its own heading, Members' dues/);
     assert.equal(newItemProblem(add("asset", "Water meter deposit"), sheetOf()), "");
     const { updates } = save(sheetOf(), {}, [...add("asset", "Water meter deposit"), ...add("asset", "Water meter")]);
     const made = Object.values(updates).filter((v) => v?.name).map((v) => [v.name, !!v.fixed]);
@@ -255,6 +255,7 @@ describe("a field added under a heading", () => {
     item("asset", "Office cupboard", 190),
     item("owned", "Stamps in hand", 200),
     item("current", "Insurance claim due", 210),
+    item("dues", "Shed", 220),
   ];
   const { updates, changed } = save(sheetOf(), {}, added);
   const { year, chart } = apply(YEAR, CHART, updates);
@@ -263,8 +264,8 @@ describe("a field added under a heading", () => {
   );
 
   it("can be added under every heading of the form", () => {
-    const kinds = Object.values(SECTIONS).flat().flatMap((s) => (s.add ? [s.add.kind] : []));
-    assert.deepEqual(kinds.filter((k) => k !== "bank").sort(), [...new Set(added.map((a) => a.kind))].sort());
+    const kinds = Object.values(SECTIONS).flat().flatMap((s) => (s.adds || []).map((a) => a.kind));
+    assert.deepEqual(kinds.filter((k) => k !== "bank" && k !== "receipt").sort(), [...new Set(added.map((a) => a.kind))].sort());
     assert.ok(sheetOf().every((l) => Object.values(SECTIONS).flat().some((s) => s.groups.includes(l.group))), "every line has its heading");
     assert.equal(changed.length, added.length);
   });
@@ -282,6 +283,7 @@ describe("a field added under a heading", () => {
     has("Fixed assets", "Office cupboard", 190);
     has("Other assets", "Stamps in hand", 200);
     has("Current assets", "Insurance claim due", 210);
+    has("Members' dues", "Shed dues", 220);
   });
 
   it("is printed under it too, and the sides agree", () => {
@@ -324,15 +326,15 @@ describe("a field added under a heading", () => {
     assert.match(problem("reserve", "Entrance fees"), /already in the list/);
     assert.match(problem("reserve", "Reserve Fund"), /already in the list/);
     assert.match(problem("unpaid", "Provision for painting"), /already in the list/);
-    assert.match(problem("current", "Members' dues"), /has its own line/);
+    assert.match(problem("current", "Members' dues"), /has its own heading/);
     assert.equal(problem("unpaid", "Provision for the lift"), "");
     assert.match(newItemProblem([item("unpaid", "", 5)], lines), /or write its name/);
     assert.match(problem("unpaid", "Fixed deposit"), /Write a fuller name/, "its payment goes by the name, and that head is for deposits");
   });
 
   it("is offered in the words of the heading", () => {
-    const { title, add } = SECTIONS.liabilities.at(-1);
-    assert.equal(add.label, `Add ${title}`);
+    const { title, adds } = SECTIONS.liabilities.at(-1);
+    assert.equal(adds[0].label, `Add ${title}`);
   });
 
   it("isn't offered for depreciation when it is money", () => {
@@ -502,5 +504,71 @@ describe("the cash and bank ledgers", () => {
     assert.equal(ledgerOf(accounts, "bank:b1", CHART).money, true);
     assert.equal(ledgerOf(accounts, "members", CHART).money, false);
     assert.equal(ledgerOf(accounts, "shareCapital", CHART).money, false);
+  });
+});
+
+describe("members' dues, one amount for each kind", () => {
+  const add = (name, amount) => ({ kind: "dues", name, head: "", amount });
+  it("are saved as items of their own, and printed as lines under one heading", () => {
+    const { updates, changed } = save(sheetOf(), {}, [add("Maintenance", 640), add("Repair fund arrears", 260)]);
+    assert.deepEqual(changed.map((c) => [c.name, c.after]), [["Maintenance dues", 640], ["Repair fund arrears", 260]]);
+    const { year, chart } = apply(YEAR, CHART, updates);
+    const lines = sheetOf(year, chart).filter((l) => l.dues);
+    assert.deepEqual(lines.map((l) => [l.label, l.group, l.amount]), [["Maintenance dues", "Members' dues", 640], ["Repair fund arrears", "Members' dues", 260]]);
+    const { bs, accounts } = booksOf(year, chart);
+    const at = bs.right.rows.findIndex((r) => r.label === "Members' dues" && r.heading);
+    // 400 is one member's own opening balance: it wasn't said what that is for.
+    assert.deepEqual(bs.right.rows.slice(at, at + 4).map((r) => [r.label, r.previous ?? null]), [
+      ["Members' dues", null], ["Earlier years", 400], ["Maintenance dues", 640], ["Repair fund arrears", 260],
+    ]);
+    assert.equal(bs.right.previousTotal, bs.left.previousTotal);
+    assert.deepEqual(fixedAssets(chart, accounts).map((a) => a.name), ["Motor pump"], "no fixed assets");
+  });
+  it("can't be entered twice, whatever words are around the name", () => {
+    const { updates } = save(sheetOf(), {}, [add("Maintenance", 640)]);
+    const { year, chart } = apply(YEAR, CHART, updates);
+    assert.match(newItemProblem([add("Maintenance charges", 5)], sheetOf(year, chart)), /already in the list/);
+    assert.match(newItemProblem([add("Lift", 5), add("Dues for the lift", 5)], sheetOf()), /already in the list/);
+    assert.equal(newItemProblem([add("Building repair fund", 5), add("Building repair fund, extra", 5)], sheetOf()), "");
+    assert.match(newItemProblem([add("", 5)], sheetOf()), /name/i);
+  });
+});
+
+describe("fixed deposits by their receipts", () => {
+  const LAST = at(31, 3, 2020);
+  const receipt = (number, amount, more = {}) => ({ number, bank: "", start: "14/08/2019", maturity: "14/08/2020", amount, ...more });
+  const held = [{ id: "f1", bank: "First Bank", number: "R-1", principal: 6100, rate: 0, startDate: at(2, 5, 2019), maturityDate: at(2, 5, 2020), payout: "cumulative", status: "active" }];
+
+  it("go into the F.D. register, and their total into the investments", () => {
+    const lines = sheetOf();
+    const investments = lines.find((l) => l.account === "investments");
+    const deposits = [receipt("R-2", 7400), receipt(" ", 5300, { bank: "Second Bank " }), { number: "", bank: "", start: "", maturity: "", amount: 0 }];
+    const typed = typedAs(lines, { [investments.id]: { amount: depositsTotal({ typed: 0, auto: true, held: 0, added: 12700 }) } });
+    let n = 0;
+    const { updates, changed } = sheetUpdates({ societyId: "s", yearId: "y", lines, typed, deposits, newKey: () => `k${++n}`, now: 1 });
+    const made = Object.entries(updates).filter(([path]) => path.startsWith("societies/s/fds/")).map(([, v]) => v);
+    assert.deepEqual(made, [
+      { bank: "", number: "R-2", principal: 7400, rate: 0, startDate: at(14, 8, 2019), maturityDate: at(14, 8, 2020), payout: "cumulative", fundId: null, note: "", status: "active", closedOn: null },
+      { bank: "Second Bank", number: "", principal: 5300, rate: 0, startDate: at(14, 8, 2019), maturityDate: at(14, 8, 2020), payout: "cumulative", fundId: null, note: "", status: "active", closedOn: null },
+    ]);
+    assert.deepEqual(Object.values(updates).filter((v) => v?.account).map((v) => [v.account, v.amount]), [["investments", 12700]]);
+    assert.ok(changed.some((c) => c.name === "F.D. receipt R-2"));
+  });
+  it("follow the total that was typed until they come to more", () => {
+    assert.equal(depositsTotal({ typed: 0, auto: true, held: 6100, added: 7400 }), 13500);
+    assert.equal(depositsTotal({ typed: 20000, auto: false, held: 6100, added: 7400 }), 20000);
+    assert.equal(depositsTotal({ typed: 9000, auto: false, held: 6100, added: 7400 }), 13500);
+    assert.equal(depositsTotal({ typed: 9000, auto: false, held: 6100, added: 0 }), 9000, "nothing was added here: what was typed stays");
+  });
+  it("say what is missing, in words", () => {
+    const problem = (...list) => receiptsProblem(list, held, LAST);
+    assert.equal(problem(receipt("R-2", 7400), receipt("R-3", 5300)), "");
+    assert.match(problem(receipt("", 7400)), /its number, or the bank/);
+    assert.match(problem(receipt("R-2", 0)), /Receipt no\. R-2: enter its amount/);
+    assert.match(problem(receipt("R-2", 7400, { maturity: "" })), /both dates/);
+    assert.match(problem(receipt("R-2", 7400, { maturity: "14/08/2019" })), /after the first/);
+    assert.match(problem(receipt("r-1", 7400)), /already in the F\.D\. register/);
+    assert.match(problem(receipt("R-2", 7400), receipt("R-2", 5300)), /already in the F\.D\. register/);
+    assert.match(problem(receipt("R-2", 7400, { start: "01/04/2020", maturity: "01/04/2021" })), /begins after 31\/03\/2020.*“Add expense”/);
   });
 });

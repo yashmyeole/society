@@ -1,12 +1,16 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { Fragment, useMemo, useState } from "react";
 import { AssetNameInput } from "@/components/AssetNameInput";
+import { DatePicker } from "@/components/DatePicker";
 import { Icon } from "@/components/Icon";
 import { Modal } from "@/components/Modal";
+import { ReadyNameInput } from "@/components/ReadyNameInput";
 import { Alert } from "@/components/ui";
+import { type FixedDeposit, MEMBERS_DUES_GROUP, depositLabel, depositsInBooks, fdsHeldOn } from "@/lib/accounts";
 import { type FixedAsset, proposedRate } from "@/lib/assets";
 import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
+import { duesChoices } from "@/lib/duesKinds";
 import { formatMoney } from "@/lib/format";
 import {
   type NewItem,
@@ -17,12 +21,15 @@ import {
   type SheetSide,
   type Surplus,
   type TypedLine,
+  depositsTotal,
   newItemProblem,
   rateProblem,
+  receiptsProblem,
   sheetTotals,
   sheetUpdates,
   surplusBalance,
 } from "@/lib/lastYearSheet";
+import type { NewDeposit } from "@/lib/newDeposit";
 
 const SIDES: Array<{ id: SheetSide; title: string }> = [
   { id: "liabilities", title: "Liabilities" },
@@ -32,6 +39,11 @@ const SIDES: Array<{ id: SheetSide; title: string }> = [
 /** `rate`: depreciation in % a year, for fixed assets. */
 type Row = { amount: string; head: string; rate: string };
 type Added = Row & { side: SheetSide; kind: NewItemKind; name: string; /** The rate was typed, not proposed. */ ownRate?: boolean };
+
+/** A fixed deposit's receipt, as it is typed. */
+type Receipt = Omit<NewDeposit, "amount"> & { amount: string };
+const BLANK_RECEIPT: Receipt = { number: "", bank: "", start: "", maturity: "", amount: "" };
+const sumOf = (list: Array<{ amount: string | number }>) => list.reduce((s, r) => s + (Number(r.amount) || 0), 0);
 
 /** An unpaid amount that isn't for one of the expense heads: its name is typed. */
 const OWN_NAME = "own";
@@ -67,8 +79,12 @@ export function LastYearSheetDialog({
   heads,
   assets,
   start,
+  fds,
+  lastDay,
+  duesNames,
   onMembers,
   onAddBank,
+  canAddReceipts,
   onClose,
   onSaved,
 }: {
@@ -81,16 +97,23 @@ export function LastYearSheetDialog({
   /** The Income & Expenditure A/c as saved now. */
   surplus: Surplus;
   /** From the members' own opening balances. */
-  members: { dues: number; advances: number };
+  members: { dues: number; advances: number; /** What the dues are for, when the list says so. */ kinds: string };
   /** Opens the list those come from, on top of this form. */
   onMembers?: () => void;
   /** Opens the form for another bank account, on top of this one. */
   onAddBank?: () => void;
+  /** May add to the society's F.D. register. */
+  canAddReceipts: boolean;
   /** Income and expense heads an outstanding or prepaid amount can be for. */
   heads: { expenditure: string[]; income: string[] };
   /** The fixed assets with their depreciation, and the year they are for: a new one gets a rate like theirs. */
   assets: FixedAsset[];
   start: number;
+  /** The F.D. register, and the last day of the year the balance sheet is of. */
+  fds: FixedDeposit[];
+  lastDay: number;
+  /** Kinds of members' dues to choose from. */
+  duesNames: string[];
   onClose: () => void;
   onSaved: () => void;
 }) {
@@ -110,19 +133,45 @@ export function LastYearSheetDialog({
     };
   });
   const [added, setAdded] = useState<Added[]>([]);
+  // Fixed deposits: those the register has for that day, and receipts typed here.
+  const depositLines = lines.filter((l) => l.account === "investments");
+  const depositLine = depositLines.length === 1 ? depositLines[0] : undefined;
+  const held = (
+    depositsInBooks(fds, lastDay, depositLine?.amount || 0)?.items ||
+    fdsHeldOn(fds, lastDay).map((fd) => ({ fd, amount: Number(fd.principal) || 0 }))
+  ).map(({ fd, amount }) => ({ id: fd.id, label: depositLabel(fd), amount }));
+  const heldTotal = sumOf(held);
+  const [receipts, setReceipts] = useState<Receipt[]>([]);
+  /** Their total is what the receipts come to, until another is typed. */
+  const [autoTotal, setAutoTotal] = useState(() => (depositLine?.amount ? Math.abs(depositLine.amount - heldTotal) < 1 : !heldTotal));
   const [touched, setTouched] = useState(moved.length > 0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
   /** What the form holds for a line; a bank account added meanwhile shows what is saved for it. */
-  const rowOf = (l: SheetLine): Row => rows[l.id] || savedRow(l);
+  const typedRow = (l: SheetLine): Row => rows[l.id] || savedRow(l);
+  const depositsAmount = (l: SheetLine, given = receipts) =>
+    depositsTotal({ typed: Number(typedRow(l).amount) || 0, auto: autoTotal, held: heldTotal, added: sumOf(given) });
+  const rowOf = (l: SheetLine): Row =>
+    l === depositLine && receipts.length ? { ...typedRow(l), amount: amountText(depositsAmount(l)) } : typedRow(l);
   const change = (line: SheetLine, value: Partial<Row>) => {
     setTouched(true);
+    if (line === depositLine && value.amount !== undefined) setAutoTotal(!value.amount.trim());
     setRows((all) => ({ ...all, [line.id]: { ...rowOf(line), ...all[line.id], ...value } }));
   };
   const changeAdded = (index: number, value: Partial<Added>) => {
     setTouched(true);
     setAdded((all) => all.map((a, i) => (i === index ? { ...a, ...value } : a)));
+  };
+
+  const changeReceipts = (list: Receipt[]) => {
+    setTouched(true);
+    // Without receipts the line is typed again: it keeps what it stood at.
+    if (!list.length && depositLine) {
+      const row = { ...typedRow(depositLine), amount: amountText(depositsAmount(depositLine, [])) };
+      setRows((all) => ({ ...all, [depositLine.id]: row }));
+    }
+    setReceipts(list);
   };
 
   const changeFund = (value: Partial<typeof fund>) => {
@@ -138,17 +187,13 @@ export function LastYearSheetDialog({
   );
   const balance = surplusBalance(typedFund);
 
-  const totals = useMemo(
-    () =>
-      sheetTotals(
-        [
-          ...lines.map((l) => ({ side: l.side, amount: Number(rows[l.id]?.amount ?? l.amount) || 0 })),
-          ...added.map((a) => ({ side: a.side, amount: Number(a.amount) || 0 })),
-        ],
-        members,
-        balance,
-      ),
-    [lines, rows, added, members, balance],
+  const totals = sheetTotals(
+    [
+      ...lines.map((l) => ({ side: l.side, amount: Number(rowOf(l).amount) || 0 })),
+      ...added.map((a) => ({ side: a.side, amount: Number(a.amount) || 0 })),
+    ],
+    members,
+    balance,
   );
 
   const close = () => {
@@ -174,7 +219,8 @@ export function LastYearSheetDialog({
         return [l.id, { amount: Number(r.amount) || 0, head: r.head, ...(l.rate === undefined ? {} : { rate: Number(r.rate) || 0 }) }];
       }),
     );
-    const problem = newItemProblem(items, lines) || rateProblem(lines, typed, items);
+    const deposits: NewDeposit[] = receipts.map((r) => ({ ...r, amount: Number(r.amount) || 0 }));
+    const problem = newItemProblem(items, lines) || rateProblem(lines, typed, items) || receiptsProblem(deposits, fds, lastDay);
     if (problem) {
       setError(problem);
       return;
@@ -186,6 +232,7 @@ export function LastYearSheetDialog({
       lines: allLines,
       typed,
       added: items,
+      deposits,
       surplus: { saved: surplus, typed: typedFund },
       newKey,
     });
@@ -336,7 +383,7 @@ export function LastYearSheetDialog({
             htmlFor={`sheet-${line.id}`}
             className={`min-w-0 text-sm text-slate-700 ${line.rate === undefined ? "flex-1" : "w-full sm:w-auto sm:flex-1"}`}
           >
-            {line.account === "shareCapital" ? "Issued and paid up" : line.label}
+            {line.account === "shareCapital" ? "Issued and paid up" : line === depositLine ? "Fixed deposits, total" : line.label}
             {line.note && <span className="block text-xs text-slate-500">{line.note}</span>}
           </label>
           {line.rate !== undefined && rateInput(`sheet-rate-${line.id}`, row.rate, (rate) => change(line, { rate }), line.label)}
@@ -371,6 +418,28 @@ export function LastYearSheetDialog({
         <Icon name="trash" />
       </button>
     );
+    if (a.kind === "dues") {
+      return (
+        <div key={i} className="flex items-start gap-2">
+          <div className="min-w-0 flex-1">
+            <ReadyNameInput
+              value={a.name}
+              ready={duesChoices(duesNames, a.name, [
+                ...lines.filter((l) => l.dues).map((l) => l.label),
+                ...added.filter((o) => o.kind === "dues" && o !== a).map((o) => o.name),
+              ])}
+              label="What the dues are for"
+              choose="Dues for what?"
+              placeholder="Their name, as printed"
+              autoFocus
+              onChange={(name) => changeAdded(i, { name })}
+            />
+          </div>
+          {takeOut}
+          {amountInput(`sheet-added-amount-${i}`, a.amount, (amount) => changeAdded(i, { amount }), "Amount")}
+        </div>
+      );
+    }
     if (a.kind === "asset") {
       return (
         <div key={i} className="space-y-2 rounded-lg border border-slate-200 p-2">
@@ -413,13 +482,96 @@ export function LastYearSheetDialog({
     );
   };
 
-  const section = (id: SheetSide, { title, groups, add }: SheetSection) => {
+  /** Fixed deposits: the receipts known for that day, those typed here, and what the total leaves out. */
+  const receiptRows = () => {
+    const listed = heldTotal + sumOf(receipts);
+    const total = depositLines.reduce((sum, l) => sum + (Number(rowOf(l).amount) || 0), 0);
+    const changeReceipt = (index: number, value: Partial<Receipt>) =>
+      changeReceipts(receipts.map((r, i) => (i === index ? { ...r, ...value } : r)));
+    return (
+      <div className="space-y-2">
+        {held.map((h) => (
+          <div key={h.id} className="flex items-center gap-2 rounded-lg bg-slate-50 px-3 py-2 text-sm">
+            <span className="min-w-0 flex-1 text-slate-700">{h.label}</span>
+            <span className="num shrink-0 font-semibold text-slate-900">{formatMoney(h.amount)}</span>
+          </div>
+        ))}
+        {receipts.map((r, i) => (
+          <div key={i} className="space-y-2 rounded-lg border border-slate-200 p-2">
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                className="input"
+                aria-label="Receipt no."
+                placeholder="Receipt no."
+                value={r.number}
+                maxLength={40}
+                autoFocus
+                onChange={(e) => changeReceipt(i, { number: e.target.value })}
+              />
+              <input
+                className="input"
+                aria-label="Bank"
+                placeholder="Bank (if you like)"
+                value={r.bank}
+                maxLength={80}
+                onChange={(e) => changeReceipt(i, { bank: e.target.value })}
+              />
+              <div>
+                <span className="mb-1 block text-xs text-slate-500">From</span>
+                <DatePicker value={r.start} onChange={(start) => changeReceipt(i, { start })} />
+              </div>
+              <div>
+                <span className="mb-1 block text-xs text-slate-500">To</span>
+                <DatePicker value={r.maturity} onChange={(maturity) => changeReceipt(i, { maturity })} />
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                className="btn btn-danger-ghost btn-icon btn-sm shrink-0"
+                aria-label={`Take out ${r.number ? `receipt ${r.number}` : "this receipt"}`}
+                onClick={() => changeReceipts(receipts.filter((_, at) => at !== i))}
+              >
+                <Icon name="trash" />
+              </button>
+              <span className="flex-1" />
+              {amountInput(`sheet-receipt-${i}`, r.amount, (amount) => changeReceipt(i, { amount }), "Amount of the receipt", "Amount")}
+            </div>
+          </div>
+        ))}
+        {total - listed > 0.99 ? (
+          <p className="text-xs text-slate-500">
+            {listed > 0 ? `${formatMoney(total - listed)} of the total isn't listed by receipt.` : "The total isn't listed by receipt yet."}{" "}
+            {canAddReceipts && "Add each receipt: its number and dates are then printed in the balance sheet. Leave the total as it is."}
+          </p>
+        ) : (
+          listed - total > 0.99 && (
+            <p className="text-xs text-slate-500">
+              The receipts in the F.D. register come to {formatMoney(listed)}.{" "}
+              {depositLine && (
+                <button type="button" className="link" onClick={() => change(depositLine, { amount: amountText(listed) })}>
+                  Use this total
+                </button>
+              )}
+            </p>
+          )
+        )}
+      </div>
+    );
+  };
+
+  const section = (id: SheetSide, { title, groups, adds = [] }: SheetSection) => {
     const own = lines.filter((l) => l.side === id && groups.includes(l.group));
-    const adds = add?.kind === "bank" ? onAddBank : add && (() => {
-      setError("");
-      setAdded((all) => [...all, { side: id, kind: add.kind as NewItemKind, name: "", head: "", amount: "", rate: "" }]);
-    });
-    if (!own.length && !add) return null;
+    const press = (kind: (typeof adds)[number]["kind"]) => {
+      if (kind === "bank") return onAddBank;
+      if (kind === "receipt") return canAddReceipts ? () => changeReceipts([...receipts, BLANK_RECEIPT]) : undefined;
+      return () => {
+        setError("");
+        setAdded((all) => [...all, { side: id, kind, name: "", head: "", amount: "", rate: "" }]);
+      };
+    };
+    if (!own.length && !adds.length) return null;
+    const dues = groups.includes(MEMBERS_DUES_GROUP);
     return (
       <div key={title} className="space-y-2 pt-2">
         <p className={groupTitle}>{title}</p>
@@ -429,15 +581,32 @@ export function LastYearSheetDialog({
             with; put the one your auditor uses.
           </p>
         )}
-        {own.map(lineRow)}
-        {added.map((a, i) => a.kind === add?.kind && addedRow(a, i))}
-        {adds && (
-          <button type="button" className="btn btn-secondary btn-sm" onClick={adds}>
-            <Icon name="plus" /> {add?.label}
-          </button>
+        {dues && (
+          <p className="text-xs text-slate-500">
+            Enter each kind of dues once: here as one amount, or member by member in the list, not in both.
+          </p>
         )}
+        {own.map((l) => (
+          <Fragment key={l.id}>
+            {lineRow(l)}
+            {l === depositLines.at(-1) && receiptRows()}
+          </Fragment>
+        ))}
+        {added.map((a, i) => adds.some((add) => add.kind === a.kind) && addedRow(a, i))}
+        {dues && membersLine("From the members' list", members.kinds || "what each member owed", members.dues)}
+        <div className="flex flex-wrap gap-2">
+          {adds.map((add) => {
+            const onClick = press(add.kind);
+            return (
+              onClick && (
+                <button key={add.kind} type="button" className="btn btn-secondary btn-sm" onClick={onClick}>
+                  <Icon name="plus" /> {add.label}
+                </button>
+              )
+            );
+          })}
+        </div>
         {groups.includes("Current liabilities") && membersLine("Advance A/c", "paid ahead by members, from their list", members.advances)}
-        {groups.includes("Current assets") && membersLine("Members' dues", "from the list of members' dues", members.dues)}
       </div>
     );
   };

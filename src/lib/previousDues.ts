@@ -10,14 +10,14 @@
  * Last year's balance sheet can have them in two ways:
  *   - member by member (memberDues/{id}/openingDue): whatever a member pays
  *     clears the oldest dues first, in the member's own ledger;
- *   - as one amount, an item of the society's own ("Member dues"), when
- *     nobody knows any more who owed what. Money received for it is entered
- *     under PREVIOUS_DUES_HEAD and goes against that item.
+ *   - as one amount, an item of the society's own ("Member dues", or one for
+ *     each kind: "Maintenance dues"), when nobody knows any more who owed
+ *     what. Money received for it is entered under PREVIOUS_DUES_HEAD and goes
+ *     against that item; with several, the entry says which (duesOf).
  * Money under that head which last year's balance sheet has no dues for was
  * never anybody's income: it is income of the year it is received in.
  */
-import { type AccountInfo, type ChartConfig, type PostingLine, accountInfo, headAccount } from "@/lib/accounts";
-import { neverWearsOut } from "@/lib/assetNames";
+import { type AccountInfo, type ChartConfig, MEMBERS_DUES_GROUP, type PostingLine, accountInfo, headAccount } from "@/lib/accounts";
 import { type DuesTransaction, type MemberStatement, isIncomeFromMember } from "@/lib/memberDues";
 import { PREVIOUS_DUES_HEAD } from "@/lib/transactionHeads";
 
@@ -26,8 +26,8 @@ const round2 = (n: number) => Math.round(n * 100) / 100 || 0;
 const INCOME = `inc:${PREVIOUS_DUES_HEAD}`;
 
 /** An item of the society's own that says what members owe, as one amount. */
-export const isDuesInOneAmount = (info: Pick<AccountInfo, "id" | "name" | "type">): boolean =>
-  info.id.startsWith("custom:") && info.type === "asset" && neverWearsOut(info.name) === "members";
+export const isDuesInOneAmount = (info: Pick<AccountInfo, "id" | "group">): boolean =>
+  info.id.startsWith("custom:") && info.group === MEMBERS_DUES_GROUP;
 
 interface Lump {
   account: string;
@@ -71,7 +71,7 @@ export function previousDuesReceived<T extends DuesTransaction>({
       (s, j) => (j.lines || []).reduce((x, l) => (l.account === account ? x + (Number(l.debit) || 0) - (Number(l.credit) || 0) : x), s),
       0,
     );
-  const lumps: Lump[] = Array.from(opening)
+  const all: Lump[] = Array.from(opening)
     .filter(([account, amount]) => amount > 0 && isDuesInOneAmount(accountInfo(account, chart)))
     .map(([account, amount]) => ({ account, left: Math.max(round2(amount + adjusted(account)), 0), received: 0 }));
   const members = Array.from(statements.values());
@@ -83,6 +83,10 @@ export function previousDuesReceived<T extends DuesTransaction>({
     .sort((a, b) => a.date - b.date)
     .forEach((t) => {
       let rest = round2(Number(t.amount) || 0);
+      const chosen = all.filter((l) => l.account === t.duesOf);
+      // The amount it was for may be in the members' list since: then it isn't for the other kinds.
+      const listed = !!t.duesOf && !chosen.length && byMember;
+      const lumps = chosen.length ? chosen : listed ? [] : all;
       const lines: PostingLine[] = [];
       const take = (account: string, most: number) => {
         const amount = round2(Math.min(rest, most));
@@ -121,6 +125,7 @@ export function previousDuesHint({
   memberOwed,
   oneAmount,
   byMember,
+  choose,
 }: {
   /** What the chosen member owed on the first day; null: no member chosen. */
   memberOwed: number | null;
@@ -128,8 +133,11 @@ export function previousDuesHint({
   oneAmount: { name: string; left: number } | null;
   /** Last year's dues are listed member by member. */
   byMember: boolean;
+  /** There are several such items, and none is chosen yet. */
+  choose?: boolean;
 }, money: (n: number) => string): string {
   if (memberOwed && memberOwed > 0) return `This member owed ${money(memberOwed)} from last year. The money goes to their own account.`;
+  if (choose) return "Choose which dues of last year the money is for.";
   if (oneAmount) {
     return oneAmount.left > 0.004
       ? `${money(oneAmount.left)} of last year's “${oneAmount.name}” is still to come. This money goes against it.`

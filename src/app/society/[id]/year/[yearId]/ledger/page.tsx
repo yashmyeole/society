@@ -636,13 +636,15 @@ export default function LedgerPage() {
     // the balance itself is unchanged.
     const openingInterest =
       current?.openingDue === openingDue ? (current?.openingInterest ?? null) : null;
+    // What it was for, kind by kind, was said of the old amount.
+    const openingParts = current?.openingDue === openingDue ? (current?.openingParts ?? null) : null;
     setSaving(true);
     try {
       // Only these two fields change: other fields of the record (e.g. an
       // old per-member maintenance rate the legacy setting uses) stay.
       const base = `financialYears/${yearId}/memberDues/${selectedMember.id}`;
       await saveChanges(
-        { [`${base}/openingDue`]: openingDue, [`${base}/openingInterest`]: openingInterest },
+        { [`${base}/openingDue`]: openingDue, [`${base}/openingInterest`]: openingInterest, [`${base}/openingParts`]: openingParts },
         {
           societyId,
           yearId,
@@ -666,6 +668,7 @@ export default function LedgerPage() {
                   ...(prev.memberDues?.[selectedMember.id] || {}),
                   openingDue,
                   openingInterest,
+                  openingParts,
                 },
               },
             }
@@ -783,7 +786,7 @@ export default function LedgerPage() {
       interest: normaliseInterest(previousYear.interest),
     });
 
-    const { dues, count, arrears, advance, interest: interestCarried } = membersCarriedForward(members, yearLabel, prevStatements);
+    const { dues, count, arrears, advance, interest: interestCarried } = membersCarriedForward(members, yearLabel, prevStatements, prevDemands);
 
     if (count === 0) {
       alert("No members to update.");
@@ -800,10 +803,11 @@ export default function LedgerPage() {
 
     setSaving(true);
     try {
-      const paths: Record<string, number | null> = {};
+      const paths: Record<string, unknown> = {};
       Object.entries(dues).forEach(([memberId, d]) => {
         paths[`financialYears/${yearId}/memberDues/${memberId}/openingDue`] = d.openingDue;
         paths[`financialYears/${yearId}/memberDues/${memberId}/openingInterest`] = d.openingInterest;
+        paths[`financialYears/${yearId}/memberDues/${memberId}/openingParts`] = d.openingParts || null;
       });
       await saveChanges(paths, {
         societyId,
@@ -816,7 +820,7 @@ export default function LedgerPage() {
         if (!prev) return prev;
         const nextDues = { ...(prev.memberDues || {}) };
         Object.entries(dues).forEach(([memberId, d]) => {
-          nextDues[memberId] = { ...(nextDues[memberId] || {}), ...d };
+          nextDues[memberId] = { ...(nextDues[memberId] || {}), openingParts: null, ...d };
         });
         return { ...prev, memberDues: nextDues };
       });

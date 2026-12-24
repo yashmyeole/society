@@ -9,7 +9,10 @@
  *
  *   Cash in hand        financialYears/{id}/cashOpeningBalance
  *   Bank accounts       financialYears/{id}/bankOpeningBalance, bankOpenings (banks.ts)
- *   Members             each member's own opening balance (memberDues.ts): only shown here
+ *   Members             each member's own opening balance (memberDues.ts): only shown here,
+ *                       or one amount for each kind of dues, items of the society's own
+ *   Fixed deposits      their total among the openingBalances; each receipt in the
+ *                       F.D. register, societies/{id}/fds, for its number and dates
  *   Everything else     financialYears/{id}/openingBalances
  *   Income & Expenditure A/c: typed in its two printed lines (SURPLUS_ITEMS,
  *   among the openingBalances); left empty, it is what makes the two sides equal
@@ -17,11 +20,14 @@
 import {
   ACCRUAL_ACCOUNTS,
   type ChartConfig,
+  type FixedDeposit,
   type FundDef,
+  MEMBERS_DUES_GROUP,
   OTHER_UNPAID,
   type OpeningBalanceItem,
   accountChoices,
   accountInfo,
+  fdsHeldOn,
   headAccount,
   isDebitNature,
   reserveAccount,
@@ -30,6 +36,9 @@ import { neverWearsOut } from "@/lib/assetNames";
 import type { RatesOfYear } from "@/lib/assets";
 import { BAD_DEBTS_FUND } from "@/lib/badDebts";
 import { type BankAccount, bankLedger, bankOpeningPath } from "@/lib/banks";
+import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
+import { duesKind, duesName } from "@/lib/duesKinds";
+import { type NewDeposit, isBlankDeposit, newDepositProblem, newDepositRecord } from "@/lib/newDeposit";
 import { isDuesInOneAmount } from "@/lib/previousDues";
 import { expenseTypeOptions } from "@/lib/transactionHeads";
 
@@ -58,7 +67,7 @@ export interface SheetLine {
   named?: boolean;
   /** An item the society added for its Income & Expenditure A/c, before that could be typed. */
   surplus?: boolean;
-  /** What members owe, added as one item: the members' list is the place for it. */
+  /** What members owed, as one amount: the members' list can take its place. */
   dues?: boolean;
   /** Fixed assets: depreciation in % a year (0: none). */
   rate?: number;
@@ -75,40 +84,41 @@ export const PROVISIONS: Array<{ label: string; head: string }> = [
 /** The society's own name for the Income & Expenditure A/c, "Incom and …" too. */
 export const isSurplusName = (name: string) => /^\s*income?\s*(&|and|\/)?\s*exp/i.test(name);
 
-/** What can be added under a heading; `bank` is added with its own form (BankAccountDialog). */
-export type NewItemKind = "capital" | "reserve" | "fund" | "owed" | "unpaid" | "investment" | "deposit" | "asset" | "owned" | "current";
+/** What can be added under a heading; `bank` is added with its own form (BankAccountDialog), `receipt` is a fixed deposit (NewDeposit). */
+export type NewItemKind = "capital" | "reserve" | "fund" | "owed" | "unpaid" | "investment" | "deposit" | "asset" | "owned" | "dues" | "current";
 
 /** A heading of the printed balance sheet, with what stands under it (accounts.ts: AccountInfo.group). */
 export interface SheetSection {
   title: string;
   groups: string[];
-  add?: { kind: NewItemKind | "bank"; label: string };
+  adds?: Array<{ kind: NewItemKind | "bank" | "receipt"; label: string }>;
 }
 
 /** In the printed order. */
 export const SECTIONS: Record<SheetSide, SheetSection[]> = {
   liabilities: [
-    { title: "Share capital", groups: ["Capital"], add: { kind: "capital", label: "Add to share capital" } },
-    { title: "Reserve fund", groups: ["Reserve fund"], add: { kind: "reserve", label: "Add to reserve fund" } },
-    { title: "Other funds", groups: ["Funds"], add: { kind: "fund", label: "Add a fund" } },
+    { title: "Share capital", groups: ["Capital"], adds: [{ kind: "capital", label: "Add to share capital" }] },
+    { title: "Reserve fund", groups: ["Reserve fund"], adds: [{ kind: "reserve", label: "Add to reserve fund" }] },
+    { title: "Other funds", groups: ["Funds"], adds: [{ kind: "fund", label: "Add a fund" }] },
     {
       title: "Deposits & other liabilities",
       groups: ["Other liabilities", "Deposits received"],
-      add: { kind: "owed", label: "Add a deposit or liability" },
+      adds: [{ kind: "owed", label: "Add a deposit or liability" }],
     },
     {
       title: "Outstanding liabilities & provision",
       groups: ["Current liabilities"],
-      add: { kind: "unpaid", label: "Add Outstanding liabilities & provision" },
+      adds: [{ kind: "unpaid", label: "Add Outstanding liabilities & provision" }],
     },
   ],
   assets: [
-    { title: "Cash & bank balance", groups: ["Cash and bank"], add: { kind: "bank", label: "Add a bank account" } },
-    { title: "Investments", groups: ["Investments"], add: { kind: "investment", label: "Add an investment" } },
-    { title: "Deposits & advances", groups: ["Deposits and advances"], add: { kind: "deposit", label: "Add a deposit or advance" } },
-    { title: "Fixed assets", groups: ["Fixed assets"], add: { kind: "asset", label: "Add a fixed asset" } },
-    { title: "Other assets", groups: ["Other assets"], add: { kind: "owned", label: "Add another asset" } },
-    { title: "Current assets", groups: ["Current assets"], add: { kind: "current", label: "Add a current asset" } },
+    { title: "Cash & bank balance", groups: ["Cash and bank"], adds: [{ kind: "bank", label: "Add a bank account" }] },
+    { title: "Investments", groups: ["Investments"], adds: [{ kind: "receipt", label: "Add an F.D. receipt" }, { kind: "investment", label: "Add another investment" }] },
+    { title: "Deposits & advances", groups: ["Deposits and advances"], adds: [{ kind: "deposit", label: "Add a deposit or advance" }] },
+    { title: "Fixed assets", groups: ["Fixed assets"], adds: [{ kind: "asset", label: "Add a fixed asset" }] },
+    { title: "Other assets", groups: ["Other assets"], adds: [{ kind: "owned", label: "Add another asset" }] },
+    { title: "Members' dues", groups: [MEMBERS_DUES_GROUP], adds: [{ kind: "dues", label: "Add members' dues" }] },
+    { title: "Current assets", groups: ["Current assets"], adds: [{ kind: "current", label: "Add a current asset" }] },
     { title: "Suspense", groups: ["Suspense"] },
   ],
 };
@@ -124,9 +134,10 @@ const OWN_GROUP: Partial<Record<NewItemKind, string>> = {
   unpaid: "Current liabilities",
   investment: "Investments",
   deposit: "Deposits and advances",
+  dues: MEMBERS_DUES_GROUP,
   current: "Current assets",
 };
-const OWNED: NewItemKind[] = ["investment", "deposit", "asset", "owned", "current"];
+const OWNED: NewItemKind[] = ["investment", "deposit", "asset", "owned", "dues", "current"];
 
 const isAccrual = (account: string) => (ACCRUAL_ACCOUNTS as readonly string[]).includes(account);
 
@@ -289,6 +300,7 @@ export function rateProblem(lines: SheetLine[], typed: Record<string, TypedLine>
 /** What is wrong with the added items, in words; "" when they can be saved. */
 export function newItemProblem(added: NewItem[], lines: SheetLine[]): string {
   const named: string[] = [];
+  const dues: string[] = [];
   for (const item of added) {
     const name = item.name.trim();
     if (item.kind === "unpaid" && (item.head || !name)) {
@@ -300,8 +312,16 @@ export function newItemProblem(added: NewItem[], lines: SheetLine[]): string {
       continue;
     }
     if (isSurplusName(name)) return "The Income & Expenditure A/c has its own lines below: enter it there.";
+    if (item.kind === "dues") {
+      const kind = duesKind(name);
+      if (lines.some((l) => l.dues && duesKind(l.label) === kind) || dues.includes(kind)) {
+        return `${duesName(name)} is already in the list: enter its amount there.`;
+      }
+      dues.push(kind);
+      continue;
+    }
     if (OWNED.includes(item.kind) && neverWearsOut(name) === "members") {
-      return "What members owe has its own line, Members' dues: press the button there and enter it member by member.";
+      return `What members owe has its own heading, Members' dues: add “${name}” there.`;
     }
     // Its payment is entered under its name: that can't be a head with an account of its own ("Fixed Deposit").
     if (item.kind === "unpaid" && expenseTypeOptions.some((o) => same(o.value, name))) {
@@ -317,6 +337,31 @@ export function newItemProblem(added: NewItem[], lines: SheetLine[]): string {
   }
   return "";
 }
+
+// ---- fixed deposits, receipt by receipt ----------------------------------------
+
+/** What is wrong with the receipts typed, in words; "" when they can be saved. `lastDay`: the balance sheet's date. */
+export function receiptsProblem(added: NewDeposit[], fds: FixedDeposit[], lastDay: number): string {
+  const numbers = fdsHeldOn(fds, lastDay).map((f) => f.number);
+  for (const d of added) {
+    if (isBlankDeposit(d)) continue;
+    const problem = newDepositProblem(d, numbers);
+    if (problem) return problem;
+    if ((parseDDMMYYYY(d.start) as number) > lastDay) {
+      return `Receipt no. ${d.number.trim() || d.bank.trim()} begins after ${formatDate(lastDay)}, so it isn't in this balance sheet. Enter it as money paid, in “Add expense” under “Fixed Deposit”.`;
+    }
+    numbers.push(d.number.trim());
+  }
+  return "";
+}
+
+/**
+ * The investments in fixed deposits, from the receipts and the total typed.
+ * `auto`: nothing else was typed, so it is what the receipts come to; a
+ * typed total stays until they come to more.
+ */
+export const depositsTotal = ({ typed, auto, held, added }: { typed: number; auto: boolean; held: number; added: number }): number =>
+  round2(auto ? held + added : added > 0 ? Math.max(typed, held + added) : typed);
 
 // ---- totals ------------------------------------------------------------------
 
@@ -371,6 +416,7 @@ export function sheetUpdates({
   lines,
   typed,
   added = [],
+  deposits = [],
   surplus,
   newKey,
   now = Date.now(),
@@ -381,6 +427,8 @@ export function sheetUpdates({
   /** Line id → what the form holds. A line that isn't there stays as it is. */
   typed: Record<string, TypedLine>;
   added?: NewItem[];
+  /** Their total is with the line of the investments. */
+  deposits?: NewDeposit[];
   /** The Income & Expenditure A/c: as saved, and as the form holds it. */
   surplus?: { saved: Surplus; typed: Surplus };
   newKey: (path: string) => string;
@@ -420,9 +468,16 @@ export function sheetUpdates({
     updates[`${itemsPath}/${SURPLUS_ITEMS[part]}`] = after === null ? null : { account: "generalFund", amount: after, head: null, note: name };
   });
 
+  deposits.forEach((d) => {
+    if (isBlankDeposit(d)) return;
+    const path = `societies/${societyId}/fds`;
+    changed.push({ name: `F.D. receipt ${d.number.trim() || d.bank.trim()}`, before: 0, after: round2(d.amount) });
+    updates[`${path}/${newKey(path)}`] = newDepositRecord(d);
+  });
+
   added.forEach((item) => {
     const amount = round2(item.amount);
-    const name = item.name.trim();
+    const name = item.kind === "dues" && item.name.trim() ? duesName(item.name) : item.name.trim();
     if (!amount) return;
     const unpaid = item.kind === "unpaid" && !!item.head;
     changed.push({ name: unpaid ? `${item.head.slice(4)} not yet paid` : item.kind === "reserve" ? `Reserve fund – ${reservePart(name).slice(8)}` : name, before: 0, after: amount });

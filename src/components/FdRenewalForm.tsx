@@ -54,7 +54,7 @@ export function FdRenewalForm({
     amount: "",
     interest: "",
     number: "",
-    rate: fd ? String(fd.rate) : "",
+    rate: fd?.rate ? String(fd.rate) : "",
     maturity: "",
   });
   const [chosen, setChosen] = useState(fdId || (fds.length ? "" : NOT_LISTED));
@@ -92,7 +92,8 @@ export function FdRenewalForm({
       interest,
       amount,
       number: form.number,
-      rate: form.rate.trim() === "" ? NaN : Number(form.rate),
+      // Not asked for again when the register never had it.
+      rate: form.rate.trim() === "" ? (fd && !fd.rate ? 0 : NaN) : Number(form.rate),
       maturityDate: parseDDMMYYYY(form.maturity),
     };
     const problem = renewalProblem(values, { ...range, label: `FY ${yearLabel}` });
@@ -162,7 +163,7 @@ export function FdRenewalForm({
                 htmlFor="renew-amount"
                 required
                 hint={`The old one was ${formatMoney(fd.principal)}${
-                  fd.payout === "cumulative" ? `; at ${fd.rate}% it comes to about ${formatMoney(fdValue(fd, fd.maturityDate))}` : ""
+                  fd.payout === "cumulative" && fd.rate ? `; at ${fd.rate}% it comes to about ${formatMoney(fdValue(fd, fd.maturityDate))}` : ""
                 }.`}
               >
                 <input
@@ -214,10 +215,10 @@ export function FdRenewalForm({
           )}
           {fd && (
             <div className="grid gap-4 sm:grid-cols-3">
-              <Field label="New F.D. no." htmlFor="renew-number">
+              <Field label="New receipt no." htmlFor="renew-number">
                 <input id="renew-number" className="input" value={form.number} onChange={(e) => change({ number: e.target.value })} />
               </Field>
-              <Field label="Interest rate (%)" htmlFor="renew-rate" required>
+              <Field label="Interest rate (%)" htmlFor="renew-rate" required={!!fd.rate}>
                 <input
                   id="renew-rate"
                   className="input"

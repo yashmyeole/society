@@ -8,13 +8,31 @@ const money = (n?: number) => (n === undefined ? "" : formatAmount(n));
 
 type OpenAccount = (account: string) => void;
 
+/** The two dates of a deposit stay on one line where there is room for them. */
+function Words({ text }: { text: string }) {
+  const term = text.match(/\d\d\/\d\d\/\d{4} to \d\d\/\d\d\/\d{4}$/);
+  if (!term) return text;
+  return (
+    <>
+      {text.slice(0, term.index)}
+      <span className="inline-block">{term[0]}</span>
+    </>
+  );
+}
+
 function RowLabel({ row, onOpen }: { row: StatementRow; onOpen?: OpenAccount }) {
   const look = row.heading ? "font-semibold underline underline-offset-2" : "";
   const { account } = row;
-  if (!account || !onOpen) return <span className={look}>{row.label}</span>;
+  if (!account || !onOpen) {
+    return (
+      <span className={look}>
+        <Words text={row.label} />
+      </span>
+    );
+  }
   return (
     <button type="button" className={`text-left hover:underline ${look}`} onClick={() => onOpen(account)}>
-      {row.label}
+      <Words text={row.label} />
     </button>
   );
 }

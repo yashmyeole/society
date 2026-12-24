@@ -22,6 +22,8 @@ import {
   accountChoices,
   accountInfo,
   closingAsOpening,
+  depositLabel,
+  depositsInBooks,
   hasBooks,
   isDebitNature,
   isFixedAsset,
@@ -36,6 +38,7 @@ import { isBadDebts } from "@/lib/badDebts";
 import { bankAccounts, bankAccountsOf, bankBalances, bankLedger, bankOpeningPath, bankOpenings, openingsFromLastYear } from "@/lib/banks";
 import { cashBalances } from "@/lib/cash";
 import { formatDate } from "@/lib/dateFormat";
+import { READY_DUES, duesKind } from "@/lib/duesKinds";
 import { type StatementsInput, lastYearHeads, typedLastYear, yearLabelBefore } from "@/lib/finalStatements";
 import { formatMoney, formatMoneyShort } from "@/lib/format";
 import { STANDARD_FUNDS, isSurplusName, lastYearSheet, savedSurplus, sheetTotals, surplusBalance } from "@/lib/lastYearSheet";
@@ -52,6 +55,21 @@ import { useYearData } from "@/lib/useYearData";
 
 const footerClass = "flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end";
 const unique = (list: string[]) => Array.from(new Set(list.filter(Boolean)));
+
+/** "Maintenance ₹900.00, Shed ₹300.00": what the members' list says the dues are for. */
+function kindsInList(list: OpeningDue[]): string {
+  const totals = new Map<string, { name: string; amount: number }>();
+  list.forEach((m) => {
+    if (!(m.opening > 0)) return;
+    (m.parts.length ? m.parts : [{ name: "", amount: m.opening }]).forEach((p) => {
+      const kind = duesKind(p.name);
+      const total = totals.get(kind) || { name: p.name || "not said for what", amount: 0 };
+      totals.set(kind, { ...total, amount: total.amount + p.amount });
+    });
+  });
+  if (!Array.from(totals.keys()).some(Boolean)) return "";
+  return Array.from(totals.values(), (t) => `${t.name} ${formatMoney(t.amount)}`).join(", ");
+}
 
 /**
  * Everything a year takes from the one before it: that year's balance sheet
@@ -422,12 +440,13 @@ export default function LastYearPage() {
     // Without last year's charges every payment would look like an advance: then the list is left alone.
     const carried =
       previousMembers && hasAnyDemand(previousMembers.demands)
-        ? membersCarriedForward(data.members, data.year?.year, previousMembers.statements)
+        ? membersCarriedForward(data.members, data.year?.year, previousMembers.statements, previousMembers.demands)
         : null;
-    const members = Object.entries(carried?.dues || {}).filter(
-      ([id, d]) => Math.abs((data.statements.get(id)?.openingDue || 0) - (d.openingDue || 0)) > 0.004,
-    );
-    return { items: closingAsOpening(previous, last.journals), money, members, carried };
+    const all = Object.entries(carried?.dues || {});
+    const members = all.filter(([id, d]) => Math.abs((data.statements.get(id)?.openingDue || 0) - (d.openingDue || 0)) > 0.004);
+    // The same amount, but what it is for isn't known here yet.
+    const kinds = all.filter((entry) => !members.includes(entry) && entry[1].openingParts && !data.statements.get(entry[0])?.openingParts);
+    return { items: closingAsOpening(previous, last.journals), money, members, kinds, carried };
   }, [previous, previousMembers, data.previousYear, data.previousTransactions, data.year, data.members, data.statements, chart, yearId]);
   /** Depreciation not charged yet last year: its assets would come forward at too high a value. */
   const undepreciated = useMemo(() => {
@@ -451,7 +470,7 @@ export default function LastYearPage() {
 
   const bringForward = async () => {
     if (!data.previousYear || !forward) return;
-    const { items, money, members: owing, carried } = forward;
+    const { items, money, members: owing, kinds, carried } = forward;
     const label = `FY ${data.previousYear.year}`;
     // Once this year's depreciation is charged, its rates are its own.
     const newRates = data.year?.journals?.depreciation ? [] : ratesChangedSince(yearChart, data.year, data.previousYear);
@@ -485,9 +504,10 @@ export default function LastYearPage() {
       const path = `financialYears/${yearId}/openingBalances`;
       updates[path] = Object.fromEntries(items.map((item) => [newKey(path), item]));
     }
-    owing.forEach(([memberId, d]) => {
+    [...owing, ...kinds].forEach(([memberId, d]) => {
       updates[`financialYears/${yearId}/memberDues/${memberId}/openingDue`] = d.openingDue;
       updates[`financialYears/${yearId}/memberDues/${memberId}/openingInterest`] = d.openingInterest;
+      updates[`financialYears/${yearId}/memberDues/${memberId}/openingParts`] = d.openingParts || null;
     });
     if (!Object.keys(updates).length) return;
     const names = (key: "now" | "last") => Object.fromEntries(money.map((m) => [m.name, m[key]]));
@@ -523,6 +543,7 @@ export default function LastYearPage() {
         flat: formatMemberLocation(m),
         name: m.name,
         opening: Math.round((data.statements.get(m.id)?.openingDue || 0) * 100) / 100,
+        parts: data.statements.get(m.id)?.openingParts || [],
       }))
       .filter((m) => listed.has(m.memberId) || m.opening);
   }, [data.members, data.statements, data.year]);
@@ -534,7 +555,12 @@ export default function LastYearPage() {
       alert(`No demands are set for ${label}. Add them there first (Bills → Charges & interest), otherwise every payment would look like an advance.`);
       return;
     }
-    const { dues, count, arrears, advance, interest } = membersCarriedForward(data.members, data.year?.year, previousMembers.statements);
+    const { dues, count, arrears, advance, interest } = membersCarriedForward(
+      data.members,
+      data.year?.year,
+      previousMembers.statements,
+      previousMembers.demands,
+    );
     if (!count) {
       alert("No members to update.");
       return;
@@ -549,6 +575,7 @@ export default function LastYearPage() {
     Object.entries(dues).forEach(([memberId, d]) => {
       updates[`financialYears/${yearId}/memberDues/${memberId}/openingDue`] = d.openingDue;
       updates[`financialYears/${yearId}/memberDues/${memberId}/openingInterest`] = d.openingInterest;
+      updates[`financialYears/${yearId}/memberDues/${memberId}/openingParts`] = d.openingParts || null;
     });
     setBusy(true);
     setError("");
@@ -580,6 +607,7 @@ export default function LastYearPage() {
   const members = {
     dues: openingDues.reduce((s, m) => s + Math.max(m.opening, 0), 0),
     advances: openingDues.reduce((s, m) => s - Math.min(m.opening, 0), 0),
+    kinds: kindsInList(openingDues),
   };
   const owing = openingDues.filter((m) => m.opening > 0).length;
   const ahead = openingDues.filter((m) => m.opening < 0).length;
@@ -590,9 +618,14 @@ export default function LastYearPage() {
   const ownSurplus = surplusTyped === null ? sheet.find((l) => l.surplus && l.amount) : undefined;
   /** What members owe, added as one amount: the members' list takes its place. */
   const duesItems = sheet.filter((l) => l.dues && l.amount && l.itemId);
-  const ownDues: OwnDuesItem | undefined = duesItems.length
-    ? { name: duesItems[0].label, amount: duesItems.reduce((s, l) => s + l.amount, 0), itemIds: duesItems.map((l) => l.itemId as string) }
-    : undefined;
+  const ownDues: OwnDuesItem[] = Array.from(new Set(duesItems.map((l) => l.account)), (account) => {
+    const items = duesItems.filter((l) => l.account === account);
+    return { name: items[0].label, amount: items.reduce((s, l) => s + l.amount, 0), itemIds: items.map((l) => l.itemId as string) };
+  });
+  /** Kinds of dues to choose from: this year's charges, then the usual ones. */
+  const duesNames = [...data.demands.map((h) => h.name), ...READY_DUES].filter(
+    (name, i, all) => duesKind(name) && all.findIndex((n) => duesKind(n) === duesKind(name)) === i,
+  );
   /** … and what has come in of it, under “Previous Year Member Dues”. */
   const ownDuesNow = accounts ? duesInOneAmount(accounts) : null;
   const assetRates = ratesOf(yearChart, data.year, data.previousYear);
@@ -626,7 +659,7 @@ export default function LastYearPage() {
   const forwardButton = (primary: boolean) =>
     canEdit &&
     forward &&
-    forward.items.length + forward.money.length + forward.members.length > 0 && (
+    forward.items.length + forward.money.length + forward.members.length + forward.kinds.length > 0 && (
       <button type="button" className={`btn btn-sm ${primary ? "btn-primary" : "btn-secondary"}`} disabled={busy} onClick={bringForward}>
         <Icon name="swap" /> Bring forward from FY {data.previousYear?.year}
       </button>
@@ -702,6 +735,12 @@ export default function LastYearPage() {
       </td>
     </tr>
   );
+  /** The fixed deposits behind the investments, by receipt. */
+  const deposits = depositsInBooks(
+    data.fds,
+    range.start - 1,
+    sheet.reduce((s, l) => (l.account === "investments" ? s + l.amount : s), 0),
+  );
   const sheetRows = (side: "liabilities" | "assets") =>
     sheet
       .filter((l) => l.side === side && (l.itemId || l.amount || l.account === "cash" || l.bankId))
@@ -711,7 +750,11 @@ export default function LastYearPage() {
           l.label,
           l.account === "cash" || l.bankId
             ? "also the opening balance in Cash & bank"
-            : [l.note, l.head && !l.named ? `for ${accountInfo(l.head, chart).name}` : ""].filter(Boolean).join(" · "),
+            : l.account === "investments" && deposits
+              ? [...deposits.items.map((i) => depositLabel(i.fd)), deposits.rest ? `${formatMoney(deposits.rest)} not listed by receipt` : ""]
+                  .filter(Boolean)
+                  .join(" · ")
+              : [l.note, l.head && !l.named ? `for ${accountInfo(l.head, chart).name}` : ""].filter(Boolean).join(" · "),
           side,
           l.amount,
           { itemId: l.itemId },
@@ -807,7 +850,15 @@ export default function LastYearPage() {
                 {totals.surplus >= 0 && surplusRow()}
                 {gap > 0 && gapRow()}
                 {sheetRows("assets")}
-                {row("dues", "Members' dues", "from the members' dues below", "assets", members.dues, { edit: editDues })}
+                {(members.dues > 0 || !ownDues.length) &&
+                  row(
+                    "dues",
+                    ownDues.length ? "Members' dues, from the members' list" : "Members' dues",
+                    members.kinds || "from the members' dues below",
+                    "assets",
+                    members.dues,
+                    { edit: editDues },
+                  )}
                 {totals.surplus < 0 && surplusRow()}
                 {gap < 0 && gapRow()}
                 <tr className="bg-slate-50 font-semibold">
@@ -1027,11 +1078,14 @@ export default function LastYearPage() {
               </dd>
             </div>
           </dl>
-          {ownDues && (
+          {members.kinds && <p className="mt-3 text-sm text-slate-600">Of it: {members.kinds}.</p>}
+          {ownDues.length > 0 && (
             <div className="mt-4">
               <Alert
                 tone="info"
-                title={`“${ownDues.name}” is one amount in the balance sheet, ${formatMoney(ownDues.amount)}`}
+                title={`In the balance sheet as one amount${ownDues.length > 1 ? " each" : ""}: ${ownDues
+                  .map((d) => `“${d.name}” ${formatMoney(d.amount)}`)
+                  .join(", ")}`}
                 action={
                   canEdit && (
                     <span className="flex flex-wrap gap-2">
@@ -1372,6 +1426,10 @@ export default function LastYearPage() {
           heads={accrualHeads}
           assets={fixedAssets(yearChart, assetRates)}
           start={new Date(range.start).getFullYear()}
+          fds={data.fds}
+          lastDay={range.start - 1}
+          duesNames={duesNames}
+          canAddReceipts={canEditSociety}
           onMembers={editDues}
           onAddBank={canEditSociety && ownerId ? () => setAddingBank(true) : undefined}
           onClose={() => setTyping(null)}
@@ -1414,6 +1472,7 @@ export default function LastYearPage() {
           date={lastDay}
           members={openingDues}
           replaces={ownDues}
+          duesNames={duesNames}
           onClose={() => setTypingDues(false)}
           onSaved={() => {
             setTypingDues(false);

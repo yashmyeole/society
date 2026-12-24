@@ -8,7 +8,7 @@
  * every ledger and book starts on a new page.
  */
 import { type AccountsResult, type ChartConfig, type FixedDeposit, accountInfo, fdValue, fdsHeldOn } from "@/lib/accounts";
-import { contributionLines, type duesInOneAmount, earlierDues, signedLine } from "@/lib/membersContribution";
+import { type KindOfDues, contributionLines, type duesInOneAmount, earlierDues, signedLine } from "@/lib/membersContribution";
 import { type RatesOfYear, assetRegister } from "@/lib/assets";
 import { formatDate } from "@/lib/dateFormat";
 import { formatAmount } from "@/lib/format";
@@ -246,6 +246,29 @@ export function membersContributionTable(
   };
 }
 
+/** What members owe, kind by kind: how last year's figure became this year's. None when there is only one kind. */
+export function duesKindsTable(kinds: KindOfDues[], h: Heading): ExcelTable | null {
+  if (kinds.length < 2) return null;
+  // More owed of last year's than there was (an adjustment): that was added.
+  const gone = (k: KindOfDues) => Math.max(round2(k.opening - k.left), 0);
+  const sum = (pick: (k: KindOfDues) => number) => round2(kinds.reduce((s, k) => s + pick(k), 0));
+  const added = (k: KindOfDues) => round2(k.closing - k.opening + gone(k));
+  return {
+    sheet: "Dues by kind",
+    title: [h.society, "Members' dues by kind", `Financial year ${h.yearLabel}`],
+    columns: [
+      { header: "Dues", width: 34 },
+      { header: `As on ${formatDate(h.start - 1)} (₹)`, money: true, width: 15 },
+      { header: "Of it, cleared this year (₹)", money: true, width: 15 },
+      { header: "This year's, not paid yet (₹)", money: true, width: 15 },
+      { header: `As on ${formatDate(h.asOf)} (₹)`, money: true, width: 15 },
+    ],
+    rows: kinds.map((k) => [k.name, orNone(k.opening), orNone(gone(k)), orNone(added(k)), k.closing]),
+    footer: [["Total", sum((k) => k.opening), orNone(sum(gone)), orNone(sum(added)), sum((k) => k.closing)]],
+    notes: ["Cleared: received or written off. What a member pays clears the oldest dues first, and charges of one date in the order of the charges."],
+  };
+}
+
 /** Under which accounts the members were charged in the year, as the books have it. */
 export const chargesToMembers = (accounts: AccountsResult, chart: ChartConfig): Array<{ name: string; amount: number }> =>
   accounts.postings
@@ -315,7 +338,7 @@ export function depositsTable(fds: FixedDeposit[], accounts: AccountsResult, h: 
     title: [h.society, "Fixed deposits", `As on ${formatDate(h.asOf)}`],
     columns: [
       { header: "Bank", width: 26 },
-      { header: "FD no.", width: 14 },
+      { header: "Receipt no.", width: 14 },
       { header: "From", width: 11 },
       { header: "Matures on", width: 11 },
       { header: "Rate", width: 8 },
@@ -327,7 +350,7 @@ export function depositsTable(fds: FixedDeposit[], accounts: AccountsResult, h: 
       f.number || "",
       formatDate(f.startDate),
       formatDate(f.maturityDate),
-      `${f.rate}%`,
+      f.rate ? `${f.rate}%` : "",
       round2(Number(f.principal) || 0),
       ...(cumulative ? [worth(f)] : []),
     ]),

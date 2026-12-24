@@ -64,7 +64,7 @@ export function carriedForward({
     cash: cashBalances(transactions, { cash: last.cashOpeningBalance }).cash,
     banks: bankBalances(transactions, bankOpenings(last)),
     items: closingAsOpening(accounts, last.journals),
-    members: hasAnyDemand(demands) ? membersCarriedForward(members, yearLabel, statements) : null,
+    members: hasAnyDemand(demands) ? membersCarriedForward(members, yearLabel, statements, demands) : null,
     rates: ratesOf(chart, last),
   };
 }

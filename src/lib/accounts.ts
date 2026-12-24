@@ -29,6 +29,7 @@ import {
   openingsFromLastYear,
 } from "@/lib/banks";
 import { neverWearsOut } from "@/lib/assetNames";
+import { formatDate } from "@/lib/dateFormat";
 import { isBadDebts } from "@/lib/badDebts";
 import { PREVIOUS_DUES_HEAD, expenseTypeOptions, incomeTypeOptions } from "@/lib/transactionHeads";
 import {
@@ -106,15 +107,20 @@ export interface CustomAccountDef {
   createdAt?: number;
 }
 
+/** What members owe, entered as one amount: each kind of dues can be an item of the society's own (duesKinds.ts). */
+export const MEMBERS_DUES_GROUP = "Members' dues";
+
 /** Headings an item of the society's own can be added under, besides the usual one. */
 export const OWN_GROUPS: Record<CustomAccountDef["side"], string[]> = {
   liability: ["Capital", "Current liabilities"],
-  asset: ["Investments", "Deposits and advances", "Current assets"],
+  asset: ["Investments", "Deposits and advances", "Current assets", MEMBERS_DUES_GROUP],
 };
 
 const customGroup = (c: CustomAccountDef | undefined): string => {
   if (isFixedAsset(c)) return "Fixed assets";
   const side = c?.side === "liability" ? "liability" : "asset";
+  // Its name says it, wherever it was added ("Member dues").
+  if (side === "asset" && neverWearsOut(c?.name) === "members") return MEMBERS_DUES_GROUP;
   return c?.group && OWN_GROUPS[side].includes(c.group) ? c.group : side === "liability" ? "Other liabilities" : "Other assets";
 };
 
@@ -1040,13 +1046,13 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
     });
   });
   // Last year's dues entered as one amount: nothing takes them off but money entered for them.
-  balances.forEach((r) => {
-    if (!yearOver || !isDuesInOneAmount(r.info) || !(r.opening > 0.004) || !(r.closing > 0.004)) return;
+  const toCome = yearOver ? Array.from(balances.values()).filter((r) => isDuesInOneAmount(r.info) && r.opening > 0.004 && r.closing > 0.004) : [];
+  if (toCome.length) {
     checks.push({
       tone: "info",
-      text: `${formatSigned(r.closing)} of last year's “${r.info.name}” is still to come in. If it was received this year, enter it in “Add income” under “${PREVIOUS_DUES_HEAD}”: it is then taken off here and shown with the year's income.`,
+      text: `${toCome.map((r) => `${formatSigned(r.closing)} of last year's “${r.info.name}”`).join(", ")} ${toCome.length > 1 ? "are" : "is"} still to come in. If it was received this year, enter it in “Add income” under “${PREVIOUS_DUES_HEAD}”: it is then taken off here and shown with the year's income.`,
     });
-  });
+  }
   const notInLastYear = income.find((l) => l.key === `inc:${PREVIOUS_DUES_HEAD}`)?.amount || 0;
   if (notInLastYear > 0.004) {
     checks.push({
@@ -1291,6 +1297,35 @@ export const fdsHeldOn = (fds: FixedDeposit[], date: number): FixedDeposit[] =>
   fds
     .filter((f) => f.startDate <= date && !(f.status === "closed" && (f.closedOn ?? 0) <= date))
     .sort((a, b) => a.startDate - b.startDate);
+
+/** A deposit by its receipt, as balance sheets print it: "Receipt no. 12, 01/04/2020 to 01/04/2021". */
+export const depositLabel = (fd: Pick<FixedDeposit, "number" | "bank" | "startDate" | "maturityDate">): string =>
+  `${fd.number ? `Receipt no. ${fd.number}` : fd.bank || "Fixed deposit"}, ${formatDate(fd.startDate)} to ${formatDate(fd.maturityDate)}`;
+
+export interface DepositsInBooks {
+  items: Array<{ fd: FixedDeposit; amount: number }>;
+  /** What the books have beyond the listed deposits. */
+  rest: number;
+}
+
+/**
+ * The deposits held on a date one by one, out of what the books hold as
+ * investments: at the amount put in, or with the interest added so far,
+ * whichever comes to the books' figure. The books may hold more (`rest`:
+ * deposits not listed yet, interest added at another rate); null when there
+ * is nothing to list, or the list comes to more than the books.
+ */
+export function depositsInBooks(fds: FixedDeposit[], date: number, inBooks: number): DepositsInBooks | null {
+  const held = fdsHeldOn(fds, date);
+  if (!held.length) return null;
+  const at = (withInterest: boolean) =>
+    held.map((fd) => ({ fd, amount: withInterest && fd.payout === "cumulative" ? fdValue(fd, date) : round2(Number(fd.principal) || 0) }));
+  const total = (items: DepositsInBooks["items"]) => items.reduce((s, i) => s + i.amount, 0);
+  const same = [at(false), at(true)].find((items) => Math.abs(total(items) - inBooks) < 1);
+  if (same) return { items: same, rest: 0 };
+  const rest = round2(inBooks - total(at(false)));
+  return rest > 0 ? { items: at(false), rest } : null;
+}
 
 /** Interest that built up on a cumulative deposit between two dates. */
 export function fdInterestBetween(fd: FixedDeposit, from: number, to: number): number {

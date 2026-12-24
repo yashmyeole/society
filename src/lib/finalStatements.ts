@@ -21,9 +21,10 @@ import {
   type AccountsTransaction,
   type ChartConfig,
   type FixedDeposit,
+  MEMBERS_DUES_GROUP,
   WRITTEN_BACK,
-  fdValue,
-  fdsHeldOn,
+  depositLabel,
+  depositsInBooks,
   hasBooks,
   headAccount,
   headKey,
@@ -50,9 +51,9 @@ import {
   countedIncomeHeads,
   getFinancialYearRange,
 } from "@/lib/memberDues";
-import { type WorkingLine, contributionLines, duesInOneAmount, earlierDues, membersContribution, signedLine } from "@/lib/membersContribution";
+import { type WorkingLine, contributionLines, duesByKind, duesInOneAmount, earlierDues, membersContribution, signedLine } from "@/lib/membersContribution";
 import { isDuesInOneAmount } from "@/lib/previousDues";
-import { EARLIER_DUES, type HeadTotal, buildReceiptsPayments, duesByHead } from "@/lib/reports";
+import { type HeadTotal, buildReceiptsPayments } from "@/lib/reports";
 import type { ExcelCell, ExcelTable } from "@/lib/tableExcel";
 import { PREVIOUS_DUES_HEAD, expenseTypeOptions, incomeTypeOptions } from "@/lib/transactionHeads";
 
@@ -524,21 +525,39 @@ function balanceSheet({ accounts, statements, members, chart, demands, fds, rate
       ? [{ label, account: "members", previous: round2(previous), amount: round2(amount), steps: [] }]
       : [];
 
-  // What members owe: last year's dues, what came in of them, and this year's by the charge it is for.
+  // What members owe. Each kind of dues on its own line with last year's figure, as auditors
+  // print it; dues that aren't split up with their workings instead: last year's, what came
+  // in of them, and this year's by the charge it is for.
   const membersDues = (): StatementRow[] => {
     const lump = duesInOneAmount(accounts);
     const own = earlierDues(statements.values(), accounts.yearOver);
     const [item] = membersItem("Members' dues", openingDues + lump.opening, dues + lump.left);
     if (!item) return [];
+    const kinds = duesByKind(accounts, statements, demands);
+    // Only when every line is an amount owed and together they are the figures of the books.
+    const agrees =
+      kinds.every((k) => k.opening > -0.004 && k.closing > -0.004) &&
+      Math.abs(kinds.reduce((s, k) => s + k.opening, 0) - item.previous) < 0.01 &&
+      Math.abs(kinds.reduce((s, k) => s + k.closing, 0) - item.amount) < 0.01;
+    if (agrees && kinds.length > 1 && (!item.previous || kinds.some((k) => k.named && k.opening > 0.004))) {
+      return [
+        { label: item.label, heading: true, account: "members" },
+        ...kinds.map((k, i) => ({
+          label: k.name,
+          indent: true,
+          previous: orBlank(k.opening),
+          inner: k.closing || i === kinds.length - 1 ? k.closing : undefined,
+          amount: i === kinds.length - 1 ? item.amount : undefined,
+          account: k.account,
+        })),
+      ];
+    }
     // One amount that nothing was added to: its own ledger has the entries.
     if (lump.accounts.length === 1 && !(openingDues > 0.004) && !(dues > 0.004)) item.account = lump.accounts[0];
-    const parts = duesByHead(statements.values(), demands, accounts.yearOver);
-    // Only when every part is an amount owed and together they are the figure of the books.
-    const agrees = parts.every((h) => h.amount > 0) && Math.abs(parts.reduce((s, h) => s + h.amount, 0) - dues) < 0.01;
     if (item.previous > 0.004) {
-      const left = round2(own.left + lump.left);
-      const thisYear = round2(item.amount - left);
-      const heads = agrees ? parts.filter((h) => h.headId !== EARLIER_DUES) : [];
+      const thisYear = round2(item.amount - own.left - lump.left);
+      const charge = (key: string) => demands.find((h) => h.id === key)?.name;
+      const heads = agrees ? kinds.map((k) => ({ name: charge(k.key) || k.name, amount: round2(k.closing - k.left) })).filter((h) => h.amount > 0.004) : [];
       const named = Math.abs(heads.reduce((s, h) => s + h.amount, 0) - thisYear) < 0.01;
       item.steps = [
         { label: "Less: Received this year", amount: round2(own.received + lump.received) },
@@ -548,18 +567,8 @@ function balanceSheet({ accounts, statements, members, chart, demands, fds, rate
           ? heads.map((h) => ({ label: `Add: ${h.name}, this year`, amount: h.amount }))
           : [{ label: "Add: This year's dues", amount: thisYear }]),
       ].filter((s) => Math.abs(s.amount) > 0.004);
-      return ownRows(item);
     }
-    if (parts.length < 2 || !agrees) return ownRows(item);
-    return [
-      { label: item.label, heading: true, previous: orBlank(item.previous), account: "members" },
-      ...parts.map((h, i) => ({
-        label: h.name,
-        indent: true,
-        inner: h.amount,
-        amount: i === parts.length - 1 ? item.amount : undefined,
-      })),
-    ];
+    return ownRows(item);
   };
 
   // Share capital: what may be issued (no amount), then what members hold.
@@ -598,21 +607,40 @@ function balanceSheet({ accounts, statements, members, chart, demands, fds, rate
     const deposits = items.find((i) => i.account === "investments");
     return [...(deposits ? fixedDeposits(deposits) : []), ...items.filter((i) => i !== deposits).flatMap((item) => ownRows(item))];
   };
-  // One by one, when the register comes to what the books hold.
+  /**
+   * Each deposit by its receipt number and term, as auditors list them, with
+   * last year's amount and this year's: Form N asks for the nature of each
+   * investment. The bank and the rate are in the schedule of deposits. One
+   * figure when the register comes to more than the books hold.
+   */
   const fixedDeposits = (item: Item): StatementRow[] => {
-    const held = fdsHeldOn(fds || [], accounts.asOf);
-    const worth = (cumulative: boolean) =>
-      held.map((f) => (cumulative && f.payout === "cumulative" ? fdValue(f, accounts.asOf) : round2(Number(f.principal) || 0)));
-    const amounts = [worth(false), worth(true)].find((list) => Math.abs(list.reduce((s, n) => s + n, 0) - item.amount) < 1);
-    if (!held.length || !amounts) return ownRows(item);
+    const now = depositsInBooks(fds || [], accounts.asOf, item.amount);
+    const before = depositsInBooks(fds || [], start - 1, item.previous);
+    if (!now && !(before && item.amount < 0.005)) return ownRows({ ...item, label: "Investments (fixed deposits)" });
+    const was = new Map(before?.items.map((i) => [i.fd.id, i.amount]));
+    const held = new Set(now?.items.map((i) => i.fd.id));
+    // Those that ended in the year first: they only have last year's amount.
+    const ended = (before?.items || []).filter((i) => !held.has(i.fd.id)).map((i) => ({ label: depositLabel(i.fd), previous: i.amount, amount: 0 }));
+    const lines = [
+      ...ended,
+      ...(now?.items || []).map((i) => ({ label: depositLabel(i.fd), previous: was.get(i.fd.id) || 0, amount: i.amount })),
+    ];
+    const rest = { previous: before?.rest || 0, amount: now?.rest || 0 };
+    if (rest.previous || rest.amount) lines.push({ label: "Other deposits and interest added", ...rest });
     return [
-      { label: "Fixed deposits", heading: true, previous: orBlank(item.previous), account: item.account },
-      ...held.map((f, i) => ({
-        // Number and term, as auditors list them; the bank is in the schedule of deposits.
-        label: `${f.number ? `FD no. ${f.number}` : f.bank || "Fixed deposit"}, ${formatDate(f.startDate)} to ${formatDate(f.maturityDate)}`,
+      {
+        label: "Investments (fixed deposits)",
+        heading: true,
+        // Not known by receipt.
+        previous: before ? undefined : orBlank(item.previous),
+        account: item.account,
+      },
+      ...lines.map((l, i) => ({
+        label: l.label,
         indent: true,
-        inner: held.length > 1 ? amounts[i] : undefined,
-        amount: i === held.length - 1 ? item.amount : undefined,
+        previous: orBlank(l.previous),
+        inner: lines.length > 1 && (l.amount || (i === lines.length - 1 && item.amount)) ? l.amount : undefined,
+        amount: i === lines.length - 1 ? item.amount : undefined,
       })),
     ];
   };
@@ -873,6 +901,7 @@ const LEDGER_ORDER = [
   "Deposits and advances",
   "Fixed assets",
   "Other assets",
+  MEMBERS_DUES_GROUP,
   "Members",
   "Current assets",
   "Suspense",

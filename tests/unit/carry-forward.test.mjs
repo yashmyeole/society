@@ -102,7 +102,11 @@ describe("what a new year starts with", () => {
       ["payables", 260, "exp:Water Bill"],
       ["shareCapital", 750, null],
     ]);
-    assert.deepEqual(fields.memberDues, { b: { openingDue: 500, openingInterest: null }, c: { openingDue: -310, openingInterest: null } });
+    assert.deepEqual(fields.memberDues, {
+      // What it is for comes along, for the balance sheet's lines.
+      b: { openingDue: 500, openingInterest: null, openingParts: [{ name: "Maintenance", amount: 200 }, { name: "Sinking Fund", amount: 300 }] },
+      c: { openingDue: -310, openingInterest: null },
+    });
     assert.deepEqual(fields.depreciationRates, { "custom:pump": 25, "custom:land": 0 });
     // Its own, not last year's: income, expenditure, charges, adjustments.
     assert.deepEqual(Object.keys(fields).sort(), ["bankOpeningBalance", "bankOpenings", "cashOpeningBalance", "depreciationRates", "memberDues", "openingBalances"]);

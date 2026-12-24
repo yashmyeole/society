@@ -104,8 +104,8 @@ export default function FundsPage() {
     const rate = Number(fdForm.rate);
     const start = parseDDMMYYYY(fdForm.startDate);
     const maturity = parseDDMMYYYY(fdForm.maturityDate);
-    if (!fdForm.bank.trim() || !(principal > 0) || !(rate >= 0) || start === null || maturity === null) {
-      setError("Enter the bank, amount, rate and both dates.");
+    if ((!fdForm.bank.trim() && !fdForm.number.trim()) || !(principal > 0) || !(rate >= 0) || start === null || maturity === null) {
+      setError("Enter the receipt number or the bank, the amount and both dates.");
       return;
     }
     if (maturity <= start) {
@@ -267,7 +267,7 @@ export default function FundsPage() {
           title: [data.society.name || "Society", "Fixed deposit register"],
           columns: [
             { header: "Bank", width: 22 },
-            { header: "FD no.", width: 16 },
+            { header: "Receipt no.", width: 16 },
             { header: "Amount", width: 16, money: true },
             { header: "Rate %", width: 8 },
             { header: "From", width: 12 },
@@ -281,7 +281,7 @@ export default function FundsPage() {
             f.bank,
             f.number,
             f.principal,
-            f.rate,
+            f.rate || null,
             formatDate(f.startDate),
             formatDate(f.maturityDate),
             f.payout === "cumulative" ? "Added to FD" : "Paid out",
@@ -478,7 +478,7 @@ export default function FundsPage() {
               <table className="table">
                 <thead>
                   <tr>
-                    <th>Bank / FD no.</th>
+                    <th>Bank / receipt no.</th>
                     <th className="num">Amount</th>
                     <th>Rate</th>
                     <th>Period</th>
@@ -491,14 +491,14 @@ export default function FundsPage() {
                   {shown.map((f) => (
                     <tr key={f.id} className={f.status === "closed" ? "text-slate-400" : ""}>
                       <td>
-                        <div className="font-medium text-slate-900">{f.bank}</div>
+                        <div className="font-medium text-slate-900">{f.bank || `Receipt no. ${f.number}`}</div>
                         <div className="text-xs text-slate-500">
-                          {f.number || "—"} · {f.payout === "cumulative" ? "interest added to FD" : "interest paid out"}
+                          {f.bank && f.number ? `Receipt no. ${f.number} · ` : ""}{f.payout === "cumulative" ? "interest added to FD" : "interest paid out"}
                         </div>
                         {f.status === "closed" && <Badge tone="slate">Closed {f.closedOn ? formatDate(f.closedOn) : ""}</Badge>}
                       </td>
                       <td className="num">{formatMoney(f.principal)}</td>
-                      <td>{f.rate}%</td>
+                      <td>{f.rate ? `${f.rate}%` : "—"}</td>
                       <td className="whitespace-nowrap text-sm">
                         {formatDate(f.startDate)} – {formatDate(f.maturityDate)}
                       </td>
@@ -522,7 +522,7 @@ export default function FundsPage() {
                                   bank: f.bank,
                                   number: f.number,
                                   principal: String(f.principal),
-                                  rate: String(f.rate),
+                                  rate: f.rate ? String(f.rate) : "",
                                   startDate: formatDate(f.startDate),
                                   maturityDate: formatDate(f.maturityDate),
                                   payout: f.payout,
@@ -590,10 +590,10 @@ export default function FundsPage() {
         {fdForm && (
           <form onSubmit={saveFd} className="space-y-4">
             <div className="grid gap-4 sm:grid-cols-2">
-              <Field label="Bank" htmlFor="fd-bank" required>
+              <Field label="Bank" htmlFor="fd-bank">
                 <input id="fd-bank" className="input" value={fdForm.bank} onChange={(e) => setFdForm({ ...fdForm, bank: e.target.value })} />
               </Field>
-              <Field label="FD / receipt no." htmlFor="fd-number">
+              <Field label="Receipt no." htmlFor="fd-number" hint="Printed in the balance sheet, with the two dates.">
                 <input id="fd-number" className="input" value={fdForm.number} onChange={(e) => setFdForm({ ...fdForm, number: e.target.value })} />
               </Field>
               <Field label="Amount (₹)" htmlFor="fd-principal" required>
@@ -608,7 +608,7 @@ export default function FundsPage() {
                   onChange={(e) => setFdForm({ ...fdForm, principal: e.target.value })}
                 />
               </Field>
-              <Field label="Interest rate (% a year)" htmlFor="fd-rate" required>
+              <Field label="Interest rate (% a year)" htmlFor="fd-rate" hint="Without it no interest is worked out.">
                 <input
                   id="fd-rate"
                   className="input"

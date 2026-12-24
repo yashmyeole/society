@@ -26,6 +26,7 @@ import {
   monthYear,
   startOfDay,
 } from "@/lib/memberDues";
+import { kindsOfDues, unpaidLots } from "@/lib/duesKinds";
 import { type CashEntry, cashBalances, cashEffect, isBankMethod } from "@/lib/cash";
 import { type SocietyProfile, hasPaymentDetails, isMaharashtra } from "@/lib/society";
 
@@ -401,96 +402,29 @@ export function ageDues(
   };
 }
 
-/** Dues that came from before the year, and dues no charge of the year explains. */
-export const EARLIER_DUES = "earlier";
-/** Arrears taken over with a flat that the seller's own charges don't account for. */
-export const TAKEN_OVER_DUES = "takenOver";
-
 export interface HeadDues {
-  /** Demand head, INTEREST_HEAD_ID, EARLIER_DUES or TAKEN_OVER_DUES. */
+  /** Demand head, INTEREST_HEAD_ID, EARLIER_DUES, TAKEN_OVER_DUES, or a kind only last year had. */
   headId: string;
   name: string;
   amount: number;
 }
 
 /**
- * What members owe, by the charge it is for. Money received settles the
- * oldest charges first, and charges of one date in the order of the heads
- * (the rule the list of pending dues follows). Members who are in advance
- * owe nothing; the amounts add up to the members' dues of the balance sheet.
- *
- * Arrears a buyer took over with a flat stay under the charges the seller
- * left unpaid: they are this year's maintenance as much as before the sale.
- *
- * `wholeYear`: a finished year (every row counts); otherwise as on today.
+ * What members owe, by the charge it is for (duesKinds.ts); the amounts add
+ * up to the members' dues of the balance sheet.
  */
 export function duesByHead(statements: Iterable<MemberStatement>, demands: DemandHead[], wholeYear: boolean): HeadDues[] {
-  const names = new Map(demands.map((h) => [h.id, h.name]));
-  const totals = new Map<string, number>();
-  const add = (headId: string, amount: number) => totals.set(headId, round2((totals.get(headId) || 0) + amount));
-  const all = Array.from(statements);
-  const byMember = new Map(all.flatMap((s) => (s.member?.id ? [[s.member.id, s] as const] : [])));
-
-  type Lot = { headId: string; amount: number };
-  /**
-   * What a member's charges leave unpaid, the oldest settled first.
-   * `whenSold`: as it stood when the flat was handed over, for the buyer.
-   */
-  const unpaid = (s: MemberStatement, whenSold: boolean, depth = 0): Lot[] => {
-    const lots: Lot[] = [];
-    let credit = 0;
-    if (s.openingDue > 0) lots.push({ headId: EARLIER_DUES, amount: s.openingDue });
-    else credit -= s.openingDue;
-    s.rows.forEach((row) => {
-      if (!wholeYear && row.upcoming) return;
-      if (whenSold && row.kind === "transfer-out") return;
-      if (row.kind === "demand") {
-        if (row.debit > 0) lots.push({ headId: row.headId || EARLIER_DUES, amount: row.debit });
-      } else if (row.kind === "transfer-in" && row.debit > 0) {
-        // Arrears taken over with the flat: the seller's unpaid charges, when they add up to it.
-        const seller = depth < 6 ? byMember.get(s.transferredIn?.fromMemberId || "") : undefined;
-        const theirs = seller ? unpaid(seller, true, depth + 1) : [];
-        const explained = Math.abs(theirs.reduce((sum, lot) => sum + lot.amount, 0) - row.debit) < 0.01;
-        lots.push(...(explained ? theirs : [{ headId: TAKEN_OVER_DUES, amount: row.debit }]));
-      } else {
-        // A returned cheque or a refund takes back what had been paid.
-        credit -= row.debit;
-      }
-      credit += row.credit;
-    });
-    return lots.flatMap((lot) => {
-      const paid = Math.min(lot.amount, Math.max(credit, 0));
-      credit = round2(credit - paid);
-      const left = round2(lot.amount - paid);
-      return left > 0 ? [{ headId: lot.headId, amount: left }] : [];
-    });
-  };
-
-  for (const s of all) {
-    const closing = wholeYear ? s.closingDue : s.dueAsOfToday;
-    if (!(closing > 0.004)) continue;
-    let owed = 0;
-    unpaid(s, false).forEach((lot) => {
-      add(lot.headId, lot.amount);
-      owed = round2(owed + lot.amount);
-    });
-    // Whatever the charges don't explain (more taken back than was paid).
-    if (Math.abs(closing - owed) > 0.004) add(EARLIER_DUES, round2(closing - owed));
-  }
-
-  const order = [EARLIER_DUES, TAKEN_OVER_DUES, ...demands.map((h) => h.id), INTEREST_HEAD_ID];
-  const place = (id: string) => (order.includes(id) ? order.indexOf(id) : order.length);
-  const nameOf = (headId: string) =>
-    headId === EARLIER_DUES
-      ? "Earlier years"
-      : headId === TAKEN_OVER_DUES
-        ? "Taken over with a flat"
-        : headId === INTEREST_HEAD_ID
-          ? INTEREST_HEAD_NAME
-          : names.get(headId) || "Other charges";
-  return Array.from(totals, ([headId, amount]) => ({ headId, name: nameOf(headId), amount }))
+  const { ofLot, compare } = kindsOfDues(demands);
+  const totals = new Map<string, HeadDues>();
+  unpaidLots(statements, wholeYear).forEach((lots) =>
+    lots.forEach((lot) => {
+      const { key, name } = ofLot(lot);
+      totals.set(key, { headId: key, name, amount: round2((totals.get(key)?.amount || 0) + lot.amount) });
+    }),
+  );
+  return Array.from(totals.values())
     .filter((h) => Math.abs(h.amount) > 0.004)
-    .sort((a, b) => place(a.headId) - place(b.headId));
+    .sort((a, b) => compare({ key: a.headId, name: a.name }, { key: b.headId, name: b.name }));
 }
 
 /** "As on" date for a year: today, or the year's last day for a past year. */

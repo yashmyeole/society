@@ -16,6 +16,8 @@ import { useYearAccess } from "@/context/SocietyAccess";
 import {
   accountInfo,
   closingGeneralFund,
+  depositsInBooks,
+  fdsHeldOn,
   hasBooks,
   headKey,
   isDebitNature,
@@ -49,13 +51,14 @@ import {
   chargesToMembers,
   defaultReportOptions,
   memberAccountTables,
+  duesKindsTable,
   membersContributionTable,
   membersDuesTable,
   membersOfYear,
   readReportOptions,
   scheduleTables,
 } from "@/lib/yearEndReport";
-import { duesInOneAmount } from "@/lib/membersContribution";
+import { duesByKind, duesInOneAmount } from "@/lib/membersContribution";
 
 /** The choices of the full report, kept in this browser. */
 const OPTIONS_KEY = "fullReportOptions";
@@ -194,9 +197,10 @@ export default function FinalAccountsPage() {
       schedules: scheduleTables({ accounts, chart, fds: data.fds, rates, ...heading }),
       dues: membersDuesTable(members, accounts.yearOver, heading),
       contribution: membersContributionTable(members, accounts.yearOver, heading, chargesToMembers(accounts, chart), duesInOneAmount(accounts)),
+      duesKinds: duesKindsTable(duesByKind(accounts, data.statements, data.demands), heading),
       memberAccounts: view === "all" && options.parts.members ? memberAccountTables(members, heading) : [],
     };
-  }, [accounts, chart, rates, data.year, data.society.name, data.statements, data.fds, view, options.parts.members]);
+  }, [accounts, chart, rates, data.year, data.society.name, data.statements, data.demands, data.fds, view, options.parts.members]);
 
   /** The bank and cash books of every month, for the full report. */
   const books = useMemo(() => {
@@ -256,6 +260,13 @@ export default function FinalAccountsPage() {
         )
       : [];
   const maybeBought = purchasesInExpenses(accounts, chart);
+  // Fixed deposits: is each one listed by its receipt?
+  const inDeposits = accounts.balances.get("investments")?.closing || 0;
+  const listedDeposits = depositsInBooks(data.fds, accounts.asOf, inDeposits);
+  const registerIsMore = !listedDeposits && fdsHeldOn(data.fds, accounts.asOf).length > 0;
+  /** Printed with an end date that is over: what the bank did with it isn't entered. */
+  const ended = (listedDeposits?.items || []).filter((i) => i.fd.maturityDate <= accounts.asOf);
+  const notListed = registerIsMore ? 0 : listedDeposits ? listedDeposits.rest : inDeposits;
   // Only once last year is over: until then it has no closing balances to start from.
   const lastYearClosed = lastYearInApp && !!previousAccounts?.yearOver;
   const notBroughtForward =
@@ -283,6 +294,7 @@ export default function FinalAccountsPage() {
       ...lists.schedules,
       ...(lists.dues.rows.length ? [lists.dues] : []),
       ...(lists.contribution ? [lists.contribution] : []),
+      ...(lists.duesKinds ? [lists.duesKinds] : []),
     ];
     saveTables(kind, tables, fileName("Final accounts", data.society.name || "society", data.year?.year || ""));
   };
@@ -366,6 +378,7 @@ export default function FinalAccountsPage() {
           schedules={lists.schedules}
           dues={lists.dues}
           contribution={lists.contribution}
+          duesKinds={lists.duesKinds}
           memberAccounts={lists.memberAccounts}
           options={options}
         />
@@ -598,6 +611,27 @@ export default function FinalAccountsPage() {
             </Link>
             .
           </p>
+          {canEdit && (registerIsMore || notListed > 0.99) && (
+            <p className="no-print mt-1 text-sm text-slate-600">
+              {registerIsMore
+                ? `The fixed deposits aren't printed by receipt: the F.D. register comes to more than the ${formatMoney(inDeposits)} here. Compare the two in `
+                : `${formatMoney(notListed)} of the fixed deposits isn't listed by receipt. To print receipt numbers and dates, add each receipt in `}
+              <Link href={`${base}/funds`} className="link">
+                Funds &amp; fixed deposits
+              </Link>
+              .
+            </p>
+          )}
+          {canEdit && ended.length > 0 && (
+            <p className="no-print mt-1 text-sm text-slate-600">
+              {ended.map((i) => `${i.fd.number ? `Receipt no. ${i.fd.number}` : i.fd.bank} ended on ${formatDate(i.fd.maturityDate)}`).join(", ")}. If the bank
+              renewed {ended.length > 1 ? "them" : "it"}, press “Renew” in{" "}
+              <Link href={`${base}/funds`} className="link">
+                Funds &amp; fixed deposits
+              </Link>{" "}
+              and enter the new receipt number and dates; if the money came back, press “Closed” there.
+            </p>
+          )}
           <PrintHint className="mt-3" />
         </StatementSheet>
       )}

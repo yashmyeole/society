@@ -456,19 +456,57 @@ describe("balance sheet", () => {
     const opening = { ...OPENING, o9: { account: "investments", amount: 10000 } };
     const fds = [fd("102", 20000), fd("101", 10000, { startDate: day("01/01/2025") }), fd("099", 5000, { status: "closed", closedOn: day("01/03/2025"), startDate: day("01/01/2024") })];
     const { bs } = yearOf({ transactions: [...ENTRIES, ...placed], opening, fds });
-    const at = bs.right.rows.findIndex((r) => r.label === "Fixed deposits");
-    assert.deepEqual(lines(bs.right).slice(at, at + 3), [
-      ["Fixed deposits", 10000, null, null],
-      ["·FD no. 101, 01/01/2025 to 01/07/2026", null, 10000, null],
-      ["·FD no. 102, 01/07/2025 to 01/07/2026", null, 20000, 30000],
+    const name = "Investments (fixed deposits)";
+    const printed = (sheet, count) => {
+      const at = sheet.right.rows.findIndex((r) => r.label === name);
+      return lines(sheet.right).slice(at, at + count);
+    };
+    // Each by its receipt number and its two dates, last year's amount beside this year's.
+    assert.deepEqual(printed(bs, 3), [
+      [name, null, null, null],
+      ["·Receipt no. 101, 01/01/2025 to 01/07/2026", 10000, 10000, null],
+      ["·Receipt no. 102, 01/07/2025 to 01/07/2026", null, 20000, 30000],
     ]);
     agrees(bs);
-    // The register and the books differ: the books' one figure, with what changed it.
-    const differ = yearOf({ transactions: [...ENTRIES, ...placed], opening, fds: [fds[0]] }).bs;
-    assert.deepEqual(lines(differ.right).filter(([label]) => /deposit|Add: Current/i.test(label)), [
-      ["Investments (fixed deposits)", 10000, 10000, null],
+    // One isn't in the register yet: the rest of the books' figure has a line of its own.
+    const some = yearOf({ transactions: [...ENTRIES, ...placed], opening, fds: [fds[0]] }).bs;
+    assert.deepEqual(printed(some, 3), [
+      [name, 10000, null, null],
+      ["·Receipt no. 102, 01/07/2025 to 01/07/2026", null, 20000, null],
+      ["·Other deposits and interest added", null, 10000, 30000],
+    ]);
+    agrees(some);
+    // The register has more than the books: their one figure, with what changed it.
+    const more = yearOf({ transactions: [...ENTRIES, ...placed], opening, fds: [...fds, fd("103", 45000)] }).bs;
+    assert.deepEqual(printed(more, 2), [
+      [name, 10000, 10000, null],
       ["·Add: Current year", null, 20000, 30000],
     ]);
+    // None is listed: one figure too.
+    assert.deepEqual(printed(yearOf({ opening, fds: [] }).bs, 1), [[name, 10000, null, 10000]]);
+  });
+
+  it("keeps last year's amount of a deposit that ended, and names the bank without a number", () => {
+    const deposit = (id, number, principal, from, to, more = {}) => ({
+      id, bank: "First Bank", number, principal, rate: 0, startDate: day(from), maturityDate: day(to), payout: "cumulative", status: "active", ...more,
+    });
+    const transactions = [
+      ...ENTRIES,
+      { ...expense("d2", "05/08/2025", 0, "x", "bank"), id: "c1", amount: 7700, transactionType: "income", type: "credit", incomeType: "F.D. Closed", expenseType: undefined, memberId: "", bankId: "b2" },
+      expense("d3", "06/08/2025", 9400, "Fixed Deposit", "bank", { bankId: "b2" }),
+    ];
+    const fds = [
+      deposit("a", "A-7", 7700, "05/08/2024", "05/08/2025", { status: "closed", closedOn: day("05/08/2025") }),
+      deposit("b", "", 9400, "06/08/2025", "06/08/2026"),
+    ];
+    const { bs } = yearOf({ transactions, opening: { ...OPENING, o9: { account: "investments", amount: 7700 } }, fds });
+    const at = bs.right.rows.findIndex((r) => r.label === "Investments (fixed deposits)");
+    assert.deepEqual(lines(bs.right).slice(at, at + 3), [
+      ["Investments (fixed deposits)", null, null, null],
+      ["·Receipt no. A-7, 05/08/2024 to 05/08/2025", 7700, null, null],
+      ["·First Bank, 06/08/2025 to 06/08/2026", null, 9400, 9400],
+    ]);
+    agrees(bs);
   });
 
   it("names what is outstanding, prepaid and receivable", () => {

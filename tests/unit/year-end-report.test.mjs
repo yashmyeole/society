@@ -129,7 +129,7 @@ describe("depreciation", () => {
     const accounts = books({}, { chart, opening: { ...OPENING, d: { account: "custom:dues", amount: 640 } } });
     assert.ok(!assetRegister(accounts, chart).some((a) => a.name === "Member dues"));
     assert.deepEqual(notAssets(accounts, chart), [{ name: "Member dues", kind: "members" }]);
-    assert.deepEqual(accounts.assets.filter((l) => l.label === "Member dues").map((l) => [l.group, l.amount]), [["Other assets", 640]]);
+    assert.deepEqual(accounts.assets.filter((l) => l.label === "Member dues").map((l) => [l.group, l.amount]), [["Members' dues", 640]]);
     assert.deepEqual(notAssets(books(), chart), [], "nothing to say once it holds nothing");
   });
 
