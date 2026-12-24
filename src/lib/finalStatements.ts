@@ -254,6 +254,8 @@ export function yearLabelBefore(label: string): string {
   return start ? `${start - 1}-${start}` : "Last year";
 }
 
+const loose = (key: string) => key.trim().replace(/\s+/g, " ").toLowerCase();
+
 function incomeExpenditure(input: StatementsInput, start: number): Statement {
   const { accounts, previous, year } = input;
   const last = lastYearOf(input);
@@ -261,7 +263,13 @@ function incomeExpenditure(input: StatementsInput, start: number): Statement {
 
   const linesOf = (side: "income" | "expenditure", word: "To" | "By"): StatementRow[] => {
     const now = new Map(accounts[side].map((l) => [l.key, l]));
-    const before = new Map((last?.[side] || []).map((l) => [l.key, l]));
+    // A name typed in other capitals than this year's is the same line.
+    const spelling = new Map([...now.keys()].map((key) => [loose(key), key]));
+    const before = new Map<string, { label: string; amount: number }>();
+    (last?.[side] || []).forEach((l) => {
+      const key = now.has(l.key) ? l.key : (spelling.get(loose(l.key)) ?? l.key);
+      before.set(key, { label: l.label, amount: round2((before.get(key)?.amount || 0) + l.amount) });
+    });
     const row = (key: string, strip = ""): StatementRow => ({
       label: `${word} ${(now.get(key) || before.get(key))?.label.slice(strip.length)}`,
       previous: before.get(key)?.amount,

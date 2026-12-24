@@ -10,10 +10,12 @@ import { useYearAccess } from "@/context/SocietyAccess";
 import { loadSocietyRecords, loadYearTransactions } from "@/lib/access";
 import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
 import { activeEntries, describeEntry } from "@/lib/entries";
-import { type ChartConfig, type Journal, type OpeningBalanceItem, chartOfYear, unpaidOfLastYear } from "@/lib/accounts";
+import { type AccountsResult, type ChartConfig, type Journal, type OpeningBalanceItem, chartOfYear, unpaidOfLastYear } from "@/lib/accounts";
 import { type BankAccount, MAIN_BANK, bankAccounts, bankAccountsOf, bankIdOf } from "@/lib/banks";
 import { isBankMethod } from "@/lib/cash";
-import { getFinancialYearRange } from "@/lib/memberDues";
+import { accountsOfRecords, ownExpenseNames, unpaidElsewhere } from "@/lib/expenseNames";
+import { type LastYearFigures, lastYearExpenditure } from "@/lib/finalStatements";
+import { findPreviousYear, getFinancialYearRange } from "@/lib/memberDues";
 import { Modal } from "@/components/Modal";
 import { DatePicker } from "@/components/DatePicker";
 import { SearchableSelect } from "@/components/SearchableSelect";
@@ -54,6 +56,7 @@ import {
   orderMembersByFlat,
 } from "@/lib/memberDues";
 import { isEmail, mailtoLink } from "@/lib/send";
+import { loadYearRecords } from "@/lib/useYearData";
 import { PAYMENT_METHOD_LABELS, receiptMessage, receiptSubject } from "@/lib/receiptMessage";
 
 interface Member {
@@ -104,6 +107,7 @@ interface FinancialYear {
   chartSnapshot?: ChartConfig | null;
   openingBalances?: Record<string, OpeningBalanceItem>;
   journals?: Record<string, Omit<Journal, "id">>;
+  lastYearFigures?: LastYearFigures | null;
 }
 
 interface Society {
@@ -279,6 +283,8 @@ export default function TransactionsPage() {
     null,
   );
   const [year, setYear] = useState<FinancialYear | null>(null);
+  /** The books of the year before, when its figures weren't typed in. */
+  const [previous, setPrevious] = useState<{ label: string; accounts: AccountsResult } | null>(null);
   const [members, setMembers] = useState<Member[]>([]);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [loading, setLoading] = useState(true);
@@ -414,6 +420,31 @@ export default function TransactionsPage() {
     else setIsExpenseModalOpen(true);
   }, [loading, canEdit]);
 
+  // Last year's expense names, for "Add expense". Read after the page itself.
+  const needsPrevious = !!year && canEdit && !Object.keys(year.lastYearFigures || {}).length;
+  useEffect(() => {
+    if (!needsPrevious || !ownerId) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const years = (await loadSocietyRecords<{ year?: string; createdAt?: number }>("financialYears", societyId, ownerId)).map(
+          (y) => ({ ...y, year: y.year || "" }),
+        );
+        const current = years.find((y) => y.id === yearId);
+        const before = current && findPreviousYear(years, current);
+        const accounts = before ? accountsOfRecords(await loadYearRecords(societyId, before.id, ownerId)) : null;
+        if (!cancelled) setPrevious(before && accounts ? { label: before.year, accounts } : null);
+      } catch (error) {
+        // The usual heads are there without it.
+        console.error("Error reading last year's expense names:", error);
+      }
+    })();
+    return () => {
+      cancelled = true;
+      setPrevious(null);
+    };
+  }, [needsPrevious, ownerId, societyId, yearId]);
+
   const monthLabel = (m: string) => {
     if (m === "all") return "All months";
     const [y, mm] = m.split("-");
@@ -522,18 +553,44 @@ export default function TransactionsPage() {
       }).items,
     [year, society, transactions],
   );
-  /** The usual heads, after those that are only there to pay an amount of last year under its own name. */
-  const expenseHeadOptions = (every = false) => [
-    ...unpaid
-      .filter((u) => u.own && (every || u.left > 0.004))
-      .map((u) => ({ value: u.head, label: u.left > 0.004 ? `${u.head} – last year's unpaid ${formatMoney(u.left)}` : `${u.head} (last year's)` })),
-    ...expenseTypeOptions,
-  ];
+  const ownNames = useMemo(
+    () =>
+      year
+        ? ownExpenseNames({
+            chart: chartOfYear(year, society?.accounts),
+            lastYear: lastYearExpenditure({ year, previous }),
+            used: transactions.filter((t) => t.transactionType === "expense").map((t) => t.expenseType || ""),
+          })
+        : [],
+    [year, society, previous, transactions],
+  );
+  /**
+   * First what is there only to pay an amount of last year under its own
+   * name, then the names last year's account has of its own, then the usual heads.
+   */
+  const expenseHeadOptions = (every = false) => {
+    const owed = unpaid.filter((u) => u.own && (every || u.left > 0.004));
+    return [
+      ...owed.map((u) => ({
+        value: u.head,
+        label: u.left > 0.004 ? `${u.head} – last year's unpaid ${formatMoney(u.left)}` : `${u.head} (last year's)`,
+      })),
+      ...ownNames
+        .filter((name) => !owed.some((u) => u.head.trim().toLowerCase() === name.trim().toLowerCase()))
+        .map((name) => ({ value: name, label: name })),
+      ...expenseTypeOptions,
+    ];
+  };
   const unpaidUnder = (head: string) => unpaid.reduce((sum, u) => (u.head === head && u.left > 0 ? sum + u.left : sum), 0);
-  const unpaidHint = (head: string) =>
-    unpaidUnder(head) > 0.004
-      ? `${formatMoney(unpaidUnder(head))} was left unpaid last year. This payment clears it first; only what is paid above it counts as this year's expense.`
+  const unpaidHint = (head: string) => {
+    if (unpaidUnder(head) > 0.004) {
+      return `${formatMoney(unpaidUnder(head))} was left unpaid last year. This payment clears it first; only what is paid above it counts as this year's expense.`;
+    }
+    const other = unpaidElsewhere(head, unpaid, chartOfYear(year, society?.accounts));
+    return other
+      ? `${formatMoney(other.left)} was left unpaid last year under “${other.head}”. If this payment is for that, choose “${other.head}” instead.`
       : undefined;
+  };
 
   /** vendorId / tdsAmount / tdsSection of an expense (none for TDS payments and contra). */
   const tdsRecord = (value: TdsValue, head: string) => {
