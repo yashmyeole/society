@@ -31,11 +31,13 @@ import {
   type StatementsInput,
   buildFinalStatements,
   entriesUpTo,
+  lastYearExpenditure,
   lastYearHeads,
   statementTable,
 } from "@/lib/finalStatements";
 import { formatMoney } from "@/lib/format";
 import { getFinancialYearRange } from "@/lib/memberDues";
+import { missingProvisions, provisionLabel } from "@/lib/provisions";
 import { type ExcelTable, fileName } from "@/lib/tableExcel";
 import { type FileKind, saveTables } from "@/lib/reportFiles";
 import { AutoDownload } from "@/components/AutoDownload";
@@ -245,6 +247,13 @@ export default function FinalAccountsPage() {
   const asAudited =
     chart.defaults === 1 && accounts.income.filter((l) => isReserveHead(l.label) && !chart.heads?.[headKey("income", l.label)]);
   const notDepreciated = accounts.yearOver ? assetRegister(accounts, chart, rates).filter((a) => a.worked > 0 && a.depreciation < 0.005) : [];
+  const notProvided =
+    accounts.yearOver && canEdit
+      ? missingProvisions(
+          { chart, journals: data.year?.journals, lastYear: lastYearExpenditure(input), opening: data.year?.openingBalances },
+          accounts,
+        )
+      : [];
   const maybeBought = purchasesInExpenses(accounts, chart);
   // Only once last year is over: until then it has no closing balances to start from.
   const lastYearClosed = lastYearInApp && !!previousAccounts?.yearOver;
@@ -502,6 +511,20 @@ export default function FinalAccountsPage() {
               and waiting to be charged.
             </Alert>
           )}
+          {notProvided.length > 0 && (
+            <Alert
+              tone="info"
+              title={`Are there provisions for ${data.year?.year}?`}
+              action={
+                <Link href={`${base}/adjustments?add=provisions`} className="btn btn-secondary btn-sm">
+                  Add provisions
+                </Link>
+              }
+            >
+              {lastYear} had {notProvided.map((p) => `${provisionLabel(p.name)} ${formatMoney(p.lastYear)}`).join(", ")}. This
+              year has nothing for {notProvided.length === 1 ? "it" : "them"} yet.
+            </Alert>
+          )}
           {asAudited && asAudited.length > 0 && (
             <Alert tone="info" title="Shown as it was audited">
               This year was locked when {asAudited.map((l) => l.label).join(", ")} still counted as income. In years that
@@ -542,6 +565,14 @@ export default function FinalAccountsPage() {
                   {lastYearTyped ? "Change them" : `Enter the figures of ${lastYear}`}
                 </button>
               )}
+            </p>
+          )}
+          {canEdit && (
+            <p className="no-print mt-1 text-sm text-slate-600">
+              This year&apos;s provisions (audit fee, education fund, sinking fund …) are entered in Adjustments.{" "}
+              <Link href={`${base}/adjustments?add=provisions`} className="link">
+                Add or change them
+              </Link>
             </p>
           )}
           <PrintHint className="mt-3" />

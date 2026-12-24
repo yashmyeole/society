@@ -29,7 +29,7 @@ import {
   openingsFromLastYear,
 } from "@/lib/banks";
 import { neverWearsOut } from "@/lib/assetNames";
-import { incomeTypeOptions } from "@/lib/transactionHeads";
+import { expenseTypeOptions, incomeTypeOptions } from "@/lib/transactionHeads";
 import {
   ADVANCE_REFUND_EXPENSE_TYPE,
   INTEREST_HEAD_ID,
@@ -187,7 +187,10 @@ export interface JournalLine {
   account: string;
   debit: number;
   credit: number;
-  /** Outstanding expenses: whose unpaid amount it takes off ("exp:…"), when no other line says so. */
+  /**
+   * Outstanding expenses: the expense ("exp:…") whose unpaid amount this is,
+   * when the other line has another name ("Provision Audit Fee") or none.
+   */
   head?: string | null;
 }
 
@@ -425,7 +428,7 @@ export function unpaidOfLastYear<T extends AccountsTransaction>({
     const item = items.get(key) || {
       head,
       names: [head, ...(own ? custom.names || [] : [])],
-      own: !forHead,
+      own: !forHead || !expenseTypeOptions.some((o) => o.value === head),
       account: o.account,
       for: forHead,
       note: "",
@@ -986,10 +989,13 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
     });
   }
   owed.forEach((u) => {
-    if (!u.for) return;
-    const now = postings
-      .filter((p) => p.source === "journal" && p.lines.some((l) => l.account === u.for && l.amount > 0))
-      .reduce((sum, p) => sum - p.lines.reduce((x, l) => (l.account === "payables" && !l.head && l.amount < 0 ? x + l.amount : x), 0), 0);
+    if (u === notSplit) return;
+    /** This year's unpaid amount of the same kind in an adjustment. */
+    const again = (p: Posting) => {
+      const isFor = p.lines.some((l) => l.account === u.for && l.amount > 0);
+      return p.lines.reduce((x, l) => (l.account === u.account && l.amount < 0 && (!u.for || (l.head ? l.head === u.for : isFor)) ? x - l.amount : x), 0);
+    };
+    const now = postings.filter((p) => p.source === "journal").reduce((sum, p) => sum + again(p), 0);
     if (now < 0.005) return;
     checks.push({
       tone: "info",
@@ -1078,7 +1084,7 @@ export function closingAsOpening(
               ? (Number(l.debit) || 0) - (Number(l.credit) || 0)
               : (Number(l.credit) || 0) - (Number(l.debit) || 0);
             if (Math.abs(amount) < 0.005) return;
-            items.push({ account, amount: round2(amount), head: other?.account || null, note: j.narration || "" });
+            items.push({ account, amount: round2(amount), head: l.head || other?.account || null, note: j.narration || "" });
             rest -= amount;
           });
       });

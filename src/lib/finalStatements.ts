@@ -234,10 +234,16 @@ export function typedLastYear(figures: LastYearFigures | null | undefined): Figu
  * that is the audited account, and the year may be only partly entered
  * here. Otherwise from its own books, when it is kept in the app.
  */
-function lastYearOf({ previous, year }: StatementsInput): Figures | null {
+function lastYearOf({ previous, year }: Pick<StatementsInput, "previous" | "year">): Figures | null {
   const typed = typedLastYear(year.lastYearFigures);
   if (typed.income.length || typed.expenditure.length) return typed;
   return hasBooks(previous?.accounts) ? previous.accounts : null;
+}
+
+/** Last year's expenditure in the order of the statement, for the form of this year's provisions (provisions.ts). */
+export function lastYearExpenditure(input: Pick<StatementsInput, "previous" | "year">): Array<{ label: string; amount: number }> {
+  const compare = compareHeads(new Set());
+  return [...(lastYearOf(input)?.expenditure || [])].sort((a, b) => compare(a.key, b.key)).map(({ label, amount }) => ({ label, amount }));
 }
 
 /** "2025-2026" → "2024-2025", "2025-26" → "2024-25". */
@@ -378,7 +384,7 @@ function sharesIssued(members: StatementsInput["members"], capital: number, asOf
 
 /** What an outstanding, prepaid or accrued amount is for: the head of the adjustment that made it. */
 const ACCRUAL_LABELS: Record<string, (head: string) => string> = {
-  payables: (head) => `${head} payable`,
+  payables: (head) => (/^prov(ision)?\b/i.test(head) ? head : `${head} payable`),
   prepaid: (head) => `Prepaid ${head}`,
   accruedIncome: (head) => `${head} receivable`,
   incomeInAdvance: (head) => `${head} received in advance`,

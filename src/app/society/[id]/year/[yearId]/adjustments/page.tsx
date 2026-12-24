@@ -1,11 +1,12 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { Icon } from "@/components/Icon";
 import { Modal } from "@/components/Modal";
 import { DatePicker } from "@/components/DatePicker";
+import { ProvisionsDialog } from "@/components/ProvisionsDialog";
 import { Alert, Badge, EmptyState, Field, PageHeader, PageLoader, Section } from "@/components/ui";
 import { useAuth } from "@/context/AuthContext";
 import { useYearAccess } from "@/context/SocietyAccess";
@@ -19,17 +20,19 @@ import {
 } from "@/lib/accounts";
 import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
 import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
+import { lastYearExpenditure, yearLabelBefore } from "@/lib/finalStatements";
 import { formatMoney } from "@/lib/format";
 import { INTEREST_HEAD_NAME, getFinancialYearRange } from "@/lib/memberDues";
+import { PROVISION_PRESET } from "@/lib/provisions";
 import { expenseTypeOptions, incomeTypeOptions } from "@/lib/transactionHeads";
-import { chartFor } from "@/lib/useAccounts";
+import { chartFor, useAccounts, usePreviousAccounts } from "@/lib/useAccounts";
 import { useYearData } from "@/lib/useYearData";
 
 const footerClass = "flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end";
 const round2 = (n: number) => Math.round(n * 100) / 100;
 
 type PresetId =
-  | "outstanding"
+  | "provision"
   | "prepaid"
   | "accrued"
   | "advance-income"
@@ -67,13 +70,11 @@ const nameOf = (account: string, chart: ChartConfig) => accountInfo(account, cha
 
 const PRESETS: Preset[] = [
   {
-    id: "outstanding",
-    title: "Bill for this year, not yet paid",
-    hint: "E.g. March's electricity bill paid in April. Counts as this year's expense and stays in the balance sheet until it is paid; the payment next year then doesn't count again.",
-    needs: ["expense"],
-    reverseNextYear: true,
-    lines: (f) => [dr(f.expense, f.amount), cr("payables", f.amount)],
-    narration: (f, c) => `${nameOf(f.expense, c)} for the year, payable at year end`,
+    // Has a form of its own, for all of them at once (ProvisionsDialog).
+    id: "provision",
+    title: "Provision, or a bill for this year not yet paid",
+    hint: "",
+    needs: [],
   },
   {
     id: "prepaid",
@@ -160,7 +161,8 @@ const PRESETS: Preset[] = [
 
 type Form = {
   id?: string;
-  preset: PresetId;
+  /** "": not chosen yet. */
+  preset: PresetId | "";
   date: string;
   narration: string;
   amount: string;
@@ -183,8 +185,11 @@ export default function AdjustmentsPage() {
   const { user } = useAuth();
   const { canEdit } = useYearAccess();
   const chart = chartFor(data);
+  const accounts = useAccounts(data);
+  const previousAccounts = usePreviousAccounts(data);
   const range = getFinancialYearRange(data.year?.year);
   const [form, setForm] = useState<Form | null>(null);
+  const [provisions, setProvisions] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -231,7 +236,28 @@ export default function AdjustmentsPage() {
   const funds = bsChoices.filter((c) => c.type === "fund" && !c.id.startsWith("reserve:"));
   const assets = bsChoices.filter((c) => c.id === "fixedAssets" || (c.id.startsWith("custom:") && ["Fixed assets", "Other assets"].includes(c.group)));
 
-  const preset = PRESETS.find((p) => p.id === form?.preset) || PRESETS[0];
+  const preset = PRESETS.find((p) => p.id === form?.preset);
+
+  // The final accounts link here with ?add=provisions. Once, when the data is there.
+  const linkHandled = useRef(false);
+  useEffect(() => {
+    if (data.loading || linkHandled.current || !canEdit) return;
+    linkHandled.current = true;
+    if (new URLSearchParams(window.location.search).get("add") !== "provisions") return;
+    window.history.replaceState(null, "", window.location.pathname);
+    setProvisions(true);
+  }, [data.loading, canEdit]);
+
+  const lastYear = useMemo(
+    () =>
+      data.year
+        ? lastYearExpenditure({
+            year: data.year,
+            previous: data.previousYear && previousAccounts ? { label: data.previousYear.year, accounts: previousAccounts } : null,
+          })
+        : [],
+    [data.year, data.previousYear, previousAccounts],
+  );
 
   const fields = (f: Form): PresetFields => ({
     amount: round2(Number(f.amount) || 0),
@@ -260,7 +286,7 @@ export default function AdjustmentsPage() {
   const openNew = () => {
     setError("");
     setForm({
-      preset: "outstanding",
+      preset: "",
       date: range ? formatDate(range.end - 86400000) : formatDate(Date.now()),
       narration: "",
       amount: "",
@@ -364,6 +390,10 @@ export default function AdjustmentsPage() {
   const edit = (id: string) => {
     const j = data.year?.journals?.[id];
     if (!j) return;
+    if (j.preset === PROVISION_PRESET) {
+      setProvisions(true);
+      return;
+    }
     setError("");
     // Edits always use the line editor so nothing is lost.
     setForm({
@@ -417,12 +447,17 @@ export default function AdjustmentsPage() {
     <div className="page">
       <PageHeader
         title="Adjustments"
-        description="Year-end entries that aren't receipts or payments: bills not yet paid, income earned but not received, depreciation, interest added to FDs, transfers to funds. They go into the final accounts only."
+        description="Year-end entries that aren't receipts or payments: provisions and bills not yet paid, income earned but not received, depreciation, interest added to FDs, transfers to funds. They go into the final accounts only."
         actions={
           canEdit && (
-            <button type="button" className="btn btn-primary" onClick={openNew}>
-              <Icon name="plus" /> Add adjustment
-            </button>
+            <>
+              <button type="button" className="btn btn-secondary" onClick={openNew}>
+                <Icon name="plus" /> Add adjustment
+              </button>
+              <button type="button" className="btn btn-primary" onClick={() => setProvisions(true)}>
+                <Icon name="plus" /> Add provisions
+              </button>
+            </>
           )
         }
       />
@@ -431,7 +466,7 @@ export default function AdjustmentsPage() {
           <EmptyState
             icon="file"
             title="No adjustments"
-            description="Add them when closing the year, as the auditor advises."
+            description="Add them when closing the year, as the auditor advises. For the audit fee, education fund and sinking fund, press “Add provisions”."
           />
         ) : (
           <ul className="divide-y divide-slate-100">
@@ -473,6 +508,7 @@ export default function AdjustmentsPage() {
                           <td className={l.credit ? "pl-6" : ""}>
                             {l.credit ? "To " : ""}
                             {nameOf(l.account, chart)}
+                            {l.head ? ` – ${nameOf(l.head, chart)}` : ""}
                             {l.debit ? " Dr" : ""}
                           </td>
                           <td className="num w-28">{l.debit ? formatMoney(l.debit) : ""}</td>
@@ -504,8 +540,14 @@ export default function AdjustmentsPage() {
                   id="adj-preset"
                   className="input"
                   value={form.preset}
-                  onChange={(e) => setForm({ ...form, preset: e.target.value as PresetId })}
+                  onChange={(e) => {
+                    if (e.target.value === "provision") {
+                      setForm(null);
+                      setProvisions(true);
+                    } else setForm({ ...form, preset: e.target.value as PresetId | "" });
+                  }}
                 >
+                  <option value="">Choose…</option>
                   {PRESETS.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.title}
@@ -514,190 +556,215 @@ export default function AdjustmentsPage() {
                 </select>
               </Field>
             )}
-            {!form.id && <p className="-mt-2 text-sm text-slate-500">{preset.hint}</p>}
+            {preset && (
+              <>
+                {!form.id && <p className="-mt-2 text-sm text-slate-500">{preset.hint}</p>}
 
-            <div className="grid gap-4 sm:grid-cols-2">
-              <Field label="Date" required>
-                <DatePicker required value={form.date} onChange={(v) => setForm({ ...form, date: v })} />
-              </Field>
-              {form.preset !== "free" && (
-                <Field label="Amount (₹)" htmlFor="adj-amount" required>
-                  <input
-                    id="adj-amount"
-                    className="input"
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    inputMode="decimal"
-                    value={form.amount}
-                    onChange={(e) => setForm({ ...form, amount: e.target.value })}
-                  />
-                </Field>
-              )}
-              {preset.needs.includes("expense") && form.preset !== "free" && (
-                <Field label="Expense head" htmlFor="adj-expense">
-                  {accountSelect(form.expense, (v) => setForm({ ...form, expense: v }), expenseHeads, "Expense head", "adj-expense")}
-                </Field>
-              )}
-              {preset.needs.includes("income") && form.preset !== "free" && (
-                <Field label="Income head" htmlFor="adj-income">
-                  {accountSelect(form.income, (v) => setForm({ ...form, income: v }), incomeHeads, "Income head", "adj-income")}
-                </Field>
-              )}
-              {preset.needs.includes("asset") && form.preset !== "free" && (
-                <Field label="Asset" htmlFor="adj-asset">
-                  {accountSelect(form.asset, (v) => setForm({ ...form, asset: v }), assets.map((a) => a.id), "Asset", "adj-asset")}
-                </Field>
-              )}
-              {preset.needs.includes("fund") && form.preset !== "free" && (
-                <Field label="Fund" htmlFor="adj-fund" hint={funds.length ? undefined : "Add funds in “Last year's figures” first."}>
-                  {accountSelect(form.fund, (v) => setForm({ ...form, fund: v }), funds.map((f) => f.id), "Fund", "adj-fund")}
-                </Field>
-              )}
-              {preset.needs.includes("credit") && form.preset !== "free" && (
-                <Field label="Interest goes to" htmlFor="adj-credit">
-                  {accountSelect(
-                    form.credit,
-                    (v) => setForm({ ...form, credit: v }),
-                    [
-                      "inc:F.D.R. Interest",
-                      "inc:Bank Interest",
-                      ...funds.map((f) => f.id),
-                      ...(form.preset === "tds-bank" ? ["investments"] : []),
-                    ],
-                    "Interest goes to",
-                    "adj-credit",
-                  )}
-                </Field>
-              )}
-            </div>
-
-            {form.preset === "free" && (
-              <div className="space-y-2">
-                <div className="grid grid-cols-[1fr_7rem_7rem_2rem] gap-2 text-xs font-semibold text-slate-500">
-                  <span>Account</span>
-                  <span className="text-right">Debit</span>
-                  <span className="text-right">Credit</span>
-                  <span />
-                </div>
-                {form.lines.map((l, i) => (
-                  <div key={i} className="grid grid-cols-[1fr_7rem_7rem_2rem] gap-2">
-                    <select
-                      aria-label={`Account, line ${i + 1}`}
-                      className="input"
-                      value={l.account}
-                      onChange={(e) => {
-                        const lines = [...form.lines];
-                        lines[i] = { ...l, account: e.target.value };
-                        setForm({ ...form, lines });
-                      }}
-                    >
-                      <option value="">Choose…</option>
-                      <optgroup label="Income">
-                        {incomeHeads.map((h) => (
-                          <option key={h} value={h}>
-                            {nameOf(h, chart)}
-                          </option>
-                        ))}
-                      </optgroup>
-                      <optgroup label="Expenditure">
-                        {expenseHeads.map((h) => (
-                          <option key={h} value={h}>
-                            {nameOf(h, chart)}
-                          </option>
-                        ))}
-                      </optgroup>
-                      <optgroup label="Balance sheet">
-                        {bsChoices.map((c) => (
-                          <option key={c.id} value={c.id}>
-                            {c.name}
-                          </option>
-                        ))}
-                      </optgroup>
-                      {l.account && !allAccounts.includes(l.account) && <option value={l.account}>{nameOf(l.account, chart)}</option>}
-                    </select>
-                    {(["debit", "credit"] as const).map((side) => (
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <Field label="Date" required>
+                    <DatePicker required value={form.date} onChange={(v) => setForm({ ...form, date: v })} />
+                  </Field>
+                  {form.preset !== "free" && (
+                    <Field label="Amount (₹)" htmlFor="adj-amount" required>
                       <input
-                        key={side}
-                        aria-label={`${side}, line ${i + 1}`}
-                        className="input text-right"
+                        id="adj-amount"
+                        className="input"
                         type="number"
                         min="0"
                         step="0.01"
                         inputMode="decimal"
-                        value={l[side]}
-                        onChange={(e) => {
-                          const lines = [...form.lines];
-                          lines[i] = { ...l, [side]: e.target.value };
-                          setForm({ ...form, lines });
-                        }}
+                        value={form.amount}
+                        onChange={(e) => setForm({ ...form, amount: e.target.value })}
                       />
+                    </Field>
+                  )}
+                  {preset.needs.includes("expense") && form.preset !== "free" && (
+                    <Field label="Expense head" htmlFor="adj-expense">
+                      {accountSelect(form.expense, (v) => setForm({ ...form, expense: v }), expenseHeads, "Expense head", "adj-expense")}
+                    </Field>
+                  )}
+                  {preset.needs.includes("income") && form.preset !== "free" && (
+                    <Field label="Income head" htmlFor="adj-income">
+                      {accountSelect(form.income, (v) => setForm({ ...form, income: v }), incomeHeads, "Income head", "adj-income")}
+                    </Field>
+                  )}
+                  {preset.needs.includes("asset") && form.preset !== "free" && (
+                    <Field label="Asset" htmlFor="adj-asset">
+                      {accountSelect(form.asset, (v) => setForm({ ...form, asset: v }), assets.map((a) => a.id), "Asset", "adj-asset")}
+                    </Field>
+                  )}
+                  {preset.needs.includes("fund") && form.preset !== "free" && (
+                    <Field label="Fund" htmlFor="adj-fund" hint={funds.length ? undefined : "Add funds in “Last year's figures” first."}>
+                      {accountSelect(form.fund, (v) => setForm({ ...form, fund: v }), funds.map((f) => f.id), "Fund", "adj-fund")}
+                    </Field>
+                  )}
+                  {preset.needs.includes("credit") && form.preset !== "free" && (
+                    <Field label="Interest goes to" htmlFor="adj-credit">
+                      {accountSelect(
+                        form.credit,
+                        (v) => setForm({ ...form, credit: v }),
+                        [
+                          "inc:F.D.R. Interest",
+                          "inc:Bank Interest",
+                          ...funds.map((f) => f.id),
+                          ...(form.preset === "tds-bank" ? ["investments"] : []),
+                        ],
+                        "Interest goes to",
+                        "adj-credit",
+                      )}
+                    </Field>
+                  )}
+                </div>
+
+                {form.preset === "free" && (
+                  <div className="space-y-2">
+                    <div className="grid grid-cols-[1fr_7rem_7rem_2rem] gap-2 text-xs font-semibold text-slate-500">
+                      <span>Account</span>
+                      <span className="text-right">Debit</span>
+                      <span className="text-right">Credit</span>
+                      <span />
+                    </div>
+                    {form.lines.map((l, i) => (
+                      <div key={i} className="grid grid-cols-[1fr_7rem_7rem_2rem] gap-2">
+                        <select
+                          aria-label={`Account, line ${i + 1}`}
+                          className="input"
+                          value={l.account}
+                          onChange={(e) => {
+                            const lines = [...form.lines];
+                            lines[i] = { ...l, account: e.target.value };
+                            setForm({ ...form, lines });
+                          }}
+                        >
+                          <option value="">Choose…</option>
+                          <optgroup label="Income">
+                            {incomeHeads.map((h) => (
+                              <option key={h} value={h}>
+                                {nameOf(h, chart)}
+                              </option>
+                            ))}
+                          </optgroup>
+                          <optgroup label="Expenditure">
+                            {expenseHeads.map((h) => (
+                              <option key={h} value={h}>
+                                {nameOf(h, chart)}
+                              </option>
+                            ))}
+                          </optgroup>
+                          <optgroup label="Balance sheet">
+                            {bsChoices.map((c) => (
+                              <option key={c.id} value={c.id}>
+                                {c.name}
+                              </option>
+                            ))}
+                          </optgroup>
+                          {l.account && !allAccounts.includes(l.account) && <option value={l.account}>{nameOf(l.account, chart)}</option>}
+                        </select>
+                        {(["debit", "credit"] as const).map((side) => (
+                          <input
+                            key={side}
+                            aria-label={`${side}, line ${i + 1}`}
+                            className="input text-right"
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            inputMode="decimal"
+                            value={l[side]}
+                            onChange={(e) => {
+                              const lines = [...form.lines];
+                              lines[i] = { ...l, [side]: e.target.value };
+                              setForm({ ...form, lines });
+                            }}
+                          />
+                        ))}
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-icon btn-sm"
+                          aria-label={`Remove line ${i + 1}`}
+                          disabled={form.lines.length <= 2}
+                          onClick={() => setForm({ ...form, lines: form.lines.filter((_, k) => k !== i) })}
+                        >
+                          <Icon name="x" />
+                        </button>
+                      </div>
                     ))}
                     <button
                       type="button"
-                      className="btn btn-ghost btn-icon btn-sm"
-                      aria-label={`Remove line ${i + 1}`}
-                      disabled={form.lines.length <= 2}
-                      onClick={() => setForm({ ...form, lines: form.lines.filter((_, k) => k !== i) })}
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => setForm({ ...form, lines: [...form.lines, { account: "", debit: "", credit: "" }] })}
                     >
-                      <Icon name="x" />
+                      <Icon name="plus" /> Add line
                     </button>
+                    <label className="flex items-center gap-2 text-sm text-slate-700">
+                      <input
+                        type="checkbox"
+                        checked={form.reverseNextYear}
+                        onChange={(e) => setForm({ ...form, reverseNextYear: e.target.checked })}
+                      />
+                      Take it into next year, so that it doesn&apos;t count again there (outstanding, prepaid or accrued items)
+                    </label>
                   </div>
-                ))}
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  onClick={() => setForm({ ...form, lines: [...form.lines, { account: "", debit: "", credit: "" }] })}
-                >
-                  <Icon name="plus" /> Add line
-                </button>
-                <label className="flex items-center gap-2 text-sm text-slate-700">
+                )}
+
+                <Field label="Narration" htmlFor="adj-narration" hint={form.preset !== "free" ? "Leave empty for the standard wording." : undefined}>
                   <input
-                    type="checkbox"
-                    checked={form.reverseNextYear}
-                    onChange={(e) => setForm({ ...form, reverseNextYear: e.target.checked })}
+                    id="adj-narration"
+                    className="input"
+                    value={form.narration}
+                    placeholder={form.preset !== "free" ? preset.narration?.(fields(form), chart) : "What this adjustment is for"}
+                    onChange={(e) => setForm({ ...form, narration: e.target.value })}
                   />
-                  Take it into next year, so that it doesn&apos;t count again there (outstanding, prepaid or accrued items)
-                </label>
-              </div>
-            )}
+                </Field>
 
-            <Field label="Narration" htmlFor="adj-narration" hint={form.preset !== "free" ? "Leave empty for the standard wording." : undefined}>
-              <input
-                id="adj-narration"
-                className="input"
-                value={form.narration}
-                placeholder={form.preset !== "free" ? preset.narration?.(fields(form), chart) : "What this adjustment is for"}
-                onChange={(e) => setForm({ ...form, narration: e.target.value })}
-              />
-            </Field>
-
-            {preview.length > 0 && form.preset !== "free" && (
-              <div className="rounded-lg bg-slate-50 p-3 text-sm text-slate-700">
-                {preview.map((l, i) => (
-                  <div key={i} className="flex justify-between gap-3">
-                    <span className={l.credit ? "pl-6" : ""}>
-                      {l.credit ? "To " : ""}
-                      {nameOf(l.account, chart)}
-                      {l.debit ? " Dr" : ""}
-                    </span>
-                    <span className="tabular">{formatMoney(l.debit || l.credit)}</span>
+                {preview.length > 0 && form.preset !== "free" && (
+                  <div className="rounded-lg bg-slate-50 p-3 text-sm text-slate-700">
+                    {preview.map((l, i) => (
+                      <div key={i} className="flex justify-between gap-3">
+                        <span className={l.credit ? "pl-6" : ""}>
+                          {l.credit ? "To " : ""}
+                          {nameOf(l.account, chart)}
+                          {l.debit ? " Dr" : ""}
+                        </span>
+                        <span className="tabular">{formatMoney(l.debit || l.credit)}</span>
+                      </div>
+                    ))}
                   </div>
-                ))}
-              </div>
+                )}
+              </>
             )}
             {error && <Alert tone="danger">{error}</Alert>}
             <div className={footerClass}>
               <button type="button" className="btn btn-secondary" onClick={() => setForm(null)}>
                 Back
               </button>
-              <button type="submit" className="btn btn-primary" disabled={busy}>
+              <button type="submit" className="btn btn-primary" disabled={busy || !preset}>
                 {busy ? "Saving…" : "Save"}
               </button>
             </div>
           </form>
         )}
       </Modal>
+
+      {provisions && accounts && range && (
+        <ProvisionsDialog
+          societyId={societyId}
+          yearId={yearId}
+          label={data.year?.year || ""}
+          lastLabel={data.previousYear?.year || yearLabelBefore(data.year?.year || "")}
+          date={range.end - 86400000}
+          chart={chart}
+          accounts={accounts}
+          journals={data.year?.journals}
+          opening={data.year?.openingBalances}
+          lastYear={lastYear}
+          byEmail={user?.email || ""}
+          onClose={() => setProvisions(false)}
+          onSaved={() => {
+            setProvisions(false);
+            data.reload();
+          }}
+        />
+      )}
     </div>
   );
 }
