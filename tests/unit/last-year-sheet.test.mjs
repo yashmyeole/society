@@ -3,11 +3,12 @@
 // Every name and amount is made up.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { buildAccounts } from "../../src/lib/accounts.ts";
+import { buildAccounts, closingAsOpening, headKey, openingDifferences } from "../../src/lib/accounts.ts";
 import { bankAccounts, bankOpenings } from "../../src/lib/banks.ts";
 import { buildFinalStatements } from "../../src/lib/finalStatements.ts";
-import { lastYearSheet, newItemProblem, sheetTotals, sheetUpdates } from "../../src/lib/lastYearSheet.ts";
+import { isSurplusName, lastYearSheet, newItemProblem, savedSurplus, sheetTotals, sheetUpdates, surplusBalance } from "../../src/lib/lastYearSheet.ts";
 import { buildYearStatements, membersCarriedForward, membersOnFirstDay } from "../../src/lib/memberDues.ts";
+import { buildTallyBooks } from "../../src/lib/tally.ts";
 import { ledgerOf } from "../../src/components/LedgerTable.tsx";
 
 const at = (d, m, y) => new Date(y, m - 1, d).getTime();
@@ -66,7 +67,7 @@ describe("the form", () => {
     const saved = lines.filter((l) => l.amount).map((l) => [l.side, l.label, l.note, l.amount]);
     assert.deepEqual(saved, [
       ["liabilities", "Share capital", "", 5000],
-      ["liabilities", "Outstanding expenses and creditors", "Audit of last year", 2500],
+      ["liabilities", "A/c & audit fee", "Audit of last year", 2500],
       ["assets", "Cash in hand", "", 300],
       ["assets", "First Bank", "", 7000],
       ["assets", "Deposits paid (electricity, water …)", "Water meter", 900],
@@ -89,13 +90,13 @@ describe("the form", () => {
   it("works out the Income & Expenditure A/c as the final accounts do, surplus or deficit", () => {
     const lines = sheetOf();
     const totals = sheetTotals(lines, { dues: 400, advances: 100 });
-    assert.deepEqual(totals, { liabilities: 7600, assets: 9700, surplus: 2100, total: 9700 });
+    assert.deepEqual(totals, { liabilities: 9700, assets: 9700, surplus: 2100, difference: 0 });
     assert.equal(booksOf(YEAR, CHART).accounts.openingGeneralFund, totals.surplus);
 
     const year = { ...YEAR, openingBalances: { ...YEAR.openingBalances, o1: { account: "shareCapital", amount: 9000 } } };
     const deficit = sheetTotals(sheetOf(year), { dues: 400, advances: 100 });
     assert.equal(deficit.surplus, -1900);
-    assert.equal(deficit.total, 11600);
+    assert.deepEqual([deficit.liabilities, deficit.assets], [11600, 11600]);
     assert.equal(booksOf(year, CHART).accounts.openingGeneralFund, -1900);
   });
 });
@@ -157,7 +158,7 @@ describe("saving it", () => {
     assert.equal(last("right", "Office cupboard"), 2000);
     assert.equal(last("right", "Shares of the federation"), 500);
     assert.equal(bs.left.previousTotal, bs.right.previousTotal, "the last-year column agrees on both sides");
-    assert.equal(bs.left.previousTotal, sheetTotals(sheetOf(year, chart), { dues: 400, advances: 100 }).total, "and is the total the form showed");
+    assert.equal(bs.left.previousTotal, sheetTotals(sheetOf(year, chart), { dues: 400, advances: 100 }).liabilities, "and is the total the form showed");
     // Paying last year's bill this year isn't this year's expense.
     assert.ok(accounts.postings.some((p) => p.source === "opening-reversal" && p.lines.some((l) => l.account === "exp:Water Bill" && l.amount === -600)));
   });
@@ -178,6 +179,131 @@ describe("saving it", () => {
     assert.match(newItemProblem([...item({ name: "Lift fund" }), ...item({ name: "Lift Fund" })], lines), /already in the list/);
     assert.equal(newItemProblem(item({ name: "Lift fund" }), lines), "");
     assert.equal(newItemProblem(item({ amount: 0 }), lines), "", "an empty line is simply left out");
+  });
+});
+
+describe("outstanding liabilities & provision", () => {
+  const unpaid = (lines) => lines.filter((l) => l.account === "payables").map((l) => [l.label, l.head, l.amount, !!l.named]);
+
+  it("has a line for the audit fee and one for the education fund, then the others", () => {
+    assert.deepEqual(unpaid(sheetOf({ year: "2020-2021" })), [
+      ["A/c & audit fee", AUDIT, 0, true],
+      ["Education fund", "exp:Education Fund", 0, true],
+      ["Other outstanding expenses", "", 0, false],
+    ]);
+    const year = { openingBalances: { a: { account: "payables", amount: 70, head: "exp:Water Bill" }, b: { account: "payables", amount: 30, head: "exp:Education Fund" }, c: { account: "payables", amount: 5 } } };
+    assert.deepEqual(unpaid(sheetOf(year)), [
+      ["A/c & audit fee", AUDIT, 0, true],
+      ["Education fund", "exp:Education Fund", 30, true],
+      ["Other outstanding expenses", "exp:Water Bill", 70, false],
+      ["Other outstanding expenses", "", 5, false],
+    ]);
+  });
+
+  it("saves each for its head, so it stands under its name and its payment isn't this year's expense", () => {
+    const { updates } = save(sheetOf({ year: "2020-2021" }), { "payables:exp:Audit Fee & A/C Fee": { amount: 900 }, "payables:exp:Education Fund": { amount: 40 } });
+    assert.deepEqual(Object.values(updates), [
+      { account: "payables", amount: 900, head: AUDIT, note: "" },
+      { account: "payables", amount: 40, head: "exp:Education Fund", note: "" },
+    ]);
+    const { year, chart } = apply({ year: "2020-2021" }, CHART, updates);
+    const rows = booksOf(year, chart).bs.left.rows;
+    const at = rows.findIndex((r) => r.label === "Outstanding liabilities & provision");
+    assert.deepEqual(rows.slice(at + 1, at + 4).map((r) => [r.label, r.previous]), [["Audit Fee & A/C Fee payable", 900], ["Education Fund payable", 40], ["Advances from members", 100]]);
+  });
+
+  it("leaves the education fund out where the society keeps it as a fund", () => {
+    const chart = { funds: { ed: { name: "Education and training fund" } }, heads: { [headKey("expense", "Education Fund")]: "fund:ed" } };
+    assert.deepEqual(unpaid(sheetOf({ year: "2020-2021" }, chart)).map(([label]) => label), ["A/c & audit fee", "Other outstanding expenses"]);
+  });
+});
+
+describe("the Income & Expenditure A/c, typed", () => {
+  const members = { dues: 400, advances: 100 };
+  const saveFund = (year, typed, chart = CHART, changes = {}) =>
+    sheetUpdates({ societyId: "s", yearId: "y", lines: sheetOf(year, chart), typed: typedAs(sheetOf(year, chart), changes), surplus: { saved: savedSurplus(year.openingBalances), typed }, newKey: () => "k", now: 1 });
+
+  it("is saved in its two printed lines and read back", () => {
+    const { updates, changed } = saveFund(YEAR, { last: 2600, year: -500 });
+    assert.deepEqual(updates, {
+      "financialYears/y/openingBalances/surplusLast": { account: "generalFund", amount: 2600, head: null, note: "As per last balance sheet" },
+      "financialYears/y/openingBalances/surplusYear": { account: "generalFund", amount: -500, head: null, note: "Current year deficit" },
+    });
+    assert.equal(changed.length, 2);
+    const { year } = apply(YEAR, CHART, updates);
+    assert.deepEqual(savedSurplus(year.openingBalances), { last: 2600, year: -500 });
+    assert.equal(surplusBalance(savedSurplus(year.openingBalances)), 2100);
+    assert.deepEqual(saveFund(year, { last: 2600, year: -500 }), { updates: {}, changed: [] }, "nothing is written again");
+    assert.ok(!sheetOf(year).some((l) => l.account === "generalFund"), "and it isn't listed among the other lines");
+    // Emptied, it is worked out again.
+    const cleared = apply(year, CHART, saveFund(year, { last: null, year: null }).updates).year;
+    assert.equal(surplusBalance(savedSurplus(cleared.openingBalances)), null);
+    assert.equal(booksOf(cleared, CHART).accounts.openingGeneralFund, 2100);
+  });
+
+  it("agrees with the printed total: nothing else changes in the accounts", () => {
+    const { year } = apply(YEAR, CHART, saveFund(YEAR, { last: 2600, year: -500 }).updates);
+    const before = booksOf(YEAR, CHART);
+    const after = booksOf(year, CHART);
+    assert.equal(sheetTotals(sheetOf(year), members, 2100).difference, 0);
+    assert.equal(after.accounts.openingDifference, 0);
+    assert.deepEqual(after.bs, before.bs);
+    assert.deepEqual(after.accounts.trial, before.accounts.trial);
+    assert.deepEqual(after.accounts.checks, before.accounts.checks);
+  });
+
+  for (const [name, last, gap, side, other] of [
+    ["the assets are more", 1700, 400, "left", "right"],
+    ["the liabilities are more", 2350, -250, "right", "left"],
+    ["it was a deficit", -300, 2400, "left", "right"],
+  ]) {
+    it(`shows the gap on its own line when ${name}`, () => {
+      const { year } = apply(YEAR, CHART, saveFund(YEAR, { last, year: null }).updates);
+      const totals = sheetTotals(sheetOf(year), members, last);
+      assert.deepEqual([totals.surplus, totals.difference], [last, gap]);
+      const { accounts, bs } = booksOf(year, CHART);
+      assert.deepEqual([accounts.openingGeneralFund, accounts.openingDifference], [last, gap]);
+      const line = bs[side].rows.find((r) => r.label === "Difference in opening balances");
+      assert.deepEqual([line.previous, line.amount], [Math.abs(gap), Math.abs(gap)]);
+      assert.ok(!bs[other].rows.some((r) => r.label === "Difference in opening balances"));
+      assert.equal(bs.left.previousTotal, bs.right.previousTotal);
+      assert.equal(bs.left.total, bs.right.total);
+      assert.equal(accounts.totalLiabilities, accounts.totalAssets);
+      const sum = (key) => Math.round(accounts.trial.reduce((s, r) => s + r[key], 0) * 100) / 100;
+      assert.equal(sum("debit"), sum("credit"), "the trial balance agrees");
+      assert.equal(accounts.checks.filter((c) => /two sides of last year's balance sheet/.test(c.text)).length, 1);
+      assert.ok(!accounts.checks.some((c) => /Difference in opening balances comes to/.test(c.text)));
+      // Tally gets it as a suspense ledger, and its opening balances still total zero.
+      const books = buildTallyBooks({ result: accounts, chart: CHART, demands: [], statements: new Map(), transactions: [], bankLedgers: { bank: "Demo Bank" }, memberLedger: () => "", yearStart: at(1, 4, 2020) });
+      assert.equal(books.ledgers.find((l) => l.name === "Difference in opening balances").parent, "Suspense A/c");
+      assert.ok(Math.abs(books.ledgers.reduce((s, l) => s + l.opening, 0)) < 0.005);
+    });
+  }
+
+  it("a gap that is never put right goes into the next year as a gap, not as surplus", () => {
+    const { year } = apply(YEAR, CHART, saveFund(YEAR, { last: 1700, year: null }).updates);
+    const { accounts } = booksOf(year, CHART);
+    const items = closingAsOpening(accounts);
+    assert.ok(!items.some((i) => i.account === "generalFund"));
+    assert.equal(items.find((i) => i.account === "openingDifference").amount, -400);
+    assert.deepEqual(openingDifferences(accounts, { ...items, surplusLast: { account: "generalFund", amount: 1 } }, CHART), []);
+  });
+
+  it("takes over an item the society had added for it", () => {
+    for (const name of ["Income and Expenditure", "Income & Expenditure A/c", "INCOME AND EXPENDITURE A/C"]) assert.ok(isSurplusName(name), name);
+    for (const name of ["Income received in advance", "Other income", "Expenditure payable"]) assert.ok(!isSurplusName(name), name);
+    const chart = { ...CHART, custom: { ...CHART.custom, ie: { name: "Income and Expenditure", side: "liability" } } };
+    const year = { ...YEAR, openingBalances: { ...YEAR.openingBalances, mine: { account: "custom:ie", amount: 2100 } } };
+    const own = sheetOf(year, chart).filter((l) => l.surplus);
+    assert.deepEqual(own.map((l) => [l.label, l.amount]), [["Income and Expenditure", 2100]]);
+    const { updates } = saveFund(year, { last: 2100, year: null }, chart, { [own[0].id]: { amount: 0 } });
+    const moved = apply(year, chart, updates);
+    assert.ok(!("mine" in moved.year.openingBalances));
+    const { bs, accounts } = booksOf(moved.year, moved.chart);
+    assert.equal(accounts.openingDifference, 0);
+    assert.ok(!bs.left.rows.some((r) => r.label === "Income and Expenditure"));
+    assert.equal(bs.left.rows.find((r) => r.label === "As per last balance sheet").previous, 2100);
+    assert.match(newItemProblem([{ kind: "owed", name: "Income & Expenditure", head: "", amount: 5 }], sheetOf()), /its own lines/);
   });
 });
 

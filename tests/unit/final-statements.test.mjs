@@ -273,7 +273,7 @@ describe("balance sheet", () => {
       ["Sinking fund", 40000, 40000, null],
       ["·Add: Current year", null, 1200, 41200],
       ["Members' contribution to land & building", 500000, null, 500000],
-      ["Current liabilities & provision", null, null, null],
+      ["Outstanding liabilities & provision", null, null, null],
       [`·${AUDIT} payable`, 5000, 5500, null],
       ["·Advances from members", 100, 0, 5500],
     ]);
@@ -454,7 +454,7 @@ describe("balance sheet", () => {
     };
     const { bs } = yearOf({ journals });
     assert.deepEqual(lines(bs.left).slice(-4), [
-      ["Current liabilities & provision", null, null, null],
+      ["Outstanding liabilities & provision", null, null, null],
       [`·${AUDIT} payable`, 5000, 5500, null],
       ["·Electric Bill payable", null, 1300, null],
       ["·Advances from members", 100, 0, 6800],

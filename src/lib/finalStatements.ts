@@ -437,7 +437,9 @@ function balanceSheet({ accounts, statements, members, chart, demands, fds }: St
   };
 
   // Members are shown as dues and advances, the general fund with its workings.
-  const listed = [...accounts.assets, ...accounts.liabilities].filter((l) => l.account && l.account !== "members");
+  const listed = [...accounts.assets, ...accounts.liabilities].filter(
+    (l) => l.account && l.account !== "members" && l.account !== "openingDifference",
+  );
   const group = (name: string) =>
     listed.filter((l) => l.group === name).flatMap((l) => (ACCRUAL_LABELS[l.account as string] ? byHead : (id: string) => [itemOf(id)])(l.account as string));
 
@@ -552,6 +554,14 @@ function balanceSheet({ accounts, statements, members, chart, demands, fds }: St
     ];
   };
 
+  // Last year's balance sheet as typed doesn't agree: the gap, on the side that is short.
+  const openingGap = (side: 1 | -1): StatementRow[] => {
+    const gap = accounts.balances.get("openingDifference");
+    const amount = round2(-side * (gap?.closing || 0));
+    if (!gap || amount <= 0.004) return [];
+    return ownRows({ label: gap.info.name, account: gap.info.id, previous: round2(-side * gap.opening), amount, steps: [] });
+  };
+
   // In the order of the statutory form: capital, reserve and other funds,
   // deposits, current liabilities; cash and bank, investments, deposits,
   // fixed assets, what is still to come in.
@@ -561,12 +571,13 @@ function balanceSheet({ accounts, statements, members, chart, demands, fds }: St
     ...group("Funds").flatMap((item) => ownRows(item)),
     ...group("Other liabilities").flatMap((item) => ownRows(item)),
     ...group("Deposits received").flatMap((item) => ownRows(item)),
-    ...groupRows("Current liabilities & provision", [
+    ...groupRows("Outstanding liabilities & provision", [
       ...group("Current liabilities"),
       ...membersItem("Advances from members", openingAdvances, advances),
       ...membersItem("Receipts not linked to a member", 0, -unlinked),
     ]),
     ...generalFund(1),
+    ...openingGap(1),
   ];
   const right = [
     ...groupRows(
@@ -584,6 +595,7 @@ function balanceSheet({ accounts, statements, members, chart, demands, fds }: St
     ]),
     ...group("Suspense").flatMap((item) => ownRows(item)),
     ...generalFund(-1),
+    ...openingGap(-1),
   ];
   const side = (title: string, rows: StatementRow[]): StatementSide => ({
     title,

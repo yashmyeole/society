@@ -68,6 +68,8 @@ export const SYSTEM_ACCOUNTS: Record<string, Omit<AccountInfo, "id">> = {
   tdsPayable: { name: "TDS payable to the government", type: "liability", group: "Current liabilities" },
   incomeInAdvance: { name: "Income received in advance", type: "liability", group: "Current liabilities" },
   generalFund: { name: "Income & expenditure account", type: "equity", group: "Capital" },
+  // Not entered: what the two sides of last year's balance sheet differ by (see openingGeneralFund).
+  openingDifference: { name: "Difference in opening balances", type: "asset", group: "Suspense" },
 };
 
 /** Accounts whose opening items can reverse themselves on the first day. */
@@ -317,7 +319,7 @@ export function accountChoices(chart?: ChartConfig, opts: { members?: boolean } 
   // A society with a reserve fund of its own keeps to that one.
   const ownReserve = Object.values(chart?.funds || {}).some(isOwnReserveFund);
   Object.keys(SYSTEM_ACCOUNTS).forEach((id) => {
-    if (id === "generalFund" || id === "bank" || id === "cash") return;
+    if (id === "generalFund" || id === "openingDifference" || id === "bank" || id === "cash") return;
     if (id === "members" && !opts.members) return;
     if (id === "reserveFund") {
       if (!ownReserve) list.push(accountInfo(id, chart));
@@ -408,7 +410,13 @@ export interface AccountsResult {
   assets: StatementLineOut[];
   totalLiabilities: number;
   totalAssets: number;
+  /**
+   * Balance of the Income & Expenditure account on the first day (+ surplus):
+   * as typed from last year's balance sheet, else what makes its sides equal.
+   */
   openingGeneralFund: number;
+  /** As typed, it leaves the opening balances apart by this: + the liabilities are short, − the assets. */
+  openingDifference: number;
   members: { dues: number; advances: number; booksNet: number; statementsNet: number; unlinked: number };
   /** The Reserve Fund's parts, then the society's funds. `account`: its ledger. */
   funds: Array<{ id: string; account: string; name: string; opening: number; added: number; used: number; closing: number }>;
@@ -445,8 +453,13 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
   let membersOpening = 0;
   input.statements.forEach((st) => (membersOpening += Number(st.openingDue) || 0));
   addOpening("members", round2(membersOpening));
+  let typedFund: number | null = null;
   Object.entries(input.opening || {}).forEach(([id, item]) => {
     const amount = Number(item.amount) || 0;
+    if (item.account === "generalFund") {
+      typedFund = round2((typedFund ?? 0) + amount);
+      return;
+    }
     if (!item.account || !amount) return;
     const info = accountInfo(item.account, chart);
     addOpening(item.account, isDebitNature(info.type) ? amount : -amount);
@@ -466,6 +479,15 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
       });
     }
   });
+
+  // The Income & Expenditure account balances the opening balance sheet. When
+  // it was typed from the printed copy and the sides then differ, a figure is
+  // missing or wrong: the gap stands on its own line, never inside the surplus.
+  let openingNet = 0;
+  opening.forEach((amount) => (openingNet += amount));
+  const openingGeneralFund = typedFund ?? round2(openingNet);
+  if (Math.abs(openingNet - openingGeneralFund) > 0.004) addOpening("openingDifference", openingGeneralFund - openingNet);
+  const openingDifference = round2(-(opening.get("openingDifference") || 0)) || 0;
 
   // Entries --------------------------------------------------------------------
   input.transactions.forEach((t) => {
@@ -583,11 +605,6 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
   });
   balances.forEach((r) => (r.closing = round2(r.opening + r.debit - r.credit)));
 
-  // Opening general fund balances the opening balance sheet.
-  let openingNet = 0;
-  opening.forEach((amount) => (openingNet += amount));
-  const openingGeneralFund = round2(openingNet);
-
   // Income & expenditure -----------------------------------------------------------------
   const income: StatementLineOut[] = [];
   const expenditure: StatementLineOut[] = [];
@@ -655,7 +672,9 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
       if (account === "members" || account === "generalFund") return;
       if (Math.abs(r.closing) < 0.005 && Math.abs(r.opening) < 0.005) return;
       const line = { key: account, label: r.info.name, group: r.info.group, account };
-      if (isDebitNature(r.info.type)) assets.push({ ...line, amount: r.closing });
+      // The gap between the sides stands on the side that is short.
+      if (account === "openingDifference" && r.closing < 0) liabilities.push({ ...line, amount: -r.closing });
+      else if (isDebitNature(r.info.type)) assets.push({ ...line, amount: r.closing });
       else liabilities.push({ ...line, amount: round2(-r.closing) });
     });
   const membersAt = assets.findIndex((l) => l.group === "Cash and bank");
@@ -737,6 +756,14 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
 
   // Checks -------------------------------------------------------------------------------------
   const checks: AccountsResult["checks"] = [];
+  if (Math.abs(openingDifference) > 0.004) {
+    checks.push({
+      tone: "warning",
+      text: `The two sides of last year's balance sheet don't agree: its ${openingDifference > 0 ? "assets" : "liabilities"} are ${formatSigned(
+        Math.abs(openingDifference),
+      )} more. An amount is missing or wrong in “Last year's figures”; until it is put right, the balance sheet shows this as “Difference in opening balances”.`,
+    });
+  }
   const contra = balances.get("contra")?.closing || 0;
   if (Math.abs(contra) > 0.004) {
     checks.push({
@@ -747,7 +774,7 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
     });
   }
   balances.forEach((r, account) => {
-    if (["cash", "members", "contra"].includes(account) || r.closing > -0.005) return;
+    if (["cash", "members", "contra", "openingDifference"].includes(account) || r.closing > -0.005) return;
     if (r.info.type !== "asset") return;
     checks.push({
       tone: "warning",
@@ -824,6 +851,7 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
     totalLiabilities,
     totalAssets,
     openingGeneralFund,
+    openingDifference,
     members: { dues: round2(dues), advances: round2(advances), booksNet, statementsNet: round2(statementsNet), unlinked },
     funds,
     trial,
@@ -883,7 +911,8 @@ export function openingDifferences(
     return totals;
   };
   const last = sum(closingAsOpening(previous));
-  const now = sum(Object.values(opening || {}));
+  // The Income & Expenditure account is compared by itself (closingGeneralFund).
+  const now = sum(Object.values(opening || {}).filter((o) => o.account !== "generalFund"));
   return Array.from(new Set([...last.keys(), ...now.keys()]))
     .map((account) => ({
       account,

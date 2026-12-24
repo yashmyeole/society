@@ -11,7 +11,8 @@
  *   Bank accounts       financialYears/{id}/bankOpeningBalance, bankOpenings (banks.ts)
  *   Members             each member's own opening balance (memberDues.ts): only shown here
  *   Everything else     financialYears/{id}/openingBalances
- *   Income & Expenditure A/c: what makes the two sides equal, worked out
+ *   Income & Expenditure A/c: typed in its two printed lines (SURPLUS_ITEMS,
+ *   among the openingBalances); left empty, it is what makes the two sides equal
  */
 import {
   ACCRUAL_ACCOUNTS,
@@ -20,6 +21,7 @@ import {
   type OpeningBalanceItem,
   accountChoices,
   accountInfo,
+  headAccount,
   isDebitNature,
 } from "@/lib/accounts";
 import { type BankAccount, bankLedger, bankOpeningPath } from "@/lib/banks";
@@ -45,9 +47,22 @@ export interface SheetLine {
   /** Outstanding, prepaid …: can name the head it is for. */
   accrual: boolean;
   head: string;
+  /** A line of its own for one head (PROVISIONS): what it is for needn't be asked. */
+  named?: boolean;
+  /** An item the society added for its Income & Expenditure A/c, before that could be typed. */
+  surplus?: boolean;
   /** As saved now. */
   amount: number;
 }
+
+/** "Outstanding liabilities & provision" as auditors print it: unpaid amounts with a line of their own. */
+export const PROVISIONS: Array<{ label: string; head: string }> = [
+  { label: "A/c & audit fee", head: "Audit Fee & A/C Fee" },
+  { label: "Education fund", head: "Education Fund" },
+];
+
+/** The society's own name for the Income & Expenditure A/c. */
+export const isSurplusName = (name: string) => /^\s*income\s*(&|and|\/)?\s*exp/i.test(name);
 
 /** The order of the printed balance sheet. */
 const GROUPS: Record<SheetSide, string[]> = {
@@ -79,6 +94,9 @@ export function lastYearSheet({
   });
   const choices = accountChoices(chart).map((c) => c.id);
   const ownAssets = choices.some((id) => id.startsWith("custom:") && accountInfo(id, chart).group === "Fixed assets");
+  // Its two lines are read by savedSurplus.
+  saved.delete("generalFund");
+  const provisions = PROVISIONS.map((p) => ({ ...p, head: `exp:${p.head}`, own: headAccount(chart, "expense", p.head, []) === `exp:${p.head}` }));
   const accounts = Array.from(new Set([...choices, ...saved.keys()])).filter(
     (id) =>
       saved.has(id) ||
@@ -87,20 +105,35 @@ export function lastYearSheet({
       (id !== "contra" && !(id === "fixedAssets" && ownAssets)),
   );
 
-  const lineOf = (account: string, item?: [string, OpeningBalanceItem]): SheetLine => {
+  const lineOf = (account: string, item?: [string, OpeningBalanceItem], provision?: (typeof provisions)[number]): SheetLine => {
     const info = accountInfo(account, chart);
     return {
-      id: item ? `item:${item[0]}` : account,
+      id: item ? `item:${item[0]}` : provision ? `${account}:${provision.head}` : account,
       side: isDebitNature(info.type) ? "assets" : "liabilities",
       group: info.group,
-      label: info.name,
+      label: provision?.label || (account === "payables" ? "Other outstanding expenses" : info.name),
       note: item?.[1].note || "",
       account,
       itemId: item?.[0],
       accrual: isAccrual(account),
-      head: item?.[1].head || "",
+      head: item?.[1].head || provision?.head || "",
+      ...(provision ? { named: true } : {}),
+      ...(/^(custom|fund):/.test(account) && isSurplusName(info.name) ? { surplus: true } : {}),
       amount: round2(Number(item?.[1].amount) || 0),
     };
+  };
+  /** Unpaid amounts: the audit fee and the education fund by name, then the others. */
+  const unpaid = (): SheetLine[] => {
+    const items = saved.get("payables") || [];
+    const provisionOf = (item: [string, OpeningBalanceItem]) => provisions.find((p) => p.head === item[1].head);
+    const others = items.filter((item) => !provisionOf(item));
+    return [
+      ...provisions.flatMap((p) => {
+        const own = items.filter((item) => provisionOf(item) === p);
+        return own.length ? own.map((item) => lineOf("payables", item, p)) : p.own ? [lineOf("payables", undefined, p)] : [];
+      }),
+      ...(others.length ? others : [undefined]).map((item) => lineOf("payables", item)),
+    ];
   };
   const money = (account: string, label: string, amount: number, bankId?: string): SheetLine => ({
     id: account,
@@ -118,12 +151,41 @@ export function lastYearSheet({
   const lines = [
     money("cash", "Cash in hand", cashOpening),
     ...banks.map((b) => money(bankLedger(b.id), banks.length > 1 ? b.name : "Bank balance", openings[b.id] || 0, b.id)),
-    ...accounts.flatMap((account) => (saved.get(account) || [undefined]).map((item) => lineOf(account, item))),
+    ...accounts.flatMap((account) =>
+      account === "payables" ? unpaid() : (saved.get(account) || [undefined]).map((item) => lineOf(account, item)),
+    ),
   ];
   // The other lines keep the order of the accounts within their group.
   const place = (l: SheetLine) => (l.side === "assets" ? 100 : 0) + GROUPS[l.side].indexOf(l.group);
   return lines.map((line, i) => ({ line, i })).sort((a, b) => place(a.line) - place(b.line) || a.i - b.i).map(({ line }) => line);
 }
+
+// ---- the Income & Expenditure A/c ----------------------------------------------
+
+/**
+ * Its two printed lines, + surplus and − deficit: the balance "as per last
+ * balance sheet", and the result of the year added to it or taken off.
+ * Both null: not typed, worked out.
+ */
+export interface Surplus {
+  last: number | null;
+  year: number | null;
+}
+
+/** Where they are kept in openingBalances, each with the account "generalFund". */
+export const SURPLUS_ITEMS: Record<keyof Surplus, string> = { last: "surplusLast", year: "surplusYear" };
+
+export function savedSurplus(items: Record<string, OpeningBalanceItem> | null | undefined): Surplus {
+  const of = (part: keyof Surplus) => {
+    const item = items?.[SURPLUS_ITEMS[part]];
+    return item ? round2(Number(item.amount) || 0) : null;
+  };
+  return { last: of("last"), year: of("year") };
+}
+
+/** The balance the two lines come to; null when it isn't typed. */
+export const surplusBalance = ({ last, year }: Surplus): number | null =>
+  last === null && year === null ? null : round2((last || 0) + (year || 0));
 
 // ---- items the balance sheet has and the app doesn't yet ----------------------
 
@@ -174,6 +236,7 @@ export function newItemProblem(added: NewItem[], lines: SheetLine[]): string {
       if (item.amount) return "Write the name of each item you added.";
       continue;
     }
+    if (isSurplusName(name)) return "The Income & Expenditure A/c has its own lines below: enter it there.";
     const taken = lines.some((l) => same(l.label, name)) || named.some((n) => same(n, name)) || (item.kind === "fund" && RESERVE_FUND.test(name));
     if (taken) return `${name} is already in the list: enter its amount there.`;
     named.push(name);
@@ -184,20 +247,27 @@ export function newItemProblem(added: NewItem[], lines: SheetLine[]): string {
 // ---- totals ------------------------------------------------------------------
 
 export interface SheetTotals {
+  /** What each side comes to, the Income & Expenditure A/c included. */
   liabilities: number;
   assets: number;
   /** The Income & Expenditure A/c: + surplus (a liability), − deficit (an asset). */
   surplus: number;
-  /** What both sides come to. */
-  total: number;
+  /** As typed, it leaves the sides apart by this: + the liabilities are short, − the assets. */
+  difference: number;
 }
 
-export function sheetTotals(amounts: Array<{ side: SheetSide; amount: number }>, members: { dues: number; advances: number }): SheetTotals {
+/** `typed`: the balance of the Income & Expenditure A/c, or null to work it out as what makes the sides equal. */
+export function sheetTotals(
+  amounts: Array<{ side: SheetSide; amount: number }>,
+  members: { dues: number; advances: number },
+  typed: number | null = null,
+): SheetTotals {
   const of = (side: SheetSide) => amounts.reduce((s, a) => (a.side === side ? s + a.amount : s), 0);
   const liabilities = round2(of("liabilities") + members.advances);
   const assets = round2(of("assets") + members.dues);
-  const surplus = round2(assets - liabilities);
-  return { liabilities, assets, surplus, total: Math.max(liabilities, assets) };
+  const surplus = typed ?? round2(assets - liabilities);
+  const sides = { liabilities: round2(liabilities + Math.max(surplus, 0)), assets: round2(assets + Math.max(-surplus, 0)) };
+  return { ...sides, surplus, difference: round2(sides.assets - sides.liabilities) };
 }
 
 // ---- saving --------------------------------------------------------------------
@@ -217,6 +287,7 @@ export function sheetUpdates({
   lines,
   typed,
   added = [],
+  surplus,
   newKey,
   now = Date.now(),
 }: {
@@ -226,6 +297,8 @@ export function sheetUpdates({
   /** Line id → what the form holds. A line that isn't there stays as it is. */
   typed: Record<string, TypedLine>;
   added?: NewItem[];
+  /** The Income & Expenditure A/c: as saved, and as the form holds it. */
+  surplus?: { saved: Surplus; typed: Surplus };
   newKey: (path: string) => string;
   now?: number;
 }): { updates: Record<string, unknown>; changed: Array<{ name: string; before: number; after: number }> } {
@@ -245,6 +318,17 @@ export function sheetUpdates({
     else if (line.account === "cash") updates[`financialYears/${yearId}/cashOpeningBalance`] = amount;
     else if (!line.itemId) create({ account: line.account, amount, head: head || null, note: "" });
     else updates[`${itemsPath}/${line.itemId}`] = amount ? { account: line.account, amount, head: head || null, note: line.note } : null;
+  });
+
+  (Object.keys(SURPLUS_ITEMS) as Array<keyof Surplus>).forEach((part) => {
+    if (!surplus) return;
+    const before = surplus.saved[part];
+    const typedAmount = surplus.typed[part];
+    const after = typedAmount === null ? null : round2(typedAmount);
+    if (before === after || (before !== null && after !== null && !differ(before, after))) return;
+    const name = part === "last" ? "As per last balance sheet" : `Current year ${(after ?? before ?? 0) < 0 ? "deficit" : "surplus"}`;
+    changed.push({ name: `Income & Expenditure A/c: ${name.charAt(0).toLowerCase()}${name.slice(1)}`, before: before || 0, after: after || 0 });
+    updates[`${itemsPath}/${SURPLUS_ITEMS[part]}`] = after === null ? null : { account: "generalFund", amount: after, head: null, note: name };
   });
 
   added.forEach((item) => {

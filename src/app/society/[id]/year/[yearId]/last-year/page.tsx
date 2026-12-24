@@ -28,7 +28,7 @@ import { cashBalances } from "@/lib/cash";
 import { formatDate } from "@/lib/dateFormat";
 import { type StatementsInput, lastYearHeads, typedLastYear, yearLabelBefore } from "@/lib/finalStatements";
 import { formatMoney, formatMoneyShort } from "@/lib/format";
-import { STANDARD_FUNDS, lastYearSheet, sheetTotals } from "@/lib/lastYearSheet";
+import { STANDARD_FUNDS, isSurplusName, lastYearSheet, savedSurplus, sheetTotals, surplusBalance } from "@/lib/lastYearSheet";
 import {
   formatMemberLocation,
   getFinancialYearRange,
@@ -77,7 +77,9 @@ export default function LastYearPage() {
   const choices = useMemo(() => accountChoices(chart), [chart]);
 
   // ---- last year's income and expenditure ----------------------------------------
-  const [typing, setTyping] = useState<"sheet" | "income" | "dues" | null>(null);
+  const [typing, setTyping] = useState<"sheet" | "income" | null>(null);
+  /** The members' list can be opened from the balance sheet form too, on top of it. */
+  const [typingDues, setTypingDues] = useState(false);
   const yearChart = chartFor(data);
   const statementsInput = useMemo<StatementsInput | null>(
     () =>
@@ -152,6 +154,10 @@ export default function LastYearPage() {
       return;
     }
     const isFund = form.kind === "fund";
+    if (!preset && !accountForm?.id && isSurplusName(form.name)) {
+      setError("The Income & Expenditure A/c has its own lines: enter it in the balance sheet at the top of this page.");
+      return;
+    }
     const id = (form as { id?: string }).id || newKey(`societies/${societyId}/accounts/${isFund ? "funds" : "custom"}`);
     const path = `societies/${societyId}/accounts/${isFund ? "funds" : "custom"}/${id}`;
     const existing = isFund ? chart.funds?.[id] : chart.custom?.[id];
@@ -348,12 +354,14 @@ export default function LastYearPage() {
     if (!data.previousYear || !forward) return;
     const { items, money } = forward;
     const label = `FY ${data.previousYear.year}`;
+    // With them the Income & Expenditure A/c, if it was typed: last year's books give it.
+    const entered = Object.keys(data.year?.openingBalances || {}).length;
     const questions = [
       ...(previous && !previous.yearOver
         ? [`${label} isn't over yet: its balances as on today are copied. Bring them forward again after its last day.`]
         : []),
-      ...(openingItems.length && items.length
-        ? [`Replace the ${openingItems.length} balance${openingItems.length === 1 ? "" : "s"} entered here with ${label}'s ${previous?.yearOver ? "closing " : ""}balances?`]
+      ...(entered && items.length
+        ? [`Replace the ${entered} balance${entered === 1 ? "" : "s"} entered here with ${label}'s ${previous?.yearOver ? "closing " : ""}balances?`]
         : []),
       ...(money.some((m) => m.now)
         ? [`These change too:\n${money.map((m) => `${m.name}: ${formatMoney(m.now)} → ${formatMoney(m.last)}`).join("\n")}`]
@@ -457,7 +465,11 @@ export default function LastYearPage() {
   };
   const owing = openingDues.filter((m) => m.opening > 0).length;
   const ahead = openingDues.filter((m) => m.opening < 0).length;
-  const totals = sheetTotals(sheet, members);
+  const surplus = savedSurplus(data.year?.openingBalances);
+  const surplusTyped = surplusBalance(surplus);
+  const totals = sheetTotals(sheet, members, surplusTyped);
+  /** Added as an item of its own when this account couldn't be typed: the form moves it. */
+  const ownSurplus = surplusTyped === null ? sheet.find((l) => l.surplus && l.amount) : undefined;
   const firstDay = formatDate(range.start);
   const lastDay = formatDate(range.start - 1);
   const lastYear = data.previousYear?.year || yearLabelBefore(data.year?.year || "");
@@ -466,7 +478,7 @@ export default function LastYearPage() {
   const typed = typedLastYear(data.year?.lastYearFigures);
   const lastYearTyped = typed.income.length + typed.expenditure.length;
   const typedTotal = (side: "income" | "expenditure") => formatMoney(typed[side].reduce((s, l) => s + l.amount, 0));
-  const sheetEntered = openingItems.length > 0 || sheet.some((l) => l.amount);
+  const sheetEntered = surplusTyped !== null || openingItems.length > 0 || sheet.some((l) => l.amount);
   const lastMembers = previous?.balances.get("members")?.closing || 0;
   const membersDiffer = lastYearInApp && previous.yearOver && Math.abs(lastMembers - (members.dues - members.advances)) > 0.004;
   /** Heads an amount outstanding or paid in advance can be for. */
@@ -481,6 +493,10 @@ export default function LastYearPage() {
     setTyping(null);
     data.reload();
   };
+  const openSheet = () => {
+    setError("");
+    setTyping("sheet");
+  };
   const forwardButton = (primary: boolean) =>
     canEdit &&
     forward &&
@@ -489,14 +505,26 @@ export default function LastYearPage() {
         <Icon name="swap" /> Bring forward from FY {data.previousYear?.year}
       </button>
     );
-  /** One line of the balance sheet; `from` says where a figure without a pencil is kept. */
-  const row = (key: string, name: string, note: React.ReactNode, side: "liabilities" | "assets", amount: number, itemId?: string) => (
+  /** One line of the balance sheet. `edit`: a figure that isn't an item of its own opens its form. */
+  const row = (
+    key: string,
+    name: string,
+    note: React.ReactNode,
+    side: "liabilities" | "assets",
+    amount: number,
+    { itemId, edit }: { itemId?: string; edit?: () => void } = {},
+  ) => (
     <tr key={key}>
       <td>{name}</td>
       <td className="text-sm text-slate-500">{note || "—"}</td>
       <td className="num">{side === "liabilities" ? formatMoney(amount) : ""}</td>
       <td className="num">{side === "assets" ? formatMoney(amount) : ""}</td>
       <td className="w-px whitespace-nowrap">
+        {edit && canEdit && (
+          <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label={`Edit ${name}`} onClick={edit}>
+            <Icon name="edit" />
+          </button>
+        )}
         {itemId && canEdit && (
           <>
             <button
@@ -534,12 +562,30 @@ export default function LastYearPage() {
           l.label,
           l.account === "cash" || l.bankId
             ? "also the opening balance in Cash & bank"
-            : [l.note, l.head ? `for ${accountInfo(l.head, chart).name}` : ""].filter(Boolean).join(" · "),
+            : [l.note, l.head && !l.named ? `for ${accountInfo(l.head, chart).name}` : ""].filter(Boolean).join(" · "),
           side,
           l.amount,
-          l.itemId,
+          { itemId: l.itemId },
         ),
       );
+  const surplusRow = () => {
+    const kind = totals.surplus < 0 ? "deficit" : "surplus";
+    const note =
+      surplusTyped === null
+        ? `${kind} so far: the difference, worked out`
+        : [
+            `as per last balance sheet ${formatMoney(surplus.last || 0)}`,
+            surplus.year ? `${surplus.year < 0 ? "less deficit" : "add surplus"} of the year ${formatMoney(Math.abs(surplus.year))}` : "",
+          ]
+            .filter(Boolean)
+            .join(", ");
+    return row("surplus", "Income & Expenditure A/c", note, totals.surplus < 0 ? "assets" : "liabilities", Math.abs(totals.surplus), { edit: openSheet });
+  };
+  const gap = Math.abs(totals.difference) > 0.004 ? totals.difference : 0;
+  const gapRow = () =>
+    row("gap", "Difference in opening balances", "the two sides don't agree yet", gap > 0 ? "liabilities" : "assets", Math.abs(gap));
+  const bothSides = formatMoney(Math.max(totals.liabilities, totals.assets));
+  const editDues = openingDues.length > 0 ? () => setTypingDues(true) : undefined;
 
   return (
     <div className="page">
@@ -585,7 +631,7 @@ export default function LastYearPage() {
                 <button
                   type="button"
                   className={`btn btn-sm ${lastYearInApp ? "btn-secondary" : "btn-primary"}`}
-                  onClick={() => setTyping("sheet")}
+                  onClick={openSheet}
                 >
                   <Icon name="edit" /> {sheetEntered ? "Change the figures" : `Enter the figures of ${lastYear}`}
                 </button>
@@ -607,25 +653,55 @@ export default function LastYearPage() {
               </thead>
               <tbody>
                 {sheetRows("liabilities")}
-                {members.advances > 0 && row("advances", "Advances from members", "from the members' dues below", "liabilities", members.advances)}
-                {totals.surplus >= 0 && row("surplus", "Income & Expenditure A/c", "surplus so far: the difference, worked out", "liabilities", totals.surplus)}
+                {members.advances > 0 &&
+                  row("advances", "Advances from members", "from the members' dues below", "liabilities", members.advances, { edit: editDues })}
+                {totals.surplus >= 0 && surplusRow()}
+                {gap > 0 && gapRow()}
                 {sheetRows("assets")}
-                {row("dues", "Members' dues", "from the members' dues below", "assets", members.dues)}
-                {totals.surplus < 0 && row("deficit", "Income & Expenditure A/c", "deficit so far: the difference, worked out", "assets", -totals.surplus)}
+                {row("dues", "Members' dues", "from the members' dues below", "assets", members.dues, { edit: editDues })}
+                {totals.surplus < 0 && surplusRow()}
+                {gap < 0 && gapRow()}
                 <tr className="bg-slate-50 font-semibold">
                   <td>Total</td>
                   <td />
-                  <td className="num">{formatMoney(totals.total)}</td>
-                  <td className="num">{formatMoney(totals.total)}</td>
+                  <td className="num">{bothSides}</td>
+                  <td className="num">{bothSides}</td>
                   <td />
                 </tr>
               </tbody>
             </table>
           </div>
-          <p className="px-4 py-3 text-sm text-slate-600 sm:px-5">
-            Check the total and the Income &amp; Expenditure A/c against last year&apos;s printed balance sheet. If they
-            aren&apos;t the same, an amount is missing or wrong.
-          </p>
+          {ownSurplus ? (
+            <div className="p-4 sm:px-5">
+              <Alert
+                tone="info"
+                title="The Income & Expenditure A/c can now be typed"
+                action={
+                  canEdit && (
+                    <button type="button" className="btn btn-secondary btn-sm" onClick={openSheet}>
+                      Move it
+                    </button>
+                  )
+                }
+              >
+                “{ownSurplus.label}” is an item of its own here. In the form it is moved to the Income &amp; Expenditure A/c;
+                check it and press Save.
+              </Alert>
+            </div>
+          ) : gap ? (
+            <div className="p-4 sm:px-5">
+              <Alert tone="warning" title={`The two sides differ by ${formatMoney(Math.abs(gap))}`}>
+                {gap > 0 ? "Liabilities" : "Assets"} are less. An amount is missing or wrong, or the members&apos; dues below
+                aren&apos;t complete yet. The accounts show it as “Difference in opening balances” until it is put right.
+              </Alert>
+            </div>
+          ) : (
+            <p className="px-4 py-3 text-sm text-slate-600 sm:px-5">
+              {surplusTyped === null
+                ? "Check the total and the Income & Expenditure A/c against last year's printed balance sheet. If they aren't the same, an amount is missing or wrong."
+                : "Both sides agree. Check the total against last year's printed balance sheet."}
+            </p>
+          )}
           {differences.length > 0 && (
             <div className="px-4 pb-4 sm:px-5">
               <Alert
@@ -703,7 +779,7 @@ export default function LastYearPage() {
                 <button
                   type="button"
                   className={`btn btn-sm ${lastYearInApp ? "btn-secondary" : "btn-primary"}`}
-                  onClick={() => setTyping("dues")}
+                  onClick={() => setTypingDues(true)}
                 >
                   <Icon name="edit" /> {owing + ahead ? "Change the list" : "Enter the list"}
                 </button>
@@ -1028,8 +1104,10 @@ export default function LastYearPage() {
           label={lastYear}
           date={lastDay}
           lines={sheet}
+          surplus={surplus}
           members={members}
           heads={accrualHeads}
+          onMembers={editDues}
           onClose={() => setTyping(null)}
           onSaved={saved}
         />
@@ -1046,15 +1124,18 @@ export default function LastYearPage() {
           onSaved={saved}
         />
       )}
-      {typing === "dues" && (
+      {typingDues && (
         <OpeningDuesDialog
           societyId={societyId}
           yearId={yearId}
           label={lastYear}
           date={lastDay}
           members={openingDues}
-          onClose={() => setTyping(null)}
-          onSaved={saved}
+          onClose={() => setTypingDues(false)}
+          onSaved={() => {
+            setTypingDues(false);
+            data.reload();
+          }}
         />
       )}
 

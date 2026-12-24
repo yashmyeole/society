@@ -57,6 +57,7 @@ const GROUPS: Record<string, string> = {
   bank: "Bank Accounts",
   cash: "Cash-in-Hand",
   contra: "Suspense A/c",
+  openingDifference: "Suspense A/c",
   shareCapital: "Capital Account",
   depositsReceived: "Current Liabilities",
   payables: "Current Liabilities",

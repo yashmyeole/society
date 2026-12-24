@@ -3,6 +3,9 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { Icon } from "@/components/Icon";
 
+/** The dialogs open now, the one on top last: Escape closes only that one. */
+const openDialogs: symbol[] = [];
+
 interface ModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -31,13 +34,16 @@ export function Modal({
 
   useEffect(() => {
     if (!isOpen) return;
+    const self = Symbol();
+    openDialogs.push(self);
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onCloseRef.current();
+      if (e.key === "Escape" && openDialogs[openDialogs.length - 1] === self) onCloseRef.current();
     };
     document.addEventListener("keydown", onKey);
     const previous = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     return () => {
+      openDialogs.splice(openDialogs.indexOf(self), 1);
       document.removeEventListener("keydown", onKey);
       document.body.style.overflow = previous;
     };

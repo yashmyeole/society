@@ -228,7 +228,7 @@ To hand the super admin to another account, put its uid (Firebase console → Au
 
 - **Year-end & setup → Final accounts** has the Receipt & Payment A/c, the Income & Expenditure A/c and the Balance Sheet, set out with two sides like the auditor's
 - **Print all** makes one document of them, with the trial balance, the ledger of every account, and the bank and cash books month by month (choose "Save as PDF" in the print window to keep it as a file)
-- **Last year's figures** holds everything a year takes from the one before it: last year's balance sheet (which is this year's opening balances, cash and bank included), its income and expenditure, and what each member owed. Type them once from the printed accounts, or press **Bring forward** when last year is kept in the app. Share capital, funds and other balance-sheet items are on the same tab
+- **Last year's figures** holds everything a year takes from the one before it: last year's balance sheet (which is this year's opening balances, cash and bank included), its income and expenditure, and what each member owed. Type them once from the printed accounts, or press **Bring forward** when last year is kept in the app. The Income & Expenditure A/c is typed in its two printed lines (as per last balance sheet, add or less the current year); if the two sides then differ, the gap is shown as "Difference in opening balances" until it is put right. Left empty, it is worked out. Share capital, funds and other balance-sheet items are on the same tab
 - **Income & expense heads** says where each head goes: income or expenditure, a fund, or the balance sheet
 
 ## Key Features Explained
