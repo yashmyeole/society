@@ -8,7 +8,7 @@ import { Icon } from "@/components/Icon";
 import { DocumentHeader } from "@/components/DocumentHeader";
 import { FullReport } from "@/components/FullReport";
 import { LastYearDialog } from "@/components/LastYearDialog";
-import { LedgerTable, TrialBalanceTable, ledgerOf } from "@/components/LedgerTable";
+import { LedgerTable, TrialBalanceTable, isMoneyAccount, ledgerOf } from "@/components/LedgerTable";
 import { StatementSheet } from "@/components/StatementSheet";
 import { TallyExport } from "@/components/TallyExport";
 import { Alert, PageHeader, PageLoader } from "@/components/ui";
@@ -249,7 +249,7 @@ export default function FinalAccountsPage() {
   const notBroughtForward =
     previousAccounts && lastYearClosed ? openingDifferences(previousAccounts, data.year?.openingBalances, chart) : [];
   const hasOpening = Object.keys(data.year?.openingBalances || {}).length > 0;
-  // Cash, bank and members: from the cash book and the members' ledgers, not from Setup.
+  // Cash, bank and members: from the cash book and the members' ledgers, not opening items.
   const booksDiffer = previousAccounts && lastYearClosed ? openingBookDifferences(previousAccounts, accounts, chart) : [];
   const lastClosingFund = previousAccounts ? closingGeneralFund(previousAccounts) : 0;
 
@@ -373,8 +373,8 @@ export default function FinalAccountsPage() {
           }
           actions={
             <>
-              <Link href={`${base}/setup`} className="btn btn-secondary">
-                <Icon name="settings" /> Setup
+              <Link href={`${base}/last-year`} className="btn btn-secondary">
+                <Icon name="edit" /> Last year&apos;s figures
               </Link>
               <button type="button" className="btn btn-secondary" onClick={() => exportExcel("word")} title="Download as a Word file">
                 <Icon name="file" /> Word
@@ -425,8 +425,8 @@ export default function FinalAccountsPage() {
                   : `FY ${data.previousYear?.year}'s closing balances aren't brought forward yet`
               }
               action={
-                <Link href={`${base}/setup`} className="btn btn-secondary btn-sm">
-                  Opening balances
+                <Link href={`${base}/last-year`} className="btn btn-secondary btn-sm">
+                  Last year&apos;s figures
                 </Link>
               }
             >
@@ -436,14 +436,14 @@ export default function FinalAccountsPage() {
                     .slice(0, 3)
                     .map((d) => `${d.name}: ${formatMoney(d.opening)} now, ${formatMoney(d.lastClosing)} at the end of last year`)
                     .join("; ")}
-                  {notBroughtForward.length > 3 ? `; and ${notBroughtForward.length - 3} more` : ""}. In Setup, bring the
-                  balances forward again.
+                  {notBroughtForward.length > 3 ? `; and ${notBroughtForward.length - 3} more` : ""}. In “Last year&apos;s
+                  figures”, bring them forward again.
                 </>
               ) : (
                 <>
                   Last year closed with {notBroughtForward.length} balance{notBroughtForward.length === 1 ? "" : "s"}{" "}
                   (funds, deposits, assets …) that this year doesn&apos;t start with yet, so the balance sheet below is
-                  incomplete. In Setup, press “Bring forward”.
+                  incomplete. In “Last year&apos;s figures”, press “Bring forward”.
                 </>
               )}
             </Alert>
@@ -453,8 +453,8 @@ export default function FinalAccountsPage() {
               tone="warning"
               title={`This year doesn't start where FY ${data.previousYear?.year} ended`}
               action={
-                <Link href={`${base}/${booksDiffer.some((d) => d.account !== "members") ? "cashbook" : "ledger"}`} className="btn btn-secondary btn-sm">
-                  {booksDiffer.some((d) => d.account !== "members") ? "Cash & bank" : "Member ledger"}
+                <Link href={`${base}/last-year`} className="btn btn-secondary btn-sm">
+                  Last year&apos;s figures
                 </Link>
               }
             >
@@ -466,8 +466,7 @@ export default function FinalAccountsPage() {
               {Math.abs(accounts.openingGeneralFund - lastClosingFund) > 0.004 &&
                 notBroughtForward.length === 0 &&
                 ` So the Income & Expenditure balance “as per last balance sheet” is ${formatMoney(accounts.openingGeneralFund)} here, but last year closed with ${formatMoney(lastClosingFund)}.`}{" "}
-              The opening cash and bank balances are set in Cash &amp; bank (“Use last year&apos;s closing”), the
-              members&apos; opening dues in the Member ledger (“Carry forward”).
+              In “Last year&apos;s figures”, bring them forward or correct them.
             </Alert>
           )}
           {maybeBought.length > 0 && (
@@ -555,9 +554,9 @@ export default function FinalAccountsPage() {
               : `The two sides differ by ${formatMoney(difference)}. Check the adjustments.`}
           </p>
           <p className="no-print mt-1 text-sm text-slate-600">
-            The {statements.bs.previous} column is the opening balances: last year&apos;s balance sheet as entered in{" "}
-            <Link href={`${base}/setup`} className="link">
-              Setup
+            The {statements.bs.previous} column is last year&apos;s balance sheet, entered in{" "}
+            <Link href={`${base}/last-year`} className="link">
+              Last year&apos;s figures
             </Link>
             . Assets and their depreciation are in{" "}
             <Link href={`${base}/assets`} className="link">
@@ -592,6 +591,13 @@ export default function FinalAccountsPage() {
               <p className="mt-2 text-xs text-slate-500">
                 Dr = debit balance ({isDebitNature(accountInfo(account, chart).type) ? "normal for this account" : "unusual for this account"}), Cr = credit balance.
               </p>
+              {isMoneyAccount(account) && (
+                <p className="mt-1 text-xs text-slate-500">
+                  This is the society&apos;s own {account === "cash" ? "cash" : "money in the bank"}: what comes in is a debit (Dr),
+                  what goes out is a credit (Cr). A bank&apos;s passbook uses the two words the other way round, because it is
+                  written from the bank&apos;s side.
+                </p>
+              )}
               {account === "members" && (
                 <p className="mt-1 text-xs text-slate-500">
                   Money received from members is credited (Cr) as it comes in. What they were charged is entered once, on the

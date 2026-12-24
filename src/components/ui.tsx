@@ -113,6 +113,7 @@ export function StatCard({
 }
 
 export function Section({
+  id,
   title,
   description,
   actions,
@@ -120,6 +121,8 @@ export function Section({
   flush = false,
   className = "",
 }: {
+  /** For links to this part of the page. */
+  id?: string;
   title?: ReactNode;
   description?: ReactNode;
   actions?: ReactNode;
@@ -129,7 +132,7 @@ export function Section({
   className?: string;
 }) {
   return (
-    <section className={`card overflow-hidden ${className}`}>
+    <section id={id} className={`card scroll-mt-40 overflow-hidden ${className}`}>
       {(title || actions) && (
         <div className="flex flex-col gap-3 border-b border-slate-200 px-4 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-5">
           <div className="min-w-0">

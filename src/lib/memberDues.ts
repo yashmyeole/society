@@ -1698,6 +1698,46 @@ export function buildYearStatements({
   return cache;
 }
 
+export interface MembersCarriedForward {
+  /** Member id → what the year starts with. Unpaid interest is kept apart so that it never earns interest. */
+  dues: Record<string, { openingDue: number; openingInterest: number | null }>;
+  count: number;
+  arrears: number;
+  advance: number;
+  /** Interest inside the arrears. */
+  interest: number;
+}
+
+/** What each member closed last year with, as this year's opening balances. */
+export function membersCarriedForward(
+  members: DuesMember[],
+  yearLabel: string | undefined,
+  lastYear: Map<string, MemberStatement>,
+): MembersCarriedForward {
+  const out: MembersCarriedForward = { dues: {}, count: 0, arrears: 0, advance: 0, interest: 0 };
+  members.forEach((m) => {
+    const closing = lastYear.get(m.id)?.closingDue ?? 0;
+    if (!isMemberActiveInYear(m, yearLabel) && closing === 0) return;
+    const interest = lastYear.get(m.id)?.closingInterestDue ?? 0;
+    out.dues[m.id] = { openingDue: closing, openingInterest: interest > 0 ? interest : null };
+    out.interest += interest;
+    out.count++;
+    if (closing > 0) out.arrears += closing;
+    else out.advance -= closing;
+  });
+  return out;
+}
+
+/** Members whose dues last year's list can have: not someone who bought a flat during this year. */
+export function membersOnFirstDay<T extends DuesMember>(members: T[], yearLabel?: string): T[] {
+  const start = getFinancialYearRange(yearLabel)?.start;
+  return members.filter(
+    (m) =>
+      isMemberActiveInYear(m, yearLabel) &&
+      !(m.previousMemberId && start !== undefined && isValidDate(m.joinDate) && m.joinDate > start),
+  );
+}
+
 /** Should this member appear in the year's dues summary? */
 export function isStatementRelevant(
   statement: MemberStatement,

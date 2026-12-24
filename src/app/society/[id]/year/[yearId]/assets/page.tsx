@@ -210,7 +210,7 @@ export default function AssetsPage() {
   const removeAsset = async (a: AssetLine) => {
     const id = a.account.slice(7);
     const where: string[] = [];
-    if (Object.values(data.chart.heads || {}).some((v) => v === a.account)) where.push("a head in Setup");
+    if (Object.values(data.chart.heads || {}).some((v) => v === a.account)) where.push("Income & expense heads");
     if (Object.values(journals || {}).some((j) => (j.lines || []).some((l) => l.account === a.account))) where.push("an adjustment");
     if (Math.abs(a.closing) > 0.004 || Math.abs(a.opening) > 0.004) where.push("this year's balance sheet");
     if (!where.length && ownerId) {
@@ -523,8 +523,8 @@ export default function AssetsPage() {
             <p className="border-t border-slate-100 px-4 py-3 text-sm text-slate-600 sm:px-5">
               To have the depreciation worked out, add the assets one by one with their own values, and take the single
               figure out of the{" "}
-              <Link className="link" href={`${base}/setup`}>
-                opening balances
+              <Link className="link" href={`${base}/last-year`}>
+                balance sheet in Last year&apos;s figures
               </Link>
               .
             </p>

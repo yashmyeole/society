@@ -51,8 +51,8 @@ import {
   frequencyPer,
   hasAnyDemand,
   isFormerMember,
-  isMemberActiveInYear,
   isStatementRelevant,
+  membersCarriedForward,
   membershipLabel,
   normaliseDemands,
   normaliseInterest,
@@ -734,24 +734,7 @@ export default function LedgerPage() {
       interest: normaliseInterest(previousYear.interest),
     });
 
-    const updates: Record<string, number | null> = {};
-    let count = 0;
-    let arrears = 0;
-    let advance = 0;
-    let interestCarried = 0;
-    members.forEach((m) => {
-      const prev = prevStatements.get(m.id);
-      const closing = prev?.closingDue ?? 0;
-      if (!isMemberActiveInYear(m, yearLabel) && closing === 0) return;
-      updates[`${m.id}/openingDue`] = closing;
-      // Unpaid interest is kept apart so it never earns interest this year.
-      const interestPart = prev?.closingInterestDue ?? 0;
-      updates[`${m.id}/openingInterest`] = interestPart > 0 ? interestPart : null;
-      interestCarried += interestPart;
-      count++;
-      if (closing > 0) arrears += closing;
-      else advance += -closing;
-    });
+    const { dues, count, arrears, advance, interest: interestCarried } = membersCarriedForward(members, yearLabel, prevStatements);
 
     if (count === 0) {
       alert("No members to update.");
@@ -769,8 +752,9 @@ export default function LedgerPage() {
     setSaving(true);
     try {
       const paths: Record<string, number | null> = {};
-      Object.entries(updates).forEach(([path, value]) => {
-        paths[`financialYears/${yearId}/memberDues/${path}`] = value;
+      Object.entries(dues).forEach(([memberId, d]) => {
+        paths[`financialYears/${yearId}/memberDues/${memberId}/openingDue`] = d.openingDue;
+        paths[`financialYears/${yearId}/memberDues/${memberId}/openingInterest`] = d.openingInterest;
       });
       await saveChanges(paths, {
         societyId,
@@ -782,9 +766,8 @@ export default function LedgerPage() {
       setYear((prev) => {
         if (!prev) return prev;
         const nextDues = { ...(prev.memberDues || {}) };
-        Object.entries(updates).forEach(([path, value]) => {
-          const [memberId, field] = path.split("/");
-          nextDues[memberId] = { ...(nextDues[memberId] || {}), [field]: value };
+        Object.entries(dues).forEach(([memberId, d]) => {
+          nextDues[memberId] = { ...(nextDues[memberId] || {}), ...d };
         });
         return { ...prev, memberDues: nextDues };
       });

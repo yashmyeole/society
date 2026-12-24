@@ -86,12 +86,13 @@ const SECTIONS: Array<{
     icon: "wallet",
     pages: [
       { path: "/accounts", label: "Final accounts" },
+      { path: "/last-year", label: "Last year's figures" },
       { path: "/funds", label: "Funds & FDs" },
       { path: "/assets", label: "Assets & depreciation" },
       { path: "/adjustments", label: "Adjustments" },
       { path: "/vendors", label: "Vendors & TDS" },
       { path: "/budget", label: "Budget" },
-      { path: "/setup", label: "Setup" },
+      { path: "/heads", label: "Income & expense heads" },
     ],
   },
 ];
@@ -124,6 +125,8 @@ export default function YearLayout({ children }: { children: ReactNode }) {
   const [lockDialog, setLockDialog] = useState<"lock" | "unlock" | null>(null);
   const [lockNote, setLockNote] = useState("");
   const tabsRef = useRef<HTMLElement>(null);
+  /** The row of pages under a tab. */
+  const pagesRef = useRef<HTMLElement>(null);
   const [moreTabs, setMoreTabs] = useState(false);
 
   // Fade the right edge while more tabs are hidden off-screen (phones)
@@ -133,25 +136,25 @@ export default function YearLayout({ children }: { children: ReactNode }) {
     setMoreTabs(el.scrollLeft + el.clientWidth < el.scrollWidth - 4);
   }, []);
 
-  // Keep the current tab in view and refresh the fade
+  // Keep the current tab, and the current page under it, in view and refresh the fade
   useEffect(() => {
-    const el = tabsRef.current;
-    if (!el) return;
-    const active = el.querySelector<HTMLElement>('[aria-current="page"]');
-    if (active) {
+    if (!tabsRef.current) return;
+    [tabsRef.current, pagesRef.current].forEach((el) => {
+      const active = el?.querySelector<HTMLElement>('[aria-current="page"]');
+      if (!el || !active) return;
       const left = active.offsetLeft - el.offsetLeft;
       if (left < el.scrollLeft || left + active.offsetWidth > el.scrollLeft + el.clientWidth) {
         el.scrollTo({ left: Math.max(0, left - 16) });
       }
-    }
+    });
     const frame = window.requestAnimationFrame(updateTabsFade);
     window.addEventListener("resize", updateTabsFade);
     return () => {
       window.cancelAnimationFrame(frame);
       window.removeEventListener("resize", updateTabsFade);
     };
-    // `user`: the tabs only exist once sign-in has been confirmed
-  }, [pathname, user, updateTabsFade]);
+    // `user`: the tabs only exist once sign-in has been confirmed; `years`: their list takes some of the room
+  }, [pathname, user, years, updateTabsFade]);
 
   useEffect(() => {
     if (!ownerId || !societyId) return;
@@ -330,6 +333,7 @@ export default function YearLayout({ children }: { children: ReactNode }) {
             {activeSection?.pages && (
               <div className="border-t border-slate-100 bg-slate-50/70">
                 <nav
+                  ref={pagesRef}
                   aria-label={`${activeSection.label} pages`}
                   className="no-scrollbar mx-auto flex max-w-6xl gap-1 overflow-x-auto px-2 py-1.5 sm:px-4"
                 >

@@ -402,8 +402,8 @@ export default function BudgetPage() {
           {budget?.note && <p className="px-4 py-3 text-sm text-slate-600 sm:px-5">{budget.note}</p>}
         </div>
         <p className="no-print text-xs text-slate-500">
-          Actual figures come from Final accounts (Income &amp; Expenditure), so heads moved to the balance sheet in Setup
-          don&apos;t show here.
+          Actual figures come from Final accounts (Income &amp; Expenditure), so heads moved to the balance sheet under
+          “Income &amp; expense heads” don&apos;t show here.
         </p>
       </div>
     </div>

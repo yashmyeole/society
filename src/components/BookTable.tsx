@@ -14,21 +14,20 @@ function Dash() {
   return <span className="text-[#94a3b8]">—</span>;
 }
 
-/** A bank book or the cash book for a period. */
+/**
+ * A bank book or the cash book for a period. Its amounts are "Paid" and
+ * "Received", not "debit" and "credit": a passbook uses those words the
+ * other way round from the society's own ledgers.
+ */
 export function BookTable({
   book,
   emptyText,
   title,
-  moneyOut = "Debit",
-  moneyIn = "Credit",
 }: {
   book: Book;
   emptyText: string;
   /** Name of the book, repeated on every page it takes in print. */
   title?: ReactNode;
-  /** Headings of the amounts paid and received. */
-  moneyOut?: string;
-  moneyIn?: string;
 }) {
   const { entries, opening, closing } = book;
   return (
@@ -56,8 +55,8 @@ export function BookTable({
             <th>Receipt no.</th>
             <th>Cheque no.</th>
             <th>Details</th>
-            <th className="num">{moneyOut}</th>
-            <th className="num">{moneyIn}</th>
+            <th className="num">Paid</th>
+            <th className="num">Received</th>
             <th className="num">Balance</th>
           </tr>
         </thead>

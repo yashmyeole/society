@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { type AccountsResult, type ChartConfig, accountLedger } from "@/lib/accounts";
+import { isBankLedger } from "@/lib/banks";
 import { formatDate } from "@/lib/dateFormat";
 import { formatMoney } from "@/lib/format";
 
@@ -23,7 +24,12 @@ interface Ledger {
   opening: number;
   lines: LedgerLine[];
   closing: number;
+  /** Cash or a bank account: a debit is money received, a credit money paid. */
+  money?: boolean;
 }
+
+/** The society's cash or one of its bank accounts. */
+export const isMoneyAccount = (account: string) => account === "cash" || isBankLedger(account);
 
 /** Every entry of an account. */
 export function ledgerOf(accounts: AccountsResult, account: string, chart?: ChartConfig): Ledger {
@@ -31,6 +37,7 @@ export function ledgerOf(accounts: AccountsResult, account: string, chart?: Char
   return {
     opening,
     closing,
+    money: isMoneyAccount(account),
     lines: rows.map((r) => ({
       date: formatDate(r.posting.date),
       text: r.posting.narration,
@@ -45,7 +52,7 @@ export function ledgerOf(accounts: AccountsResult, account: string, chart?: Char
 /** The ledger of one account: opening balance, entries, closing balance. */
 export function LedgerTable({
   title,
-  ledger: { opening, lines, closing },
+  ledger: { opening, lines, closing, money },
 }: {
   /** Name of the account, repeated on every page it takes in print. */
   title?: ReactNode;
@@ -81,8 +88,9 @@ export function LedgerTable({
           <tr>
             <th>Date</th>
             <th className="w-1/2">Particulars</th>
-            <th className="num">Debit</th>
-            <th className="num">Credit</th>
+            {/* In plain words where many expect the opposite, as in a bank's passbook. */}
+            <th className="num">{money ? "Received (Dr)" : "Debit"}</th>
+            <th className="num">{money ? "Paid (Cr)" : "Credit"}</th>
             <th className="num">Balance</th>
           </tr>
         </thead>

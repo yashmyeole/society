@@ -3,6 +3,8 @@
 import { useMemo, useState } from "react";
 import { type AccountsResult, type ChartConfig, buildAccounts, chartOfYear } from "@/lib/accounts";
 import {
+  type DemandHead,
+  type MemberStatement,
   buildYearStatements,
   getFinancialYearRange,
   normaliseDemands,
@@ -41,24 +43,36 @@ export function useAccounts(data: YearDataResult): AccountsResult | null {
   }, [data.year, data.transactions, data.statements, data.demands, chart, now]);
 }
 
+/** Each member's account in the year before, and what was charged then. */
+export function usePreviousStatements(data: YearDataResult): { statements: Map<string, MemberStatement>; demands: DemandHead[] } | null {
+  return useMemo(() => {
+    const prev = data.previousYear;
+    if (!prev) return null;
+    const demands = normaliseDemands(prev);
+    return {
+      demands,
+      statements: buildYearStatements({
+        members: data.members,
+        yearLabel: prev.year,
+        demands,
+        memberDues: prev.memberDues || {},
+        legacyOpeningByName: data.previousLegacyOpening,
+        transactions: data.previousTransactions,
+        interest: normaliseInterest(prev.interest),
+      }),
+    };
+  }, [data.previousYear, data.members, data.previousTransactions, data.previousLegacyOpening]);
+}
+
 /** Final accounts of the year before (for bringing balances forward). */
 export function usePreviousAccounts(data: YearDataResult): AccountsResult | null {
   const [now] = useState(() => Date.now());
   const chart = chartFor(data, "previous");
+  const members = usePreviousStatements(data);
   return useMemo(() => {
     const prev = data.previousYear;
     const range = getFinancialYearRange(prev?.year);
-    if (!prev || !range) return null;
-    const demands = normaliseDemands(prev);
-    const statements = buildYearStatements({
-      members: data.members,
-      yearLabel: prev.year,
-      demands,
-      memberDues: prev.memberDues || {},
-      legacyOpeningByName: data.previousLegacyOpening,
-      transactions: data.previousTransactions,
-      interest: normaliseInterest(prev.interest),
-    });
+    if (!prev || !range || !members) return null;
     return buildAccounts({
       yearStart: range.start,
       yearEnd: range.end,
@@ -67,11 +81,11 @@ export function usePreviousAccounts(data: YearDataResult): AccountsResult | null
       bankOpenings: prev.bankOpenings,
       cashOpening: Number(prev.cashOpeningBalance) || 0,
       transactions: data.previousTransactions,
-      statements,
-      demands,
+      statements: members.statements,
+      demands: members.demands,
       chart,
       opening: prev.openingBalances,
       journals: prev.journals,
     });
-  }, [data.previousYear, data.members, data.previousTransactions, data.previousLegacyOpening, chart, now]);
+  }, [data.previousYear, data.previousTransactions, members, chart, now]);
 }

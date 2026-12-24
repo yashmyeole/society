@@ -337,7 +337,7 @@ export default function FundsPage() {
           title="Funds"
           description={`FY ${data.year?.year}: opening balance, what was added (members' contributions, interest, transfers) and what was used.`}
           actions={
-            <Link href={`${base}/setup`} className="btn btn-ghost btn-sm">
+            <Link href={`${base}/last-year#funds`} className="btn btn-ghost btn-sm">
               <Icon name="settings" /> Set up funds
             </Link>
           }
@@ -347,10 +347,10 @@ export default function FundsPage() {
             <EmptyState
               icon="wallet"
               title="No funds yet"
-              description="The Reserve Fund appears here once entrance fees, transfer fees or donations are received. Add the sinking fund, repairs fund or others in Setup, and choose which charges or heads build them up."
+              description="The Reserve Fund appears here once entrance fees, transfer fees or donations are received. Add the sinking fund, repairs fund or others, then choose in “Income & expense heads” which charges or heads build them up."
               action={
-                <Link href={`${base}/setup`} className="btn btn-primary">
-                  Go to setup
+                <Link href={`${base}/last-year#funds`} className="btn btn-primary">
+                  Add a fund
                 </Link>
               }
             />
@@ -402,8 +402,8 @@ export default function FundsPage() {
             title="Investments in the books are negative"
             action={
               canEdit && (
-                <Link href={`${base}/setup`} className="btn btn-secondary btn-sm">
-                  Opening balances
+                <Link href={`${base}/last-year`} className="btn btn-secondary btn-sm">
+                  Last year&apos;s figures
                 </Link>
               )
             }
@@ -429,7 +429,7 @@ export default function FundsPage() {
           <Alert tone="warning" title="The register and the books differ">
             The register holds {formatMoney(totalPrincipal)} ({formatMoney(totalValue)} with interest), the books{" "}
             {formatMoney(inBooks)}. Check that every FD made or closed is entered in Transactions under “Fixed
-            Deposit” / “F.D. Closed”, the opening balance of investments in Setup, and the interest added.
+            Deposit” / “F.D. Closed”, the investments in Last year&apos;s figures, and the interest added.
           </Alert>
         )}
         {accrual.length > 0 && canEdit && (

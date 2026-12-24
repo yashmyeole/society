@@ -13,7 +13,7 @@
  *   bank         the bank account; bank:<id> for each one added (banks.ts)
  *   cash, members, investments, … see SYSTEM_ACCOUNTS
  *
- * Where a head goes is set per society (Accounts → Setup); by default every
+ * Where a head goes is set per society (Year-end & setup → Income & expense heads); by default every
  * head is income or expenditure under its own name, except the heads that
  * move money between balance-sheet items (member dues, shares, fixed
  * deposits, deposits, contra) and the heads the bye-laws send to the Reserve
@@ -753,10 +753,10 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
       tone: "warning",
       text:
         account === "investments"
-          ? `Investments come to ${formatSigned(r.closing)}: more was received from closed FDs than put into FDs. Enter the FDs held on the first day as the opening balance of investments (Setup), and enter FD interest under “F.D.R. Interest”, not “F.D. Closed”.`
+          ? `Investments come to ${formatSigned(r.closing)}: more was received from closed FDs than put into FDs. Enter the FDs held on the first day as investments in “Last year's figures”, and enter FD interest under “F.D.R. Interest”, not “F.D. Closed”.`
           : isBankLedger(account) && banks.length > 1
             ? `${r.info.name} comes to ${formatSigned(r.closing)}. Its opening balance may be missing (Cash & bank), or an entry may be in the wrong bank account.`
-            : `${r.info.name} comes to ${formatSigned(r.closing)}. An opening balance is probably missing (Setup).`,
+            : `${r.info.name} comes to ${formatSigned(r.closing)}. An opening balance is probably missing (Last year's figures).`,
     });
   });
   // A head that comes to less than nothing: usually last year's outstanding
@@ -805,7 +805,7 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
   if (!Object.keys(input.opening || {}).length) {
     checks.push({
       tone: "info",
-      text: "No opening balances entered besides cash, bank and members. Enter last year's balance sheet figures (funds, deposits, investments, assets) in Accounts → Setup.",
+      text: "No opening balances entered besides cash, bank and members. Enter last year's balance sheet figures (funds, deposits, investments, assets) in “Last year's figures”.",
     });
   }
 

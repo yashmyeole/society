@@ -128,6 +128,8 @@ export function useYearData(societyId: string, yearId: string) {
   /** The same for the year before, so that its books close with what its ledger carries forward. */
   const [previousLegacyOpening, setPreviousLegacyOpening] = useState<Record<string, number>>({});
   const [version, setVersion] = useState(0);
+  /** The year that has been loaded in full: a reload after a save keeps showing it. */
+  const [loadedYear, setLoadedYear] = useState("");
 
   const reload = useCallback(() => setVersion((v) => v + 1), []);
 
@@ -203,6 +205,7 @@ export function useYearData(societyId: string, yearId: string) {
         if (!cancelled) {
           setLegacyOpening(legacy);
           setPreviousLegacyOpening(previousLegacy);
+          setLoadedYear(yearId);
         }
       } catch (e) {
         console.error("Error loading year data:", e);
@@ -279,6 +282,8 @@ export function useYearData(societyId: string, yearId: string) {
 
   return {
     loading,
+    /** False only until the year has loaded once; `loading` is also true while it is read again after a save. */
+    ready: loadedYear === yearId,
     error,
     reload,
     society,

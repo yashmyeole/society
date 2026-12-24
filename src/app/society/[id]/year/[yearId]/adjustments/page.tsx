@@ -200,7 +200,7 @@ export default function AdjustmentsPage() {
         ]),
       )
         .filter((h) => h && h !== "Contra" && h !== "F.D. Closed")
-        // Share capital and the Reserve Fund's receipts aren't income (unless the society chose otherwise in Setup).
+        // Share capital and the Reserve Fund's receipts aren't income (unless the society chose otherwise under Income & expense heads).
         .filter((h) => headAccount(chart, "income", h, []).startsWith("inc:"))
         .map((h) => `inc:${h}`),
     [chart, data.demands, data.transactions],
@@ -533,7 +533,7 @@ export default function AdjustmentsPage() {
                 </Field>
               )}
               {preset.needs.includes("fund") && form.preset !== "free" && (
-                <Field label="Fund" htmlFor="adj-fund" hint={funds.length ? undefined : "Add funds in Accounts → Setup first."}>
+                <Field label="Fund" htmlFor="adj-fund" hint={funds.length ? undefined : "Add funds in “Last year's figures” first."}>
                   {accountSelect(form.fund, (v) => setForm({ ...form, fund: v }), funds.map((f) => f.id), "Fund", "adj-fund")}
                 </Field>
               )}

@@ -656,8 +656,8 @@ export default function CashbookPage() {
           "Receipt No",
           "Cheque No",
           "Details",
-          "Debit (₹)",
-          "Credit (₹)",
+          "Paid (₹)",
+          "Received (₹)",
           "Balance (₹)",
         ]);
 
@@ -971,7 +971,7 @@ export default function CashbookPage() {
           </div>
           <p className="text-sm text-slate-500 sm:pb-2.5">
             Cheque and UPI entries go to the bank book, cash entries to the
-            cash book. Debit = money paid out, credit = money received.
+            cash book.
           </p>
         </div>
 

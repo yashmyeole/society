@@ -3,11 +3,11 @@
 import { type ReactNode, useLayoutEffect } from "react";
 import { BookTable } from "@/components/BookTable";
 import { DocumentHeader } from "@/components/DocumentHeader";
-import { type LedgerLine, LedgerTable, TrialBalanceTable, ledgerOf } from "@/components/LedgerTable";
+import { type LedgerLine, LedgerTable, TrialBalanceTable, isMoneyAccount, ledgerOf } from "@/components/LedgerTable";
 import { ReportTable } from "@/components/ReportTable";
 import { StatementSheet } from "@/components/StatementSheet";
 import type { AccountsResult, ChartConfig } from "@/lib/accounts";
-import { bankLedger, isBankLedger } from "@/lib/banks";
+import { bankLedger } from "@/lib/banks";
 import { type MonthBooks, monthEnd, monthStart } from "@/lib/books";
 import { formatDate } from "@/lib/dateFormat";
 import { type Statement, type StatementId, accountsToPrint } from "@/lib/finalStatements";
@@ -134,12 +134,12 @@ export function FullReport({
   const ledgers = parts.ledgers
     ? accountsToPrint(accounts).map((info) => {
         const ledger = ledgerOf(accounts, info.id, chart);
-        const monthly = info.id === "cash" || isBankLedger(info.id);
+        const monthly = isMoneyAccount(info.id);
         return {
           id: info.id,
           name: info.name,
           note: monthly
-            ? `received (debit) and paid (credit) in each month; the entries are in the ${info.id === "cash" ? "cash" : "bank"} book`
+            ? `the total of each month; the entries are in the ${info.id === "cash" ? "cash" : "bank"} book`
             : info.id === "members"
               ? "money received is credited; the year's charges are entered once, on the last day"
               : info.group,
@@ -244,7 +244,6 @@ export function FullReport({
                 .filter((b) => b.book.entries.length > 0)
                 .map((b) => (
                   <Unit key={b.id} lines={b.book.entries.length + 3} head={[name, `Bank and cash books · ${fy}`]}>
-                    {/* Not "debit" and "credit": the ledgers before it use them the other way round. */}
                     <BookTable
                       // With the month: a book can start a page of its own, or run over to the next.
                       title={
@@ -254,8 +253,6 @@ export function FullReport({
                       }
                       book={b.book}
                       emptyText=""
-                      moneyOut="Paid"
-                      moneyIn="Received"
                     />
                   </Unit>
                 ))}
