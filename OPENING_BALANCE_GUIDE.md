@@ -70,7 +70,7 @@ The Ledger page has a **Member-wise / Flat-wise** switch (the choice is remember
 - **Member-wise** – one ledger per member. This is the official record: membership ends on the date of sale, and dues, no-dues and refunds are settled with the member.
 - **Flat-wise** – one ledger per flat (wing + flat number). Everyone who owned the flat during the year is in it, with a *Member* column and one running balance:
   - Opening = the owners' openings added together; closing = the owners' closing balances added together.
-  - The change of owner is one row, e.g. *Flat transferred from Ranjana S.Patil to Suresh Joshi – ₹900.00 Due to be settled by Ranjana S.Patil*. With **Carry to the new owner** the balance simply continues, so no amount is shown on that row.
+  - The change of owner is one row, e.g. *Flat transferred from Meena S.Kulkarni to Suresh Joshi – ₹900.00 Due to be settled by Meena S.Kulkarni*. With **Carry to the new owner** the balance simply continues, so no amount is shown on that row.
   - An **Owners** table shows each owner's own account; click an owner to open their member ledger. A member ledger links back to the whole flat.
   - **Flat-wise Demand vs Collection** lists one line per flat, with each owner's balance under the flat's closing.
   - A ⚠ marks a flat where two members are charged for the same months (a duplicate member, or a sale entered without **Transfer Flat**).
