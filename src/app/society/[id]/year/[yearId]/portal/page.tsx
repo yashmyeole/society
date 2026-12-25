@@ -146,8 +146,8 @@ export default function MemberPortalPage() {
     [data.societyRecord, societyId, saved],
   );
   const books = useMemo(
-    () => ({ societyId, yearId, yearLabel, society: data.society, statements: data.statements }),
-    [societyId, yearId, yearLabel, data.society, data.statements],
+    () => ({ societyId, yearId, yearLabel, society: data.societyNow, statements: data.statements }),
+    [societyId, yearId, yearLabel, data.societyNow, data.statements],
   );
 
   const rows = useMemo(
@@ -298,11 +298,11 @@ export default function MemberPortalPage() {
         <div className="card">
           <EmptyState
             icon="receipt"
-            title="Set up demands first"
+            title="Set up the charges first"
             description="Statements show what each flat is charged and what it paid."
             action={
               <Link href={`${base}/demands`} className="btn btn-primary">
-                Go to Demands
+                Open Charges &amp; interest
               </Link>
             }
           />
@@ -391,6 +391,8 @@ export default function MemberPortalPage() {
                           <td className="text-sm">
                             {r.member.email ? (
                               <span className="break-all">{r.member.email}</span>
+                            ) : !canEditSociety ? (
+                              <span className="text-slate-500">No e-mail</span>
                             ) : (
                               <Link href={`/society/${societyId}/members`} className="link">
                                 Add in Members

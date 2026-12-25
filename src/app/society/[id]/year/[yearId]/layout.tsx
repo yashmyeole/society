@@ -8,13 +8,17 @@ import { useAuth } from "@/context/AuthContext";
 import { ProtectedRoute } from "@/components/ProtectedRoute";
 import { AppShell } from "@/components/AppShell";
 import { Icon, type IconName } from "@/components/Icon";
+import { LockChecks } from "@/components/LockChecks";
 import { Alert, Field } from "@/components/ui";
 import { Modal } from "@/components/Modal";
 import { loadSocietyRecords, ROLE_LABELS } from "@/lib/access";
-import { type ChartConfig, chartSnapshot } from "@/lib/accounts";
+import { CHART_DEFAULTS, type ChartConfig } from "@/lib/accounts";
 import { saveChanges, saveErrorMessage } from "@/lib/audit";
 import { formatDate } from "@/lib/dateFormat";
 import { db } from "@/lib/firebase";
+import { snapshotForLock } from "@/lib/lockedYear";
+import { placesAsLocked } from "@/lib/ownHeads";
+import { loadYearToLock } from "@/lib/useYearData";
 import { type YearLock, YearAccessProvider, useSocietyAccess } from "@/context/SocietyAccess";
 
 interface YearEntry {
@@ -22,17 +26,20 @@ interface YearEntry {
   year: string;
   createdAt: number;
   lock: YearLock | null;
+  /** Locked when some lines were still worked out in another way (CHART_DEFAULTS). */
+  olderWay: boolean;
 }
 
 interface YearRecord {
   year?: string;
   createdAt?: number;
   lock?: YearLock | null;
+  chartSnapshot?: ChartConfig | null;
 }
 
 // In the order they're used: the summary, then daily work (money in and
-// out), monthly work (bills, dues, cash and bank), then reports and the
-// year-end. Members are on the society's page (the same for every year).
+// out), monthly work (bills, dues, cash and bank), then reports, the
+// year-end and the audit after it. Members are on the society's page (the same for every year).
 const SECTIONS: Array<{
   path: string;
   label: string;
@@ -59,6 +66,7 @@ const SECTIONS: Array<{
       { path: "/ledger", label: "Each member's account" },
       { path: "/defaulters", label: "Pending dues" },
       { path: "/portal", label: "Member portal" },
+      { path: "/no-dues", label: "No dues letter" },
     ],
   },
   {
@@ -76,6 +84,7 @@ const SECTIONS: Array<{
     icon: "chart",
     pages: [
       { path: "/reports", label: "All reports" },
+      { path: "/papers", label: "Letters & papers" },
       { path: "/statements", label: "Statements & checks" },
       { path: "/registers", label: "Registers" },
     ],
@@ -93,6 +102,16 @@ const SECTIONS: Array<{
       { path: "/vendors", label: "Vendors & TDS" },
       { path: "/budget", label: "Budget" },
       { path: "/heads", label: "Income & expense heads" },
+    ],
+  },
+  {
+    path: "/audit",
+    label: "Audit",
+    icon: "check",
+    pages: [
+      { path: "/audit", label: "For the auditor" },
+      { path: "/meetings", label: "Meetings" },
+      { path: "/dates", label: "Dates to keep" },
     ],
   },
 ];
@@ -167,6 +186,7 @@ export default function YearLayout({ children }: { children: ReactNode }) {
           year: value.year || "",
           createdAt: value.createdAt || 0,
           lock: value.lock || null,
+          olderWay: !!value.lock && (value.chartSnapshot?.defaults ?? 1) < CHART_DEFAULTS,
         }));
         list.sort((a, b) => b.year.localeCompare(a.year));
         setYears(list);
@@ -193,7 +213,8 @@ export default function YearLayout({ children }: { children: ReactNode }) {
   const current = yearList.find((y) => y.id === yearId);
   const yearLabel = current ? `FY ${current.year}` : "Financial year";
   const lock = current?.lock || null;
-  const ready = !access.loading && years !== null;
+  // Without access there is no owner whose years could be read: the page says so.
+  const ready = !access.loading && (years !== null || !ownerId);
   const yearAccess = {
     ready,
     ownerId,
@@ -235,16 +256,25 @@ export default function YearLayout({ children }: { children: ReactNode }) {
         ? { lockedAt: Date.now(), lockedBy: user.uid, lockedByEmail: user.email || "", note }
         : null;
       // Read now, not taken from what this page loaded when it was opened: an
-      // asset, a fund or a head's treatment may have been saved since, and the
-      // locked year must keep the setup its accounts were made with.
-      const setup = locking
-        ? ((await get(ref(db, `societies/${societyId}/accounts`))).val() as ChartConfig | null)
-        : null;
+      // asset, a fund or a head's treatment may have been saved since. The
+      // locked year keeps the setup its accounts were made with, and all else
+      // they were printed with that goes on changing: deposits, shares,
+      // members, last year's figures.
+      const snapshot = locking ? snapshotForLock(await loadYearToLock(societyId, yearId, access.ownerId || user.uid), Date.now()) : null;
+      // Unlocked, it goes by the society's setup again, where a head may have another place by now.
+      const kept = locking
+        ? {}
+        : placesAsLocked(
+            {
+              chartSnapshot: (await get(ref(db, `financialYears/${yearId}/chartSnapshot`))).val() as ChartConfig | null,
+              headPlaces: (await get(ref(db, `financialYears/${yearId}/headPlaces`))).val() as Record<string, string> | null,
+            },
+            (await get(ref(db, `societies/${societyId}/accounts`))).val() as ChartConfig | null,
+          );
       await saveChanges(
         {
           [`financialYears/${yearId}/lock`]: value,
-          // The audited accounts keep the heads setup they were made with.
-          [`financialYears/${yearId}/chartSnapshot`]: locking ? chartSnapshot(setup) : null,
+          [`financialYears/${yearId}/chartSnapshot`]: snapshot,
         },
         {
           societyId,
@@ -257,6 +287,23 @@ export default function YearLayout({ children }: { children: ReactNode }) {
           after: value,
         },
       );
+      if (Object.keys(kept).length) {
+        // A save of its own: the database lets nothing into a year until its lock is off.
+        const heads = [...new Set(Object.keys(kept).map((key) => decodeURIComponent(key).replace(/^(income|expense|demand):/, "")))].join(", ");
+        const keep = () =>
+          saveChanges(Object.fromEntries(Object.entries(kept).map(([key, place]) => [`financialYears/${yearId}/headPlaces/${key}`, place])), {
+            societyId,
+            yearId,
+            action: "update",
+            entity: "accounts",
+            entityId: yearId,
+            summary: `${yearLabel} keeps the place its heads had when it was locked: ${heads}`,
+            after: kept,
+          });
+        await keep()
+          .catch(keep)
+          .catch(() => alert(`${yearLabel} is unlocked. But where ${heads} stood when it was locked couldn't be saved: look at it in Income & expense heads.`));
+      }
       setLockDialog(null);
       reloadAccess();
     } catch (error) {
@@ -300,7 +347,7 @@ export default function YearLayout({ children }: { children: ReactNode }) {
                       key={s.path}
                       href={`${base}${s.path}`}
                       aria-current={active ? "page" : undefined}
-                      className={`flex shrink-0 items-center gap-2 border-b-2 px-3 py-3 text-sm font-semibold transition-colors ${
+                      className={`flex shrink-0 items-center gap-1.5 border-b-2 px-2.5 py-3 text-sm font-semibold transition-colors ${
                         active
                           ? "border-blue-600 text-blue-700"
                           : "border-transparent text-slate-500 hover:border-slate-300 hover:text-slate-900"
@@ -314,7 +361,6 @@ export default function YearLayout({ children }: { children: ReactNode }) {
               </nav>
               {yearList.length > 1 && (
                 <label className="hidden shrink-0 items-center gap-2 py-2 text-sm text-slate-500 sm:flex">
-                  <span className="sr-only sm:not-sr-only">Year</span>
                   <select
                     value={yearId}
                     onChange={(e) => switchYear(e.target.value)}
@@ -427,11 +473,20 @@ export default function YearLayout({ children }: { children: ReactNode }) {
             title={lockDialog === "lock" ? `Lock ${yearLabel}?` : `Unlock ${yearLabel}?`}
             description={
               lockDialog === "lock"
-                ? "Nobody can add, change or delete this year's entries, demands or opening balances until it is unlocked. Do this after the accounts are audited. Bank clearing dates can still be marked."
-                : "Entries can be changed again. The unlock and its reason are kept in the activity log."
+                ? "Nobody can add, change or delete this year's entries, charges or opening balances until it is unlocked. Do this after the accounts are audited. Bank clearing dates can still be marked. What is changed later in Members, in the society's name and address or in the year before doesn't change what this year prints."
+                : "Entries can be changed again. The year then prints with today's name, address and bank of the society, and goes by today's list of members, deposits and last year's figures. This stays so when you lock it again. The unlock and its reason are kept in the activity log."
             }
           >
             <form onSubmit={saveLock} className="space-y-4">
+              {lockDialog === "lock" && (
+                <LockChecks societyId={societyId} yearId={yearId} onLeave={() => setLockDialog(null)} />
+              )}
+              {lockDialog === "unlock" && current?.olderWay && (
+                <Alert tone="warning">
+                  When this year was locked, some lines were worked out in another way than today. Its accounts can print differently once it is
+                  unlocked: print them first, to compare.
+                </Alert>
+              )}
               <Field
                 label={lockDialog === "lock" ? "Note (optional)" : "Reason"}
                 htmlFor="lock-note"

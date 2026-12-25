@@ -14,11 +14,13 @@
  *     each kind: "Maintenance dues"), when nobody knows any more who owed
  *     what. Money received for it is entered under PREVIOUS_DUES_HEAD and goes
  *     against that item; with several, the entry says which (duesOf).
+ * A cheque of last year that comes back makes such an amount owed again
+ * (returnsOfEarlierYears), also when all of it had come in.
  * Money under that head which last year's balance sheet has no dues for was
  * never anybody's income: it is income of the year it is received in.
  */
-import { type AccountInfo, type ChartConfig, MEMBERS_DUES_GROUP, type PostingLine, accountInfo, headAccount } from "@/lib/accounts";
-import { type DuesTransaction, type MemberStatement, isIncomeFromMember } from "@/lib/memberDues";
+import { type AccountInfo, type ChartConfig, MEMBERS_DUES_GROUP, type PostingLine, accountInfo, headAccount, printsAsLocked } from "@/lib/accounts";
+import { type DuesTransaction, type MemberStatement, isIncomeFromMember, returnsOfEarlierYears } from "@/lib/memberDues";
 import { PREVIOUS_DUES_HEAD } from "@/lib/transactionHeads";
 
 const round2 = (n: number) => Math.round(n * 100) / 100 || 0;
@@ -74,6 +76,16 @@ export function previousDuesReceived<T extends DuesTransaction>({
   const all: Lump[] = Array.from(opening)
     .filter(([account, amount]) => amount > 0 && isDuesInOneAmount(accountInfo(account, chart)))
     .map(([account, amount]) => ({ account, left: Math.max(round2(amount + adjusted(account)), 0), received: 0 }));
+  const cameBack = printsAsLocked(chart) ? new Set<T>() : returnsOfEarlierYears(transactions);
+  /** The one amount that a cheque of an earlier year had gone against. */
+  const lumpOf = (t: T): Lump | undefined => {
+    const ids = [t.duesOf || "", ...all.map((l) => l.account).reverse(), ...Object.keys(chart?.custom || {}).map((id) => `custom:${id}`)];
+    const account = ids.find((id) => id && isDuesInOneAmount(accountInfo(id, chart)));
+    if (!account) return undefined;
+    const lump = all.find((l) => l.account === account) || { account, left: 0, received: 0 };
+    if (!all.includes(lump)) all.push(lump);
+    return lump;
+  };
   const members = Array.from(statements.values());
   const byMember = members.some((s) => s.openingDue > 0);
   /** What went to the year's income, and to no member's ledger. */
@@ -83,6 +95,18 @@ export function previousDuesReceived<T extends DuesTransaction>({
     .sort((a, b) => a.date - b.date)
     .forEach((t) => {
       let rest = round2(Number(t.amount) || 0);
+      if (cameBack.has(t) && typeof t.duesAgain === "number" && !t.duesOf) {
+        // Known from last year's books: dues of members, though not of whom, or income of that year.
+        const again = round2(Math.min(t.duesAgain, rest));
+        out.set(t, [{ account: "members", amount: again }, { account: INCOME, amount: round2(rest - again) }].filter((l) => l.amount));
+        return;
+      }
+      const owedAgain = cameBack.has(t) ? lumpOf(t) : undefined;
+      if (owedAgain) {
+        owedAgain.left = round2(owedAgain.left + rest);
+        out.set(t, [{ account: owedAgain.account, amount: rest }]);
+        return;
+      }
       const chosen = all.filter((l) => l.account === t.duesOf);
       // The amount it was for may be in the members' list since: then it isn't for the other kinds.
       const listed = !!t.duesOf && !chosen.length && byMember;

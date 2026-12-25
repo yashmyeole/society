@@ -4,12 +4,13 @@
 // amount is made up.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { headsOfOpeningDues, ownHeadsOfKind } from "../../src/lib/duesKinds.ts";
 import { buildAccounts } from "../../src/lib/accounts.ts";
 import { READY_DUES, duesChoices, duesKind, duesName, openingParts } from "../../src/lib/duesKinds.ts";
 import { buildFinalStatements } from "../../src/lib/finalStatements.ts";
 import { buildYearStatements, membersCarriedForward } from "../../src/lib/memberDues.ts";
 import { duesByKind } from "../../src/lib/membersContribution.ts";
-import { openingEntry, openingListUpdates } from "../../src/lib/openingDues.ts";
+import { changedSinceLastYear, duesAsOneAmount, keptOut, lessKept, listFallsShort, moveFromOneAmount, openingChanged, openingEntry, openingListUpdates, openingMoved, replacedBy, forwardUpdates, oneAmountsForward, oneAmountsForwardText, typedAgain } from "../../src/lib/openingDues.ts";
 import { previousDuesHint } from "../../src/lib/previousDues.ts";
 import { PREVIOUS_DUES_HEAD } from "../../src/lib/transactionHeads.ts";
 import { duesKindsTable } from "../../src/lib/yearEndReport.ts";
@@ -203,5 +204,242 @@ describe("money received for last year's dues", () => {
     const money = (n) => String(n);
     assert.match(previousDuesHint({ byMember: false, oneAmount: null, choose: true, memberOwed: null }, money), /Choose which dues/);
     assert.match(previousDuesHint({ byMember: false, oneAmount: { name: "Shed dues", left: 700 }, memberOwed: null }, money), /Shed dues.*700|700.*Shed dues/);
+  });
+});
+
+describe("last year's dues that are one amount already", () => {
+  const custom = (name, side = "asset", group) => ({ name, side, ...(group ? { group } : {}) });
+  const chart = {
+    custom: {
+      all: custom("Members' dues", "asset", "Members' dues"),
+      rep: custom("Repair fund dues", "asset", "Members' dues"),
+      adv: custom("Advance from members", "liability"),
+      hall: custom("Hall rent advance", "liability"),
+    },
+  };
+  const saved = { o1: { account: "custom:all", amount: 20000 }, o2: { account: "custom:all", amount: 10000 }, o3: { account: "custom:adv", amount: 900 }, o4: { account: "custom:hall", amount: 500 }, o5: { account: "shareCapital", amount: 50 } };
+
+  it("are found, and what members paid ahead", () => {
+    assert.deepEqual(duesAsOneAmount(saved, chart), {
+      dues: [{ account: "custom:all", name: "Members' dues", amount: 30000, itemIds: ["o1", "o2"] }],
+      advances: [{ account: "custom:adv", name: "Advance from members", amount: 900, itemIds: ["o3"] }],
+    });
+    assert.deepEqual(duesAsOneAmount(null, chart), { dues: [], advances: [] });
+  });
+
+  it("go down by what a member is entered with, never below nil", () => {
+    const [one] = duesAsOneAmount(saved, chart).dues;
+    const path = "financialYears/y/openingBalances";
+    const kept = (toMembers, was = toMembers === null ? null : 30000) => ({ [`${path}/o1/was`]: was, [`${path}/o1/toMembers`]: toMembers });
+    assert.deepEqual(moveFromOneAmount("y", saved, one, 9000), { updates: { ...kept(9000), [`${path}/o1/amount`]: 11000 }, left: 21000, beyond: 0 });
+    assert.deepEqual(moveFromOneAmount("y", saved, one, 24000), { updates: { ...kept(24000), [`${path}/o1/amount`]: 0, [`${path}/o2/amount`]: 6000 }, left: 6000, beyond: 0 });
+    assert.deepEqual(moveFromOneAmount("y", saved, one, 31000), { updates: { ...kept(31000), [`${path}/o1/amount`]: 0, [`${path}/o2`]: null }, left: 0, beyond: 1000 });
+    assert.deepEqual(moveFromOneAmount("y", saved, one, -400), { updates: { ...kept(null), [`${path}/o1/amount`]: 20400 }, left: 30400, beyond: 0 });
+    assert.deepEqual(moveFromOneAmount("y", saved, undefined, 400), { updates: {}, left: 0, beyond: 0 });
+  });
+
+  /** The items as they are after a change, and the one amount in them. */
+  const moved = (items, change, account = "custom:all") => {
+    const all = (x) => [...duesAsOneAmount(x, chart).dues, ...duesAsOneAmount(x, chart).advances];
+    const { updates } = moveFromOneAmount("y", items, all(items).find((o) => o.account === account), change);
+    return applied(items, updates);
+  };
+  const applied = (items, updates) => {
+    const next = structuredClone(items);
+    Object.entries(updates).forEach(([path, value]) => {
+      const [id, field] = path.split("/openingBalances/")[1]?.split("/") || [];
+      if (!id) return;
+      if (!field && value === null) delete next[id];
+      else if (value === null) delete next[id][field];
+      else next[id][field] = value;
+    });
+    return next;
+  };
+
+  it("get back what a typing mistake at a member took out, also when nothing was left", () => {
+    const start = { o1: { account: "custom:all", amount: 7000, note: "n" } };
+    const wrong = moved(start, 9500);
+    assert.equal(wrong.o1.amount, 0, "the record stays");
+    assert.equal(moved(wrong, 950 - 9500).o1.amount, 6050);
+    assert.deepEqual(moved(wrong, -9500), start, "as it was");
+    // Entered in full for the members, and one of them is lowered afterwards.
+    assert.equal(moved(moved(moved(start, 4000), 3000), -200).o1.amount, 200);
+    // Several entries of one item.
+    assert.equal(duesAsOneAmount(moved(moved(saved, 31000), -30500), chart).dues[0].amount, 29500);
+    // Changed by hand since: it is what it says.
+    assert.equal(moved({ o1: { ...moved(start, 2000).o1, amount: 6000 } }, 500).o1.amount, 5500);
+  });
+
+  it("stay when last year's own books closed with them, and get back what came out of them", () => {
+    const one = duesAsOneAmount(moved(saved, 700), chart);
+    const all = { arrears: 100, advance: 100 };
+    const names = (list) => list.map((o) => o.name);
+    const none = oneAmountsForward(one, () => 0, all);
+    assert.deepEqual([names(none.replaced), names(none.back)], [["Members' dues", "Advance from members"], []]);
+    const closed = oneAmountsForward(one, (account) => (account === "custom:all" ? 30000 : 0), all);
+    assert.deepEqual([names(closed.replaced), names(closed.back)], [["Advance from members"], ["Members' dues"]]);
+    assert.match(oneAmountsForwardText(closed, String), /place of “Advance from members” 900.*“Members' dues”, kept as one amount, becomes 30000, as last year closed/);
+    // Everything was typed as one amount, the members' own dues as well: it goes down to what last year had as one.
+    const typed = oneAmountsForward(one, (account) => (account === "custom:all" ? 7000 : 0), all).back;
+    const less = applied(moved(saved, 700), forwardUpdates("y", {}, { replaced: [], back: typed }, moved(saved, 700)));
+    assert.equal(duesAsOneAmount(less, chart).dues.reduce((s, o) => s + o.amount, 0), 7000);
+    const items = moved(saved, 700);
+    const updates = forwardUpdates("y", { p: { openingDue: 50, openingInterest: null } }, closed, items);
+    assert.equal(updates["financialYears/y/memberDues/p/openingDue"], 50);
+    const after = applied(items, updates);
+    assert.equal(after.o3, undefined);
+    assert.deepEqual(duesAsOneAmount(after, chart).dues, [{ account: "custom:all", name: "Members' dues", amount: 30000, itemIds: ["o1", "o2"] }]);
+    // Nobody owed anything, or had paid ahead: there is nothing to take their place.
+    assert.deepEqual(oneAmountsForward(one, () => 0, { arrears: 0, advance: 0 }).replaced, []);
+  });
+
+  describe("a part of them in a member's own account", () => {
+    // Last year closed with 3,700 owed by Asha, 2,600 by Bharat, 500 paid ahead by Charu and 7,000 in one amount. Dinesh had left before.
+    const people = [["a", "Asha Demo"], ["b", "Bharat Demo"], ["c", "Charu Demo"], ["d", "Dinesh Demo"]].map(([id, name], i) => ({ id, name, wing: "A", flatNumber: `${i + 1}`, exitDate: id === "d" ? at(1, 1, 2020) : null }));
+    const accounts = (openings) => new Map(people.map((m) => [m.id, { member: m, rows: [], openingDue: openings[m.id] || 0 }]));
+    const last = (closing) => ({ statements: new Map(Object.entries(closing).map(([id, amount]) => [id, { member: people.find((m) => m.id === id), rows: [], openingDue: 0, closingDue: amount }])), demands: [] });
+    const OWN = { a: 3700, b: 2600, c: -500 };
+    const { dues } = membersCarriedForward(people, YEAR, last(OWN).statements);
+    const item = (amount, more = {}) => ({ account: "custom:all", amount, head: null, note: "", ...more });
+    const closedWith = (amount) => (account) => (account === "custom:all" ? amount : 0);
+    const totals = { arrears: 6300, advance: 500 };
+    const items = (toMembers) => moved({ o1: item(7000) }, toMembers);
+    const all = (x) => duesAsOneAmount(x, chart);
+
+    it("stays there when the balance sheet is brought forward again and last year has no charges", () => {
+      const closing = [item(7000), { account: "shareCapital", amount: 50 }];
+      const again = (x, openings, from = closing) => lessKept(from, all(x), keptOut(accounts(openings), {}));
+      const [one, shares] = again(items(3000), { a: 3000 });
+      assert.deepEqual([one, shares], [item(4000, { was: 7000, toMembers: 3000 }), closing[1]]);
+      assert.deepEqual(again({ o9: one }, { a: 3000 })[0], one, "however often");
+      assert.deepEqual(again(items(3000), { a: 3000 }, [item(8000)])[0], item(5000, { was: 8000, toMembers: 3000 }), "last year was corrected");
+      // More than there was: nothing is left of it, and it is known how much was entered.
+      assert.deepEqual(again(items(9000), { a: 9000 })[0], item(0, { was: 7000, toMembers: 9000 }));
+      // The member has it no more, or never had it from there.
+      assert.deepEqual([again(items(3000), {})[0], again({ o1: item(7000) }, { a: 3000 })[0]], [closing[0], closing[0]]);
+    });
+
+    it("stays there for a member who left before last year, and comes back from those who are written again", () => {
+      const now = accounts({ a: 4700, b: 2600, c: -500, d: 3000 });
+      const kept = keptOut(now, dues);
+      assert.deepEqual(kept, { dues: 3000, advances: 0 });
+      const ones = (x, amount) => oneAmountsForward(all(x), closedWith(amount), totals, kept);
+      const pressed = applied(items(4000), forwardUpdates("y", dues, ones(items(4000), 7000), items(4000)));
+      assert.deepEqual(pressed.o1, item(4000, { was: 7000, toMembers: 3000 }), "Asha's 1,000 are back, Dinesh's 3,000 are his");
+      assert.deepEqual(ones(pressed, 7000).back, [], "nothing changes any more");
+      assert.deepEqual(applied(pressed, forwardUpdates("y", {}, ones(pressed, 8000), pressed)).o1, item(5000, { was: 8000, toMembers: 3000 }));
+      assert.equal(oneAmountsForwardText(ones(pressed, 8000), String), "“Members' dues”, kept as one amount, becomes 5000: last year closed with 8000, and 3000 is entered for members.");
+      assert.deepEqual(ones(pressed, 0).replaced.map((o) => o.name), ["Members' dues"], "one that last year doesn't close with any more goes");
+    });
+
+    it("stays there when only the others are brought forward", () => {
+      const now = accounts({ a: 4700, b: 2100, c: -500, d: 3000 });
+      assert.deepEqual(keptOut(now, dues, ["b"]), { dues: 4000, advances: 0 });
+      assert.deepEqual(oneAmountsForward(all(items(4000)), closedWith(7000), totals, keptOut(now, dues, ["b"])).back, []);
+      // Somebody else paid ahead out of the advances in one amount.
+      const both = { ...items(1000), o3: { account: "custom:adv", amount: 900 } };
+      const ahead = moved(both, 200, "custom:adv");
+      const kept = keptOut(accounts({ a: 4700, b: 2100, c: -700 }), dues, ["b"]);
+      const back = oneAmountsForward(all(ahead), (account) => ({ "custom:all": 7000, "custom:adv": 900 })[account] || 0, totals, kept).back;
+      assert.deepEqual([kept, back], [{ dues: 1000, advances: 200 }, []]);
+    });
+
+    it("stays known when the one amount is typed again, with a note or another amount", () => {
+      const closing = [item(7000)];
+      const again = (x) => lessKept(closing, all(x), keptOut(accounts({ a: 3000 }), {}))[0].amount;
+      const { o1 } = items(3000);
+      const typed = (amount, more = {}) => typedAgain(item(amount, more), o1);
+      assert.deepEqual(typed(4000, { note: "as per the audited accounts" }), { ...o1, note: "as per the audited accounts" });
+      assert.deepEqual(typed(4500), item(4500, { was: 7500, toMembers: 3000 }));
+      assert.deepEqual([4000, 4500].map((amount) => again({ o1: typed(amount) })), [4000, 4000], "Asha's 3,000 don't come back");
+      assert.deepEqual(typed(4000, { account: "payables" }), item(4000, { account: "payables" }), "another account");
+      assert.deepEqual(typedAgain(item(7000), item(6000)), item(7000), "nothing was entered for members");
+      // One of two entries of the same item.
+      const two = moved({ o1: item(20000), o2: item(10000) }, 9000);
+      const known = (x) => { const [{ amount, was, toMembers }] = all(x).dues; return [amount, was, toMembers]; };
+      assert.deepEqual([known({ ...two, o1: typedAgain(item(11500), two.o1) }), known({ ...two, o2: item(10500) })], Array(2).fill([21500, 30500, 9000]));
+    });
+
+    it("is all of the difference for a member who had paid ahead", () => {
+      // Charu closed 500 ahead. 1,200 of the 7,000 were hers, so she starts with 700 owed.
+      const openings = accounts({ ...OWN, c: 700 });
+      assert.deepEqual(changedSinceLastYear(people, YEAR, last(OWN), openings, all(items(1200))), []);
+      assert.deepEqual(keptOut(openings, dues, ["b"], all(items(1200))), { dues: 1200, advances: 0 });
+      const one = all({ o1: item(7000) });
+      assert.deepEqual(openingMoved(-500, 700, -500, one), { dues: 1200, advances: 0 });
+      assert.deepEqual(openingMoved(700, -500, -500, one), { dues: -1200, advances: 0 }, "a typing mistake put right");
+      assert.deepEqual(openingMoved(-500, 700, 0, one).dues, 700, "an advance typed here, that last year's books don't have");
+      const both = all({ o1: item(7000), o3: { account: "custom:adv", amount: 900 } });
+      assert.deepEqual(openingMoved(-500, 700, -500, both), { dues: 700, advances: -500 }, "the advances are one amount too");
+    });
+
+    it("is no change of last year's books, and a real one is still said", () => {
+      const said = (openings, x, closing = OWN) => changedSinceLastYear(people, YEAR, last(closing), accounts(openings), all(x)).map((c) => c.member.id);
+      const own = { a: 3700, b: 2600, c: -500 };
+      assert.deepEqual(said({ ...own, a: 4700 }, items(1000)), []);
+      assert.deepEqual(said({ ...own, a: 4700, d: 3000 }, items(4000)), [], "with the part of a member who had left");
+      assert.deepEqual(said({ ...own, a: 4700, b: 2100 }, items(1000)), ["b"], "Bharat's dues of last year were corrected");
+      assert.deepEqual(said({ ...own, a: 5300 }, items(1000)), ["a"], "more than came out of the one amount");
+      assert.deepEqual(said({ ...own, a: 4700 }, { o1: item(7000) }), ["a"], "nothing came out of it");
+      // A receipt of last year was moved from one member to another: together they are as before.
+      assert.deepEqual(said({ ...own, a: 2700, b: 3600 }, { o1: item(7000) }), ["a", "b"]);
+      assert.deepEqual(said({ ...own, a: 2700, b: 3600 }, items(1000)), ["a"], "only as far as it can be the part");
+      assert.deepEqual(said({ ...own, a: 4700, b: 3100 }, items(1000)), ["a", "b"], "which of the two it is isn't known");
+      // Paid ahead, out of the advances in one amount.
+      const ahead = moved({ o3: { account: "custom:adv", amount: 900 } }, 200, "custom:adv");
+      assert.deepEqual([said({ ...own, c: -700 }, ahead), said({ ...own, c: -300 }, ahead)], [[], ["c"]]);
+    });
+  });
+
+  it("give way to a list: without a kind whichever column is filled, the others with their own", () => {
+    const items = [{ name: "Members' dues" }, { name: "Repair fund dues" }];
+    const names = (columns) => replacedBy(items, columns).map((i) => i.name);
+    assert.deepEqual(names([{ name: "Maintenance", total: 30000 }]), ["Members' dues"]);
+    assert.deepEqual(names([{ name: "Maintenance", total: 30000 }, { name: "Repair fund", total: 10 }]), ["Members' dues", "Repair fund dues"]);
+    assert.deepEqual(names([{ name: "", total: 30000 }]), ["Members' dues", "Repair fund dues"], "one column for all dues");
+    assert.deepEqual(names([{ name: "Maintenance", total: 0 }]), []);
+  });
+
+  it("have the same head with and without the word dues", () => {
+    ["Conveyance", "Conveyance dues", "Arrears of conveyance"].forEach((name) => assert.deepEqual(ownHeadsOfKind(name, [], []), ["Conveyance Deed Contribution"], name));
+    ["Maintenance dues", "Dues", "Water dues", ""].forEach((name) => assert.deepEqual(ownHeadsOfKind(name, [], []), [], name));
+  });
+
+  it("name the heads of their own that last year's dues are paid under", () => {
+    const owed = (name, amount) => ({ openingDue: amount, openingParts: [{ name, amount }] });
+    const charges = [{ name: "Terrace work", incomeHead: "Terrace work fee" }, { name: "Maintenance", incomeHead: "Member Contribution A/C" }];
+    const heads = headsOfOpeningDues([owed("Conveyance", 300), owed("Conveyance", 200), owed("Terrace work dues", 50), owed("Maintenance", 10), owed("Interest on dues", 5), { openingDue: 40 }, null], charges, []);
+    assert.deepEqual(Object.fromEntries(heads), { "Conveyance Deed Contribution": { name: "Conveyance", members: 2 }, "Terrace work fee": { name: "Terrace work dues", members: 1 } });
+    // Money for conveyance also came in under heads the society typed.
+    for (const name of ["Conveyance", "Conveyance Deed dues"]) {
+      assert.deepEqual([...headsOfOpeningDues([owed(name, 300)], charges, ["Donation", "Conveyance", "Conveyance Charges"]).keys()], ["Conveyance Deed Contribution", "Conveyance", "Conveyance Charges"], name);
+    }
+    assert.deepEqual(ownHeadsOfKind("Transfer Fee dues", [], ["Transfer charges", "Donation"]), ["Transfer Fee", "Transfer charges"]);
+    assert.deepEqual(ownHeadsOfKind("Shed", [], ["Shed", "Shed repair"]), ["Shed"]);
+  });
+
+  it("a list that comes to less than what it replaces is noticed", () => {
+    const list = (...amounts) => amounts.map((opening) => ({ opening, parts: [] }));
+    assert.deepEqual(listFallsShort(list(0, 0), list(4000, 0), [{ amount: 6000 }]), { less: 2000, listed: 0, oneAmount: 6000 });
+    assert.equal(listFallsShort(list(1000, 0), list(5000, 1000), [{ amount: 6000 }]).less, 1000);
+    assert.equal(listFallsShort(list(0, 0), list(6000, -500), [{ amount: 6000 }]).less, 0);
+    // Nothing is replaced: a list that was corrected to less is what was typed.
+    assert.equal(listFallsShort(list(5000), list(4000), []).less, 0);
+  });
+  it("a corrected amount keeps its interest, and its kinds", () => {
+    const parts = [{ name: "Maintenance", amount: 3700 }, { name: "Interest on arrears", amount: 293 }];
+    assert.deepEqual(openingChanged(parts, 4093, 293).parts, [{ name: "Maintenance", amount: 3800 }, parts[1]]);
+    assert.deepEqual(openingChanged(parts, 200, 293).parts, [{ name: "Interest on arrears", amount: 200 }]);
+    assert.deepEqual(openingChanged([], 9000, 0, "Members' dues"), { opening: 9000, parts: [] });
+    assert.deepEqual(openingChanged([], 9000, 0, "Repair fund dues").parts, [{ name: "Repair fund dues", amount: 9000 }]);
+    assert.deepEqual(openingChanged(parts, -50, 293), { opening: -50, parts: [] });
+  });
+
+  it("interest typed in the list is saved as interest", () => {
+    const list = [{ memberId: "p", opening: 0, parts: [] }];
+    const entries = { p: openingEntry([{ name: "Maintenance", amount: 8000 }, { name: "Interest on dues", amount: 2000 }], 0) };
+    const { updates } = openingListUpdates({ yearId: "y", members: list, entries, items: [] });
+    assert.equal(updates["financialYears/y/memberDues/p/openingInterest"], 2000);
+    assert.equal(updates["financialYears/y/memberDues/p/openingDue"], 10000);
   });
 });

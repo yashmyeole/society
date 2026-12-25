@@ -7,34 +7,45 @@ import { Icon } from "@/components/Icon";
 import { Modal } from "@/components/Modal";
 import { DatePicker } from "@/components/DatePicker";
 import { DocumentHeader } from "@/components/DocumentHeader";
+import { ReturnedChequeDialog } from "@/components/ReturnedChequeDialog";
+import { SavedNote } from "@/components/SavedNote";
 import { Alert, Badge, EmptyState, Field, PageHeader, PageLoader, Section } from "@/components/ui";
 import { useAuth } from "@/context/AuthContext";
 import { useYearAccess } from "@/context/SocietyAccess";
 import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
-import { MAIN_BANK, bankAccountsOf, bankOpenings, bankStatementsOf, bankStatementsPath } from "@/lib/banks";
+import { MAIN_BANK, REMOVED_BANK, bankAccountsOf, bankOpenings, bankStatementsOf, bankStatementsPath } from "@/lib/banks";
 import {
+  type MonthBalance,
   type OpeningItem,
   type ReconItem,
+  type SameNumber,
   type StatementLine,
   type StatementMatch,
-  bankItems,
   clearsSameDay,
+  earliestBankDate,
+  financialYearLabel,
   matchStatement,
   monthEnd,
-  monthEndBalances,
   parseCsv,
   readStatement,
   reconcile,
+  returnedWords,
+  sameNumberWords,
+  settledDayChanged,
+  statementBalances,
 } from "@/lib/brs";
 import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
 import { formatMoney, monthName } from "@/lib/format";
+import { bankOfBooks } from "@/lib/lockedYear";
 import { getFinancialYearRange } from "@/lib/memberDues";
 import { monthKey, yearMonths } from "@/lib/reports";
 import { fileName } from "@/lib/tableExcel";
+import { ENTERED_LATER, RETURNED, bankItemsOfYear, carriedOver, paperWords, reconciliationTable, settledDays } from "@/lib/bankYear";
+import { type OldCheque, chequesCleared, chequesToReturn } from "@/lib/returnedCheque";
 import { type FileKind, saveTables } from "@/lib/reportFiles";
 import { AutoDownload } from "@/components/AutoDownload";
 import { chartFor } from "@/lib/useAccounts";
-import { useYearData } from "@/lib/useYearData";
+import { type StatementBalance, useYearData } from "@/lib/useYearData";
 
 const footerClass = "flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end";
 
@@ -52,17 +63,24 @@ interface ImportResult {
   lines: StatementLine[];
   matches: StatementMatch[];
   unmatchedLines: StatementLine[];
-  balances: Array<{ key: string; month: number; date: number; balance: number }>;
+  /** Lines with the number of entries they don't fit. */
+  sameNumber: SameNumber[];
+  balances: MonthBalance[];
+  /** Lines of other years: "FY 2025-2026" → how many. */
+  otherYears: Array<[label: string, lines: number]>;
+  balancesUnread: boolean;
 }
+
+const sameAmount = (a: number, b: number) => Math.abs(a - b) < 0.005;
 
 export default function BankReconciliationPage() {
   const params = useParams();
   const societyId = params.id as string;
   const yearId = params.yearId as string;
   const base = `/society/${societyId}/year/${yearId}`;
-  const data = useYearData(societyId, yearId);
+  const data = useYearData(societyId, yearId, { bank: "all" });
   const { user } = useAuth();
-  const { canEdit } = useYearAccess();
+  const { canEdit, ownerId } = useYearAccess();
   const [now] = useState(() => Date.now());
 
   const months = useMemo(() => yearMonths(data.year?.year), [data.year]);
@@ -71,6 +89,7 @@ export default function BankReconciliationPage() {
   const key = selectedMonth !== null ? monthKey(selectedMonth) : "";
   const asOf = selectedMonth !== null ? monthEnd(selectedMonth) : 0;
   const range = getFinancialYearRange(data.year?.year);
+  const { year, transactions, previousTransactions, earlierYears, otherYears } = data;
 
   const allOpeningItems: OpeningItem[] = useMemo(
     () =>
@@ -84,55 +103,80 @@ export default function BankReconciliationPage() {
   const chart = chartFor(data);
   /** Every bank account, reconciled on the chosen date. */
   const accounts = useMemo(() => {
-    const openings = bankOpenings(data.year);
-    return bankAccountsOf(chart, data.transactions, openings).map((bank) => {
-      const items = bankItems(
-        data.transactions,
-        data.previousTransactions,
-        allOpeningItems,
-        range?.start ?? 0,
-        bank.id,
-      );
-      const saved = key ? bankStatementsOf(data.year, bank.id)?.[key] : undefined;
+    const openings = bankOpenings(year);
+    return bankAccountsOf(chart, transactions, openings).map((bank) => {
+      const items = bankItemsOfYear({ year, transactions, previousTransactions, earlierYears }, range?.start ?? 0, bank.id);
+      const saved = key ? bankStatementsOf<StatementBalance>(year, bank.id)?.[key] : undefined;
       const recon = reconcile({
         items,
         openingBalance: openings[bank.id] || 0,
         asOf,
         statementBalance: saved ? Number(saved.balance) : null,
       });
-      return { bank, items, saved, recon };
+      return { bank, items, seen: saved, recon };
     });
-  }, [chart, data.year, data.transactions, data.previousTransactions, allOpeningItems, range?.start, key, asOf]);
+  }, [chart, year, transactions, previousTransactions, earlierYears, range?.start, key, asOf]);
   const severalBanks = accounts.length > 1;
   const [bankId, setBankId] = useState(MAIN_BANK);
-  const { bank, items, saved, recon } = accounts.find((a) => a.bank.id === bankId) || accounts[0];
+  const { bank, items, seen: saved, recon } = accounts.find((a) => a.bank.id === bankId) || accounts[0];
   const savedBalances = bankStatementsOf(data.year, bank.id);
+  /** The days whose reconciliation must stay as it is: months that agree with the bank, and locked years. */
+  const settled = useMemo(() => settledDays(otherYears, bank.id), [otherYears, bank.id]);
   const openingItems = allOpeningItems.filter((o) => (o.bankId || MAIN_BANK) === bank.id);
+  /** Typed in an earlier year and not passed by the bank since. */
+  const carriedItems = useMemo(
+    () =>
+      carriedOver({ year, transactions, previousTransactions, earlierYears }, bank.id).typed.filter(
+        (o) => !year?.brsOpening?.[o.id] && items.some((i) => i.source === "opening" && i.id === o.id),
+      ),
+    [year, transactions, previousTransactions, earlierYears, bank.id, items],
+  );
   /** Added to titles and the activity log when there is more than one account. */
   const ofBank = severalBanks ? ` – ${bank.name}` : "";
   const monthStart = selectedMonth ?? 0;
-  const clearedThisMonth = useMemo(
-    () => items.filter((i) => i.clearedOn !== null && i.clearedOn >= monthStart && i.clearedOn <= asOf),
-    [items, monthStart, asOf],
-  );
+  const clearedThisMonth = useMemo(() => {
+    const returned = new Set(recon.returned.flatMap((r) => [r.reversal, r.receipt]));
+    return items.filter((i) => i.clearedOn !== null && i.clearedOn >= monthStart && i.clearedOn <= asOf && !returned.has(i));
+  }, [items, recon, monthStart, asOf]);
   const outstanding = useMemo(
     () => [...recon.unpresented, ...recon.uncredited].sort((a, b) => a.date - b.date),
     [recon],
   );
 
+  const unmarked = outstanding.filter((i) => i.clearedOn === null);
+
   // ---- statement balance ---------------------------------------------------
-  const [balanceInput, setBalanceInput] = useState<{ key: string; value: string } | null>(null);
-  const balanceText = balanceInput?.key === key ? balanceInput.value : saved ? String(saved.balance) : "";
+  const [balanceInput, setBalanceInput] = useState<{ key: string; value: string; paper: string; seenOn: string } | null>(null);
+  const balanceForm =
+    balanceInput?.key === key
+      ? balanceInput
+      : {
+          key,
+          value: saved ? String(saved.balance) : "",
+          paper: saved?.paper || "statement",
+          seenOn: saved?.seenOn ? formatDate(saved.seenOn) : "",
+        };
+  const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  /** The message stands at the top of the page, the lists far below it. */
+  const showAbove = (text: string) => {
+    setError(text);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
 
   const saveBalance = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user || selectedMonth === null) return;
-    const text = balanceText.replace(/,/g, "").trim();
+    const text = balanceForm.value.replace(/,/g, "").trim();
     const value = text === "" ? null : Number(text);
     if (value !== null && Number.isNaN(value)) {
       setError("Enter the closing balance shown on the bank statement, e.g. 367227.97 (use − for an overdraft).");
+      return;
+    }
+    const seenOn = balanceForm.seenOn ? parseDDMMYYYY(balanceForm.seenOn) : null;
+    if (balanceForm.seenOn && (seenOn === null || seenOn > Date.now())) {
+      setError("Enter the day you saw this balance (dd/mm/yyyy), or leave it empty.");
       return;
     }
     setBusy(true);
@@ -141,7 +185,14 @@ export default function BankReconciliationPage() {
       const record =
         value === null
           ? null
-          : { balance: Math.round(value * 100) / 100, savedAt: Date.now(), byEmail: user.email || "", source: "typed" };
+          : {
+              balance: Math.round(value * 100) / 100,
+              savedAt: Date.now(),
+              byEmail: user.email || "",
+              source: "typed",
+              paper: balanceForm.paper,
+              seenOn,
+            };
       await saveChanges(
         { [`${bankStatementsPath(yearId, bank.id)}/${key}`]: record },
         {
@@ -153,7 +204,7 @@ export default function BankReconciliationPage() {
           summary:
             value === null
               ? `Removed the bank statement balance for ${monthName(selectedMonth)}${ofBank}`
-              : `Bank statement balance on ${formatDate(asOf)}: ${formatMoney(value)}${ofBank}`,
+              : `Bank balance on ${formatDate(asOf)}: ${formatMoney(value)}, as per ${paperWords(record)}${ofBank}`,
           before: saved ? { balance: saved.balance } : null,
           after: record ? { balance: record.balance } : null,
         },
@@ -168,29 +219,59 @@ export default function BankReconciliationPage() {
   };
 
   // ---- clearing one item ---------------------------------------------------
-  const [clearing, setClearing] = useState<{ item: ReconItem; date: string } | null>(null);
-  const clearPath = (item: ReconItem) =>
-    item.source === "opening"
-      ? `financialYears/${yearId}/brsOpening/${item.id}/clearedOn`
-      : `transactions/${item.id}/clearedOn`;
+  const [clearing, setClearing] = useState<{ items: ReconItem[]; date: string } | null>(null);
+  /** An item typed in an earlier year is marked on a copy in this one: that year keeps its own. */
+  const clearPaths = (item: ReconItem, value: number | null): Record<string, unknown> => {
+    if (item.source !== "opening") return { [`transactions/${item.id}/clearedOn`]: value };
+    const carried = carriedItems.find((o) => o.id === item.id);
+    if (!carried) return { [`financialYears/${yearId}/brsOpening/${item.id}/clearedOn`]: value };
+    const { id, ...record } = carried;
+    return { [`financialYears/${yearId}/brsOpening/${id}`]: { ...record, clearedOn: value } };
+  };
 
-  const writeCleared = async (item: ReconItem, value: number | null, summary: string) => {
+  /** Why an entry can't have this bank date: a month that agrees with the bank, or a locked year, would change. */
+  const refusal = (item: ReconItem, clearedOn: number | null): string | null => {
+    if (clearedOn !== null && item.source !== "entry" && range && clearedOn < range.start) {
+      return `${item.particulars} was still on the way when this year began. Enter the day from ${formatDate(range.start)} on which the bank passed it.`;
+    }
+    const day = settledDayChanged(item, clearedOn, settled);
+    if (day === null) return null;
+    const there = item.clearedOn !== null && item.clearedOn <= day;
+    const locked = otherYears.find((y) => {
+      const r = getFinancialYearRange(y.year.year);
+      return y.year.lock && r && day >= r.start && day < r.end;
+    });
+    if (locked) {
+      return `FY ${locked.year.year} is locked, with ${item.particulars} ${there ? "in the bank" : "still on the way to the bank"}. That can't change any more.`;
+    }
+    return `${monthName(day)} agrees with the bank, with ${item.particulars} ${
+      there ? "in the bank" : "still on the way"
+    }. ${
+      clearedOn === null ? "" : `The earliest day is ${formatDate(earliestBankDate(item, settled))}. `
+    }If ${monthName(day)} is wrong, first empty its bank balance above and press Save.`;
+  };
+
+  /** The statement's last day, or today, but never a day that would change a month that is settled. */
+  const proposedDate = (list: ReconItem[]): string => {
+    const earliest = Math.max(range?.start ?? 0, ...list.map((i) => earliestBankDate(i, settled)));
+    const day = Math.max(Math.min(new Date(asOf).setHours(0, 0, 0, 0), now), earliest);
+    return day > now ? "" : formatDate(day);
+  };
+
+  const writeCleared = async (list: ReconItem[], value: number | null, summary: string) => {
     setBusy(true);
     setError("");
     try {
-      await saveChanges(
-        { [clearPath(item)]: value },
-        {
-          societyId,
-          yearId,
-          action: "clear",
-          entity: "bank",
-          entityId: item.id,
-          summary,
-          before: { clearedOn: item.clearedOn },
-          after: { clearedOn: value },
-        },
-      );
+      await saveChanges(Object.assign({}, ...list.map((i) => clearPaths(i, value))), {
+        societyId,
+        yearId,
+        action: "clear",
+        entity: "bank",
+        entityId: list.length === 1 ? list[0].id : key,
+        summary,
+        ...(list.length === 1 ? { before: { clearedOn: list[0].clearedOn } } : {}),
+        after: { clearedOn: value, ...(list.length > 1 ? { count: list.length } : {}) },
+      });
       data.reload();
       return true;
     } catch (err) {
@@ -201,69 +282,71 @@ export default function BankReconciliationPage() {
     }
   };
 
+  const openClearing = (list: ReconItem[]) => {
+    setError("");
+    setClearing({ items: list, date: proposedDate(list) });
+  };
+
   const confirmClear = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!clearing) return;
+    const list = clearing.items;
     const date = parseDDMMYYYY(clearing.date);
     if (date === null) {
       setError("Enter the date shown on the bank statement (dd/mm/yyyy).");
       return;
     }
-    if (date < clearing.item.date) {
-      setError("An entry can't reach the bank before the day it was made.");
+    if (date > now) {
+      setError("That day hasn't come yet. Enter the date shown on the bank statement.");
+      return;
+    }
+    const early = list.find((i) => date < i.date);
+    if (early) {
+      setError(`${early.particulars} is entered on ${formatDate(early.date)}: it can't reach the bank before that day.`);
+      return;
+    }
+    const why = list.map((i) => refusal(i, date)).find(Boolean);
+    if (why) {
+      setError(why);
       return;
     }
     const ok = await writeCleared(
-      clearing.item,
+      list,
       date,
-      `In the bank on ${formatDate(date)}: ${clearing.item.particulars} ${formatMoney(Math.abs(clearing.item.effect))}`,
+      list.length === 1
+        ? `In the bank on ${formatDate(date)}: ${list[0].particulars} ${formatMoney(Math.abs(list[0].effect))}`
+        : `${list.length} entries marked as in the bank on ${formatDate(date)}${ofBank}`,
     );
     if (ok) setClearing(null);
   };
 
-  const clearAll = async () => {
-    if (!outstanding.length) return;
-    if (
-      !window.confirm(
-        `Mark all ${outstanding.length} entries as in the bank on their own entry dates? Use this when the bank statement shows all of them. You can change single ones afterwards.`,
-      )
-    ) {
+  const undoClear = (item: ReconItem) => {
+    const why = refusal(item, null);
+    if (why) {
+      showAbove(why);
       return;
     }
-    const paths: Record<string, unknown> = {};
-    outstanding.forEach((i) => (paths[clearPath(i)] = i.date));
-    setBusy(true);
-    setError("");
-    try {
-      await saveChanges(paths, {
-        societyId,
-        yearId,
-        action: "clear",
-        entity: "bank",
-        entityId: key,
-        summary: `${outstanding.length} entries up to ${formatDate(asOf)} marked as in the bank on their entry dates${ofBank}`,
-        after: { count: outstanding.length },
-      });
-      data.reload();
-    } catch (err) {
-      setError(saveErrorMessage(err));
-    } finally {
-      setBusy(false);
-    }
+    // UPI and transfers are in the bank on their own date unless marked "not yet" (0).
+    const value = item.source !== "opening" && clearsSameDay(item.method) ? 0 : null;
+    writeCleared([item], value, `Not in the bank yet: ${item.particulars} ${formatMoney(Math.abs(item.effect))}`);
   };
 
-  const undoClear = (item: ReconItem) => {
-    // UPI / transfers clear on their own date unless marked "not yet" (0).
-    const sameDay = item.source !== "opening" && clearsSameDay(item.method);
-    const value = sameDay && item.explicit && item.clearedOn !== item.date ? null : sameDay ? 0 : null;
-    writeCleared(
-      item,
-      value,
-      value === 0
-        ? `Not in the bank statement yet: ${item.particulars} ${formatMoney(Math.abs(item.effect))}`
-        : `Clearing date removed: ${item.particulars} ${formatMoney(Math.abs(item.effect))}`,
-    );
-  };
+  // ---- cheques of earlier years that came back ------------------------------
+  /** `receipt`: null lets the user choose, from the cheques of every bank account. */
+  const [returning, setReturning] = useState<{ receipt: OldCheque | null } | null>(null);
+  const oldCheques = useMemo(() => {
+    const last = earlierYears[0]?.year.id;
+    const waiting = new Set(accounts.flatMap((a) => a.items.filter((i) => i.source === "earlier").map((i) => i.id)));
+    const entries: Array<OldCheque & { yearId?: string }> = [...earlierYears.flatMap((y) => y.entries), ...transactions];
+    return chequesToReturn(entries)
+      .filter((t) => (t.yearId === last || waiting.has(t.id)) && t.yearId !== yearId)
+      .sort((a, b) => b.date - a.date);
+  }, [earlierYears, transactions, accounts, yearId]);
+
+  const clearedOf = useMemo(
+    () => chequesCleared(earlierYears, { members: data.members, chart: data.chart, legacyOpening: data.previousLegacyOpening, now }),
+    [earlierYears, data.members, data.chart, data.previousLegacyOpening, now],
+  );
 
   // ---- opening items -------------------------------------------------------
   const blankOpening = { date: "", particulars: "", chequeNumber: "", amount: "", direction: "out" as "in" | "out" };
@@ -278,7 +361,14 @@ export default function BankReconciliationPage() {
       return;
     }
     if (range && date >= range.start) {
-      setError(`This is for items from before ${formatDate(range.start)}. Enter later ones in Transactions.`);
+      setError(`This is for items from before ${formatDate(range.start)}. Enter later ones in Money in & out.`);
+      return;
+    }
+    const agreed = settled.filter((day) => range && day >= range.start && day < range.end);
+    if (agreed.length) {
+      setError(
+        `${monthName(Math.min(...agreed))} already agrees with the bank without this cheque. If that is wrong, first empty that month's bank balance and press Save.`,
+      );
       return;
     }
     const id = newKey(`financialYears/${yearId}/brsOpening`);
@@ -315,6 +405,14 @@ export default function BankReconciliationPage() {
     }
   };
   const removeOpening = async (item: OpeningItem) => {
+    const shown = items.find((i) => i.source === "opening" && i.id === item.id);
+    const agreed = settled.filter((day) => range && day >= range.start && day < range.end && shown && (shown.clearedOn === null || shown.clearedOn > day));
+    if (agreed.length) {
+      showAbove(
+        `${monthName(Math.min(...agreed))} agrees with the bank, with ${item.particulars} still on the way. If that is wrong, first empty that month's bank balance above and press Save.`,
+      );
+      return;
+    }
     if (!window.confirm(`Remove "${item.particulars}" (${formatMoney(item.amount)})?`)) return;
     try {
       await saveChanges(
@@ -366,32 +464,34 @@ export default function BankReconciliationPage() {
         rows = parseCsv(await file.text());
       } else {
         setImportError(
-          "Use the CSV or Excel (.xlsx) download of the statement. For an old .xls file, open it and save it as .xlsx or CSV first.",
+          "This kind of file can't be read here. Open it in Excel, choose File → Save As, pick “Excel Workbook (.xlsx)”, save, and choose the new file here.",
         );
         return;
       }
-      const { lines, error: readError } = readStatement(rows);
+      const { lines: allLines, error: readError, balancesUnread } = readStatement(rows);
       if (readError) {
         setImportError(readError);
         return;
       }
-      const { matches, unmatchedLines } = matchStatement(lines, items);
       const yearStart = range?.start ?? 0;
       const yearEnd = range?.end ?? Infinity;
-      const balances = Array.from(monthEndBalances(lines).entries())
-        .map(([k, v]) => {
-          const [y, m] = k.split("-").map(Number);
-          return { key: k, month: new Date(y, m - 1, 1).getTime(), ...v };
-        })
-        .filter((b) => b.month >= yearStart && b.month < yearEnd)
-        // Only months the statement covers to the end.
-        .filter((b) => {
-          const last = Math.max(...lines.map((l) => l.date));
-          return monthEnd(b.month) <= last || new Date(last).getMonth() !== new Date(b.month).getMonth();
-        })
-        .sort((a, b) => a.month - b.month);
-      setSkip(new Set());
-      setImported({ fileName: file.name, lines, matches, unmatchedLines, balances });
+      // Lines of another year are in that year's books, or belong there.
+      const lines = allLines.filter((l) => l.date >= yearStart && l.date < yearEnd);
+      const others = new Map<string, number>();
+      allLines.forEach((l) => {
+        if (lines.includes(l)) return;
+        const label = `FY ${financialYearLabel(l.date)}`;
+        others.set(label, (others.get(label) || 0) + 1);
+      });
+      if (!lines.length) {
+        setImportError(`All lines of this file belong to ${Array.from(others.keys()).join(" and ")}. Open that year, and import the file on its Bank check page.`);
+        return;
+      }
+      const { matches, unmatchedLines, sameNumber } = matchStatement(lines, items, settled);
+      const balances = statementBalances(allLines, yearStart, yearEnd);
+      // Not ticked by themselves: a balance from the middle of a month, another one for a month that agrees, and all when no line fits (another account's file?).
+      setSkip(new Set(balances.filter((b) => !matches.length || !b.whole || settled.includes(monthEnd(b.month))).map((b) => `balance:${b.key}`)));
+      setImported({ fileName: file.name, lines, matches, unmatchedLines, sameNumber, balances, otherYears: Array.from(others), balancesUnread: !!balancesUnread });
     } catch (err) {
       console.error(err);
       setImportError("Couldn't read this file. Check that it is the statement's CSV or .xlsx download.");
@@ -401,7 +501,12 @@ export default function BankReconciliationPage() {
   };
 
   const matchKey = (m: StatementMatch) => `${m.item.source}:${m.item.id}`;
-  const changedMatches = imported ? imported.matches.filter((m) => m.item.clearedOn !== m.line.date) : [];
+  const newlyMarked = (m: StatementMatch) => m.items.filter((i) => i.clearedOn !== m.line.date);
+  const changedMatches = imported ? imported.matches.filter((m) => newlyMarked(m).length) : [];
+  const alreadySaved = (b: MonthBalance) => !!savedBalances?.[b.key] && sameAmount(Number(savedBalances[b.key].balance), b.balance);
+  const newBalances = imported ? imported.balances.filter((b) => !alreadySaved(b)) : [];
+  const nothingTicked =
+    changedMatches.every((m) => skip.has(matchKey(m))) && newBalances.every((b) => skip.has(`balance:${b.key}`));
 
   const applyImport = async () => {
     if (!imported || !user) return;
@@ -409,17 +514,20 @@ export default function BankReconciliationPage() {
     let cleared = 0;
     changedMatches.forEach((m) => {
       if (skip.has(matchKey(m))) return;
-      paths[clearPath(m.item)] = m.line.date;
-      cleared++;
+      newlyMarked(m).forEach((i) => {
+        Object.assign(paths, clearPaths(i, m.line.date));
+        cleared++;
+      });
     });
     let balances = 0;
-    imported.balances.forEach((b) => {
+    newBalances.forEach((b) => {
       if (skip.has(`balance:${b.key}`)) return;
       paths[`${bankStatementsPath(yearId, bank.id)}/${b.key}`] = {
         balance: b.balance,
         savedAt: Date.now(),
         byEmail: user.email || "",
         source: imported.fileName.slice(0, 80),
+        paper: "statement",
       };
       balances++;
     });
@@ -458,51 +566,13 @@ export default function BankReconciliationPage() {
 
   // ---- export --------------------------------------------------------------
   const exportExcel = (kind: FileKind = "excel") => {
-    const row = (i: ReconItem): Array<string | number | null> => [
-      formatDate(i.date),
-      i.particulars,
-      i.chequeNumber || "",
-      Math.abs(i.effect),
-    ];
     saveTables(
       kind,
-      accounts.map(({ bank, recon }) => ({
-        sheet: severalBanks ? bank.name : "BRS",
-        title: [
-          data.society.name || "Society",
-          `Bank reconciliation statement as on ${formatDate(asOf)}`,
-          ...(severalBanks ? [`${bank.name}${bank.number ? ` · A/c ${bank.number}` : ""}`] : []),
-        ],
-        columns: [
-          { header: "Date", width: 12 },
-          { header: "Particulars", width: 48 },
-          { header: "Cheque no.", width: 14 },
-          { header: "Amount", width: 16, money: true },
-        ],
-        rows: [
-          ["", "Balance as per cash book (bank)", "", recon.booksBalance],
-          ["", "Add: cheques issued but not yet presented", "", null],
-          ...recon.unpresented.map(row),
-          ["", "Total", "", recon.unpresentedTotal],
-          ["", "Less: deposits not yet credited by the bank", "", null],
-          ...recon.uncredited.map(row),
-          ["", "Total", "", recon.uncreditedTotal],
-        ],
-        footer: [
-          ["", "Balance the bank statement should show", "", recon.expectedStatement],
-          ...(recon.statementBalance !== null
-            ? [
-                ["", "Balance as per bank statement", "", recon.statementBalance],
-                ["", "Difference", "", recon.difference],
-              ]
-            : []),
-        ],
-      })),
+      accounts.map((account) => reconciliationTable(account, data.society.name || "Society", severalBanks)),
       fileName("BRS", data.society.name || "society", key),
     );
   };
 
-  if (data.loading) return <div className="page"><PageLoader /></div>;
   if (data.error) {
     return (
       <div className="page">
@@ -510,20 +580,44 @@ export default function BankReconciliationPage() {
       </div>
     );
   }
+  // Read again after a save, the page stays where it is.
+  if (!data.ready) return <div className="page"><PageLoader /></div>;
 
   const matched = recon.difference !== null && Math.abs(recon.difference) < 0.005;
   // With one account its name and number come from the society's details.
-  const bankName = severalBanks ? bank.name : data.society.bankName;
-  const bankNumber = severalBanks ? bank.number : data.society.bankAccountNumber;
+  const details = bankOfBooks(chart, data.society);
+  const bankName = severalBanks ? bank.name : details.bankName;
+  const bankNumber = severalBanks ? bank.number : details.bankAccountNumber;
   const amountCell = (i: ReconItem) => (
     <span className={`tabular font-semibold ${i.effect > 0 ? "text-in" : "text-out"}`}>
       {i.effect > 0 ? "+" : "−"}
       {formatMoney(Math.abs(i.effect))}
     </span>
   );
+  /** Beside each month: whether it agrees. */
+  const monthMark = (m: number) => {
+    const typed = savedBalances?.[monthKey(m)];
+    if (!typed) return "";
+    const { difference } = reconcile({
+      items,
+      openingBalance: bankOpenings(data.year)[bank.id] || 0,
+      asOf: monthEnd(m),
+      statementBalance: Number(typed.balance),
+    });
+    return sameAmount(difference || 0, 0) ? " ✓" : " – doesn't agree";
+  };
+  const printItem = (i: ReconItem, amount: string) => (
+    <tr key={`${i.source}:${i.id}`}>
+      <td className="pl-6">
+        {formatDate(i.date)} · {i.particulars}
+        {i.chequeNumber ? ` · Chq ${i.chequeNumber}` : i.paymentRef ? ` · Ref. ${i.paymentRef}` : ""}
+      </td>
+      <td className="num">{amount}</td>
+    </tr>
+  );
   const sourceBadge = (i: ReconItem) =>
     i.source === "earlier" ? (
-      <Badge tone="slate">Last year</Badge>
+      <Badge tone="slate">FY {financialYearLabel(i.date)}</Badge>
     ) : i.source === "opening" ? (
       <Badge tone="slate">Before the books</Badge>
     ) : null;
@@ -532,8 +626,8 @@ export default function BankReconciliationPage() {
     <div className="page">
       <div className="no-print">
         <PageHeader
-          title="Bank reconciliation"
-          description="Match the bank column of the cash book with the bank statement, month by month. Cheques take a few days to reach the bank; until they do, the two balances differ."
+          title="Bank check"
+          description="Compare the bank book with the bank statement, month by month (bank reconciliation). Cheques take a few days to reach the bank; until they do, the two balances differ."
           actions={
             <>
               {canEdit && (
@@ -608,26 +702,54 @@ export default function BankReconciliationPage() {
                   {months.map((m) => (
                     <option key={m} value={m}>
                       {formatDate(monthEnd(m))} ({monthName(m)})
-                      {savedBalances?.[monthKey(m)] ? " ✓" : ""}
+                      {monthMark(m)}
                     </option>
                   ))}
                 </select>
               </div>
-              <form onSubmit={saveBalance} className="flex items-end gap-2">
+              <form onSubmit={saveBalance} className="flex flex-wrap items-end gap-3">
                 <div>
                   <label className="label" htmlFor="brs-balance">
-                    Balance as per bank statement
+                    Bank&apos;s balance on {formatDate(asOf)}
                   </label>
                   <input
                     id="brs-balance"
                     className="input sm:w-52"
                     inputMode="decimal"
                     placeholder="e.g. 367227.97"
-                    value={balanceText}
+                    value={balanceForm.value}
                     disabled={!canEdit}
-                    onChange={(e) => setBalanceInput({ key, value: e.target.value })}
+                    onChange={(e) => setBalanceInput({ ...balanceForm, value: e.target.value })}
                   />
                 </div>
+                {balanceForm.value.trim() !== "" && (
+                  <>
+                    <div>
+                      <label className="label" htmlFor="brs-paper">
+                        Read from
+                      </label>
+                      <select
+                        id="brs-paper"
+                        className="input sm:w-44"
+                        value={balanceForm.paper}
+                        disabled={!canEdit}
+                        onChange={(e) => setBalanceInput({ ...balanceForm, paper: e.target.value })}
+                      >
+                        <option value="statement">Bank statement</option>
+                        <option value="passbook">Passbook</option>
+                        <option value="certificate">Bank&apos;s certificate</option>
+                      </select>
+                    </div>
+                    {canEdit ? (
+                      <div className="sm:w-44">
+                        <label className="label">Seen on (optional)</label>
+                        <DatePicker value={balanceForm.seenOn} onChange={(v) => setBalanceInput({ ...balanceForm, seenOn: v })} />
+                      </div>
+                    ) : (
+                      balanceForm.seenOn && <p className="pb-2.5 text-sm text-slate-600">Seen on {balanceForm.seenOn}</p>
+                    )}
+                  </>
+                )}
                 {canEdit && balanceInput?.key === key && (
                   <button type="submit" className="btn btn-primary" disabled={busy}>
                     {busy ? "Saving…" : "Save"}
@@ -637,11 +759,11 @@ export default function BankReconciliationPage() {
             </div>
             <dl className="flex flex-wrap gap-6 text-sm">
               <div>
-                <dt className="text-slate-500">Cash book (bank)</dt>
+                <dt className="text-slate-500">Bank book</dt>
                 <dd className="tabular text-lg font-bold text-slate-900">{formatMoney(recon.booksBalance)}</dd>
               </div>
               <div>
-                <dt className="text-slate-500">Statement should show</dt>
+                <dt className="text-slate-500">Bank should show</dt>
                 <dd className="tabular text-lg font-bold text-slate-900">{formatMoney(recon.expectedStatement)}</dd>
               </div>
               {recon.difference !== null && (
@@ -662,17 +784,21 @@ export default function BankReconciliationPage() {
             </Alert>
           ) : matched ? (
             <Alert tone="success" title={`Reconciled on ${formatDate(asOf)}`}>
-              The bank statement agrees with the cash book once the {outstanding.length} item
-              {outstanding.length === 1 ? "" : "s"} not yet in the bank are taken into account.
+              The bank and the bank book agree
+              {outstanding.length === 0
+                ? "."
+                : outstanding.length === 1
+                  ? ", with the one entry below that is not in the bank yet."
+                  : `, with the ${outstanding.length} entries below that are not in the bank yet.`}
             </Alert>
           ) : (
             <Alert tone="warning" title={`${formatMoney(Math.abs(recon.difference))} not explained`}>
               {recon.difference > 0
                 ? "The bank shows more than expected: money the bank received that isn't in the books (bank interest, a member's direct deposit), or a payment marked as in the bank that isn't yet."
-                : "The bank shows less than expected: bank charges, TDS or a debit not entered in the books, or a deposit marked as in the bank that isn't yet."}{" "}
+                : "The bank shows less than expected: bank charges, TDS or a payment not entered in the books, or a deposit marked as in the bank that isn't yet."}{" "}
               Compare the statement with the lists below and add any missing entries in{" "}
               <Link className="link" href={`${base}/transactions`}>
-                Transactions
+                Money in &amp; out
               </Link>
               .
             </Alert>
@@ -697,12 +823,12 @@ export default function BankReconciliationPage() {
           <table className="table text-sm">
             <tbody>
               <tr>
-                <td className="font-semibold">Balance as per cash book (bank column)</td>
+                <td className="font-semibold">Balance as per the bank book</td>
                 <td className="num font-semibold">{formatMoney(recon.booksBalance)}</td>
               </tr>
               <tr>
                 <td colSpan={2} className="pt-4 font-semibold text-slate-700">
-                  Add: cheques issued but not yet presented to the bank
+                  Add: paid by the society, not yet taken from the bank
                 </td>
               </tr>
               {recon.unpresented.length === 0 ? (
@@ -711,19 +837,11 @@ export default function BankReconciliationPage() {
                   <td className="num">—</td>
                 </tr>
               ) : (
-                recon.unpresented.map((i) => (
-                  <tr key={`${i.source}:${i.id}`}>
-                    <td className="pl-6">
-                      {formatDate(i.date)} · {i.particulars}
-                      {i.chequeNumber ? ` · Chq ${i.chequeNumber}` : ""}
-                    </td>
-                    <td className="num">{formatMoney(-i.effect)}</td>
-                  </tr>
-                ))
+                recon.unpresented.map((i) => printItem(i, formatMoney(-i.effect)))
               )}
               <tr>
                 <td colSpan={2} className="pt-4 font-semibold text-slate-700">
-                  Less: deposits not yet credited by the bank
+                  Less: deposited, not yet credited by the bank
                 </td>
               </tr>
               {recon.uncredited.length === 0 ? (
@@ -732,39 +850,59 @@ export default function BankReconciliationPage() {
                   <td className="num">—</td>
                 </tr>
               ) : (
-                recon.uncredited.map((i) => (
-                  <tr key={`${i.source}:${i.id}`}>
-                    <td className="pl-6">
-                      {formatDate(i.date)} · {i.particulars}
-                      {i.chequeNumber ? ` · Chq ${i.chequeNumber}` : ""}
-                    </td>
-                    <td className="num">({formatMoney(i.effect)})</td>
-                  </tr>
-                ))
+                recon.uncredited.map((i) => printItem(i, `(${formatMoney(i.effect)})`))
               )}
-              <tr className="border-t-2 border-slate-800">
-                <td className="font-semibold">Balance the bank statement should show</td>
-                <td className="num font-semibold">{formatMoney(recon.expectedStatement)}</td>
-              </tr>
-              {recon.statementBalance !== null && (
+              {recon.enteredLater.length > 0 && (
                 <>
                   <tr>
-                    <td>Balance as per bank statement</td>
-                    <td className="num">{formatMoney(recon.statementBalance)}</td>
-                  </tr>
-                  <tr>
-                    <td className="font-semibold">Difference</td>
-                    <td className={`num font-semibold ${matched ? "text-emerald-700" : "text-red-600"}`}>
-                      {matched ? "Nil" : formatMoney(recon.difference || 0)}
+                    <td colSpan={2} className="pt-4 font-semibold text-slate-700">
+                      {ENTERED_LATER}
                     </td>
                   </tr>
+                  {recon.enteredLater.map((i) => printItem(i, i.effect < 0 ? `(${formatMoney(-i.effect)})` : formatMoney(i.effect)))}
                 </>
+              )}
+              {recon.returned.length > 0 && (
+                <>
+                  <tr>
+                    <td colSpan={2} className="pt-4 font-semibold text-slate-700">
+                      {RETURNED}
+                    </td>
+                  </tr>
+                  {recon.returned.map((r) => (
+                    <tr key={r.reversal.id}>
+                      <td className="pl-6">
+                        {returnedWords(r)}
+                        {r.reversal.chequeNumber ? ` · Chq ${r.reversal.chequeNumber}` : ""}: {formatMoney(Math.abs(r.reversal.effect))}
+                      </td>
+                      <td className="num">—</td>
+                    </tr>
+                  ))}
+                </>
+              )}
+              <tr className="border-t-2 border-slate-800">
+                <td className="font-semibold">Balance the bank should show</td>
+                <td className="num font-semibold">{formatMoney(recon.expectedStatement)}</td>
+              </tr>
+              <tr>
+                <td>Balance as per {paperWords(saved)}</td>
+                <td className="num">{recon.statementBalance === null ? "not entered" : formatMoney(recon.statementBalance)}</td>
+              </tr>
+              {recon.statementBalance !== null && (
+                <tr>
+                  <td className="font-semibold">Difference</td>
+                  <td className={`num font-semibold ${matched ? "text-emerald-700" : "text-red-600"}`}>
+                    {matched ? "Nil" : formatMoney(recon.difference || 0)}
+                  </td>
+                </tr>
               )}
             </tbody>
           </table>
-          <div className="print-only mt-10 flex justify-between text-sm">
-            <span>Prepared by</span>
-            <span>{data.society.signatory || "Treasurer"}</span>
+          <div className="print-only">
+            <div className="flex justify-between gap-10 pt-16 text-sm">
+              <span className="w-56 border-t border-slate-500 pt-1">Prepared by</span>
+              <span className="w-56 border-t border-slate-500 pt-1 text-right">{data.society.signatory || "Treasurer"}</span>
+            </div>
           </div>
         </article>
 
@@ -774,8 +912,8 @@ export default function BankReconciliationPage() {
           description="Entries of the books the bank hadn't processed by this date. When the statement shows one, mark it with the date."
           actions={
             canEdit &&
-            outstanding.length > 1 && (
-              <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={clearAll}>
+            unmarked.length > 1 && (
+              <button type="button" className="btn btn-secondary btn-sm" disabled={busy || data.loading} onClick={() => openClearing(unmarked)}>
                 <Icon name="check" /> Mark all as in the bank
               </button>
             )
@@ -800,20 +938,38 @@ export default function BankReconciliationPage() {
                   </div>
                   {amountCell(i)}
                   {canEdit && (
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      onClick={() => {
-                        setError("");
-                        setClearing({ item: i, date: formatDate(i.clearedOn || i.date) });
-                      }}
-                    >
-                      <Icon name="check" /> In the bank on…
-                    </button>
+                    <div className="flex flex-wrap gap-2">
+                      {i.source === "earlier" && oldCheques.some((c) => c.id === i.id) && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          disabled={busy || data.loading}
+                          onClick={() => setReturning({ receipt: oldCheques.find((c) => c.id === i.id) || null })}
+                        >
+                          Returned by the bank
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={busy || data.loading}
+                        onClick={() => openClearing([i])}
+                      >
+                        <Icon name="check" /> In the bank on…
+                      </button>
+                    </div>
                   )}
                 </li>
               ))}
             </ul>
+          )}
+          {canEdit && oldCheques.length > 0 && (
+            <p className="border-t border-slate-100 px-4 py-3 text-sm text-slate-600 sm:px-5">
+              Did the bank return a cheque of last year that isn&apos;t in this list?{" "}
+              <button type="button" className="link" onClick={() => setReturning({ receipt: null })}>
+                Enter the return
+              </button>
+            </p>
           )}
         </Section>
 
@@ -823,7 +979,7 @@ export default function BankReconciliationPage() {
           description="UPI and bank transfers count as in the bank on the day of the entry unless you say otherwise."
           flush
         >
-          {clearedThisMonth.length === 0 ? (
+          {clearedThisMonth.length + recon.returned.length === 0 ? (
             <EmptyState icon="bank" title="Nothing this month" />
           ) : (
             <ul className="divide-y divide-slate-100">
@@ -841,10 +997,24 @@ export default function BankReconciliationPage() {
                   </div>
                   {amountCell(i)}
                   {canEdit && (
-                    <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => undoClear(i)}>
-                      Not yet
+                    <button type="button" className="btn btn-ghost btn-sm" disabled={busy || data.loading} onClick={() => undoClear(i)}>
+                      Not in the bank yet
                     </button>
                   )}
+                </li>
+              ))}
+              {recon.returned.map((r) => (
+                <li key={r.reversal.id} className="flex flex-wrap items-center gap-3 px-4 py-3 sm:px-5">
+                  <div className="min-w-0 flex-1">
+                    <p className="font-medium text-slate-900">{returnedWords(r)}</p>
+                    <p className="text-xs text-slate-500">
+                      {r.reversal.chequeNumber ? `Cheque ${r.reversal.chequeNumber} · ` : ""}the receipt and its return cancel each other
+                    </p>
+                    <div className="mt-1 flex gap-1.5">
+                      <Badge tone="red">Returned</Badge>
+                    </div>
+                  </div>
+                  <span className="tabular font-semibold text-slate-500">{formatMoney(Math.abs(r.reversal.effect))}</span>
                 </li>
               ))}
             </ul>
@@ -856,8 +1026,8 @@ export default function BankReconciliationPage() {
           title="Uncleared before this year"
           description={
             data.previousYear
-              ? `Cheques of FY ${data.previousYear.year} not yet in the bank by its end are picked up automatically. Add here only older ones, from before the books in this app.`
-              : "Cheques issued or deposited before this year that the bank hadn't processed by its start (from last year's reconciliation). They explain part of the difference until they clear."
+              ? `Cheques of FY ${data.previousYear.year} that the bank hadn't passed by its end are in the list above by themselves, and older ones too when each year since was compared with the bank. Add here only cheques from before the books in this app.`
+              : `Cheques given or deposited before ${range ? formatDate(range.start) : "this year"} that the bank passed only later. Copy them from last year's bank reconciliation.`
           }
           actions={
             canEdit && (
@@ -875,22 +1045,23 @@ export default function BankReconciliationPage() {
           }
           flush
         >
-          {openingItems.length === 0 ? (
+          {openingItems.length + carriedItems.length === 0 ? (
             <p className="px-4 py-4 text-sm text-slate-500 sm:px-5">None added.</p>
           ) : (
             <ul className="divide-y divide-slate-100">
-              {openingItems.map((o) => (
+              {[...openingItems, ...carriedItems].map((o) => (
                 <li key={o.id} className="flex flex-wrap items-center gap-3 px-4 py-3 sm:px-5">
                   <div className="min-w-0 flex-1">
                     <p className="font-medium text-slate-900">{o.particulars}</p>
                     <p className="text-xs text-slate-500">
-                      {formatDate(o.date)} · {o.direction === "out" ? "Issued, not presented" : "Deposited, not credited"}
+                      {formatDate(o.date)} · {o.direction === "out" ? "Paid by cheque" : "Deposited"}
                       {o.chequeNumber ? ` · Cheque ${o.chequeNumber}` : ""}
-                      {o.clearedOn ? ` · in the bank ${formatDate(o.clearedOn)}` : ""}
+                      {o.clearedOn ? ` · in the bank ${formatDate(o.clearedOn)}` : " · not in the bank yet"}
+                      {carriedItems.includes(o) ? " · typed in an earlier year" : ""}
                     </p>
                   </div>
                   <span className="tabular font-semibold">{formatMoney(o.amount)}</span>
-                  {canEdit && (
+                  {canEdit && !carriedItems.includes(o) && (
                     <button
                       type="button"
                       className="btn btn-danger-ghost btn-icon btn-sm"
@@ -912,14 +1083,20 @@ export default function BankReconciliationPage() {
         isOpen={clearing !== null}
         onClose={() => setClearing(null)}
         title="Reached the bank on"
-        description="The date the bank statement shows for this entry."
+        description={
+          clearing && clearing.items.length > 1
+            ? "All of them get this date. Entries the statement shows on other days are better marked one by one, or by importing the statement."
+            : "The date the bank statement shows for this entry."
+        }
       >
         <form onSubmit={confirmClear} className="space-y-4">
           {clearing && (
             <p className="rounded-lg bg-slate-50 p-3 text-sm text-slate-700">
-              {clearing.item.particulars} · {formatMoney(Math.abs(clearing.item.effect))} · entry{" "}
-              {formatDate(clearing.item.date)}
-              {clearing.item.chequeNumber ? ` · Cheque ${clearing.item.chequeNumber}` : ""}
+              {clearing.items.length > 1
+                ? `${clearing.items.length} entries, ${formatDate(clearing.items[0].date)} to ${formatDate(clearing.items[clearing.items.length - 1].date)}`
+                : `${clearing.items[0].particulars} · ${formatMoney(Math.abs(clearing.items[0].effect))} · entry ${formatDate(clearing.items[0].date)}${
+                    clearing.items[0].chequeNumber ? ` · Cheque ${clearing.items[0].chequeNumber}` : ""
+                  }`}
             </p>
           )}
           <Field label="Date on the bank statement" required>
@@ -946,7 +1123,8 @@ export default function BankReconciliationPage() {
         isOpen={openingForm !== null}
         onClose={() => setOpeningForm(null)}
         title="Uncleared at the start of the year"
-        description="From last year's bank reconciliation: a cheque issued but not presented, or deposited but not credited."
+        description="From last year's bank reconciliation: a cheque the bank hadn't passed by the last day of that year."
+        unsaved={!!openingForm && !!(openingForm.amount || openingForm.particulars || openingForm.date)}
       >
         {openingForm && (
           <form onSubmit={saveOpening} className="space-y-4">
@@ -958,8 +1136,8 @@ export default function BankReconciliationPage() {
                   value={openingForm.direction}
                   onChange={(e) => setOpeningForm({ ...openingForm, direction: e.target.value as "in" | "out" })}
                 >
-                  <option value="out">Cheque issued, not yet presented</option>
-                  <option value="in">Deposited, not yet credited</option>
+                  <option value="out">Cheque paid by the society</option>
+                  <option value="in">Cheque deposited</option>
                 </select>
               </Field>
               <Field label="Date" required>
@@ -1028,14 +1206,31 @@ export default function BankReconciliationPage() {
       >
         {imported && (
           <div className="space-y-5 text-sm">
+            {imported.otherYears.map(([label, count]) => (
+              <Alert key={label} tone="info">
+                {count === 1 ? "1 line belongs" : `${count} lines belong`} to {label} and {count === 1 ? "is" : "are"} left out here. Check{" "}
+                {count === 1 ? "it" : "them"} on that year&apos;s page.
+              </Alert>
+            ))}
+            {imported.matches.length === 0 && (
+              <Alert tone="warning">
+                No line fits the entries of {severalBanks ? bank.name : "this account"}. Is this file of another account? Check the account number on
+                the statement.
+              </Alert>
+            )}
+            {imported.balancesUnread && (
+              <Alert tone="warning">The balances in this file couldn&apos;t be read. Type the bank&apos;s balance yourself.</Alert>
+            )}
             <div>
               <h3 className="mb-1 font-semibold text-slate-900">
                 Found in the books ({imported.matches.length})
               </h3>
               <p className="mb-2 text-slate-500">
                 Same amount, nearest date
-                {imported.matches.some((m) => m.byCheque) ? " (or the same cheque number)" : ""}. Untick any that
+                {imported.matches.some((m) => m.byCheque) ? " (or the same cheque or reference number)" : ""}. Untick any that
                 don&apos;t belong together.
+                {changedMatches.some((m) => m.items.length > 1) &&
+                  " Several entries beside one line of the bank are one payment, e.g. a cheque for several months: they are marked together."}
               </p>
               {changedMatches.length === 0 ? (
                 <p className="text-slate-500">
@@ -1058,7 +1253,7 @@ export default function BankReconciliationPage() {
                           <td className="w-px">
                             <input
                               type="checkbox"
-                              aria-label={`Use match for ${m.item.particulars}`}
+                              aria-label={`Use match for ${m.items.map((i) => i.particulars).join(", ")}`}
                               checked={!skip.has(matchKey(m))}
                               onChange={() => toggle(matchKey(m))}
                             />
@@ -1070,13 +1265,26 @@ export default function BankReconciliationPage() {
                             </div>
                           </td>
                           <td>
-                            {m.item.particulars}
+                            {m.items.length > 1 ? (
+                              <>
+                                <span className="font-medium">{m.items.length} entries, one payment:</span>
+                                <ul className="list-disc pl-4">
+                                  {m.items.map((i) => (
+                                    <li key={i.id}>
+                                      {i.particulars}: <span className="tabular">{formatMoney(i.effect * Math.sign(m.line.credit || -m.line.debit))}</span>
+                                    </li>
+                                  ))}
+                                </ul>
+                              </>
+                            ) : (
+                              m.item.particulars
+                            )}
                             <div className="text-xs text-slate-500">
-                              {formatDate(m.item.date)}
-                              {m.byCheque ? " · same cheque no." : m.byName ? " · name matches" : ""}
+                              {[...new Set(m.items.map((i) => formatDate(i.date)))].join(", ")}
+                              {m.byCheque ? (m.item.chequeNumber ? " · same cheque no." : " · same reference no.") : m.byName ? " · name matches" : ""}
                             </div>
                           </td>
-                          <td className="num">{formatMoney(Math.abs(m.item.effect))}</td>
+                          <td className="num">{formatMoney(m.line.credit || m.line.debit)}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -1087,26 +1295,42 @@ export default function BankReconciliationPage() {
 
             {imported.balances.length > 0 && (
               <div>
-                <h3 className="mb-1 font-semibold text-slate-900">Month-end balances</h3>
+                <h3 className="mb-1 font-semibold text-slate-900">The bank&apos;s balances</h3>
                 <ul className="space-y-1">
                   {imported.balances.map((b) => (
                     <li key={b.key} className="flex items-center gap-2">
                       <input
                         id={`bal-${b.key}`}
                         type="checkbox"
-                        checked={!skip.has(`balance:${b.key}`)}
+                        checked={alreadySaved(b) || !skip.has(`balance:${b.key}`)}
+                        disabled={alreadySaved(b)}
                         onChange={() => toggle(`balance:${b.key}`)}
                       />
                       <label htmlFor={`bal-${b.key}`}>
                         {monthName(b.month)}: <span className="tabular font-semibold">{formatMoney(b.balance)}</span>
-                        {savedBalances?.[b.key] && Number(savedBalances[b.key].balance) !== b.balance
-                          ? ` (replaces ${formatMoney(Number(savedBalances[b.key].balance))})`
-                          : ""}
+                        {b.whole ? "" : ` – the balance on ${formatDate(b.date)}. Tick it only if nothing followed that month.`}
+                        {alreadySaved(b)
+                          ? " (saved already)"
+                          : savedBalances?.[b.key]
+                            ? ` (replaces ${formatMoney(Number(savedBalances[b.key].balance))}${settled.includes(monthEnd(b.month)) ? ", which agrees" : ""})`
+                            : ""}
                       </label>
                     </li>
                   ))}
                 </ul>
               </div>
+            )}
+
+            {imported.sameNumber.length > 0 && (
+              <Alert tone="warning" title="In the books already, but something doesn't fit">
+                <ul className="list-disc space-y-1 pl-4">
+                  {imported.sameNumber.map((s) => (
+                    <li key={s.line.row}>
+                      {formatDate(s.line.date)}, {s.line.credit ? "in" : "out"} {formatMoney(s.line.credit || s.line.debit)} at the bank. {sameNumberWords(s)}
+                    </li>
+                  ))}
+                </ul>
+              </Alert>
             )}
 
             {imported.unmatchedLines.length > 0 && (
@@ -1117,7 +1341,7 @@ export default function BankReconciliationPage() {
                 <p className="mb-2 text-slate-500">
                   Usually bank charges, interest, TDS or a member paying straight into the account. Add them in{" "}
                   <Link className="link" href={`${base}/transactions`}>
-                    Transactions
+                    Money in &amp; out
                   </Link>{" "}
                   and import again.
                 </p>
@@ -1153,13 +1377,33 @@ export default function BankReconciliationPage() {
               <button type="button" className="btn btn-secondary" onClick={() => setImported(null)}>
                 Close
               </button>
-              <button type="button" className="btn btn-primary" disabled={busy} onClick={applyImport}>
+              <button type="button" className="btn btn-primary" disabled={busy || nothingTicked} onClick={applyImport}>
                 {busy ? "Saving…" : "Apply"}
               </button>
             </div>
           </div>
         )}
       </Modal>
+
+      {returning && range && ownerId && (
+        <ReturnedChequeDialog
+          receipt={returning.receipt}
+          cheques={oldCheques}
+          clearedOf={clearedOf}
+          yearLabel={data.year?.year || ""}
+          range={range}
+          bankNameOf={severalBanks ? (id) => accounts.find((a) => a.bank.id === id)?.bank.name || REMOVED_BANK : undefined}
+          settledIn={(id) => settledDays(otherYears, id).filter((day) => day >= range.start)}
+          owner={{ societyId, yearId, userId: ownerId }}
+          onClose={() => setReturning(null)}
+          onSaved={(text) => {
+            setReturning(null);
+            setNote(text);
+            data.reload();
+          }}
+        />
+      )}
+      {note && <SavedNote text={note} onClose={() => setNote("")} />}
     </div>
   );
 }

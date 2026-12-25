@@ -10,25 +10,34 @@ import {
   type DuesTransaction,
   type InterestSettings,
   type MemberStatement,
+  type StatementRow,
   INTEREST_HEAD_ID,
   INTEREST_HEAD_NAME,
-  INTEREST_RATE_CAP_MAHARASHTRA,
+  amountInMonth,
+  amountsInLedgers,
   annualAmount,
   billDueDate,
+  chargedInMonth,
   countedIncomeHeads,
-  entriesInLedgers,
+  duesPartOf,
   formatMemberLocation,
   getFinancialYearRange,
-  isDuesReceipt,
+  interestRateCap,
   isIncomeFromMember,
   isInterestOn,
   isMemberOnDate,
+  monthKey,
   monthYear,
   startOfDay,
 } from "@/lib/memberDues";
-import { kindsOfDues, unpaidLots } from "@/lib/duesKinds";
+import { type DuesLot, EARLIER_DUES, TAKEN_OVER_DUES, interestIn, kindsOfDues, unpaidLots, unpaidOf } from "@/lib/duesKinds";
 import { type CashEntry, cashBalances, cashEffect, isBankMethod } from "@/lib/cash";
+import type { ChartConfig } from "@/lib/accounts";
+import { startsAgain } from "@/lib/entryDetails";
+import { givesReceipt } from "@/lib/ownHeads";
 import { type SocietyProfile, hasPaymentDetails, isMaharashtra } from "@/lib/society";
+
+export { monthKey };
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
 const DAY = 24 * 60 * 60 * 1000;
@@ -63,6 +72,9 @@ export function shortYear(yearLabel?: string): string {
 export interface BillLine {
   particulars: string;
   amount: number;
+  /** A one-time charge that wasn't raised on the bill date: when it was, and its own last day to pay. */
+  raisedOn?: number;
+  payBy?: number;
 }
 
 export interface Bill {
@@ -71,6 +83,8 @@ export interface Bill {
   location: string;
   contactNumber?: string;
   billNo: string;
+  /** Its number within the month. */
+  serial: number;
   billDate: number;
   dueDate: number;
   /** Balance before this bill, without last month's interest (+ arrears, - advance). */
@@ -92,14 +106,10 @@ export interface IssuedBills {
   revision: number;
   /** memberId -> total payable as issued. */
   totals: Record<string, number>;
+  /** memberId -> number of the bill in the month, which it keeps. Missing in what was issued before this was kept. */
+  numbers?: Record<string, number>;
   count: number;
   payable: number;
-}
-
-/** "2026-03" for the month containing `ms`. */
-export function monthKey(ms: number): string {
-  const d = new Date(ms);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
 }
 
 export function issuedSnapshot(
@@ -115,6 +125,7 @@ export function issuedSnapshot(
     byEmail: by.email || "",
     revision: (previous?.revision || 0) + 1,
     totals,
+    numbers: { ...previous?.numbers, ...Object.fromEntries(bills.map((b) => [b.memberId, b.serial])) },
     count: bills.length,
     payable: round2(bills.reduce((s, b) => s + Math.max(b.totalPayable, 0), 0)),
   };
@@ -156,6 +167,11 @@ export function billChanges(bills: Bill[], issued: IssuedBills): BillChange[] {
  * The bill of one member for the month starting `billDate`:
  * previous balance + interest posted up to the bill date + this month's
  * charges. Receipts after the bill date show on the next bill.
+ *
+ * A one-time charge raised during a month is on the first bill after it: a
+ * bill can't ask for what wasn't charged yet. `sameMonth` names the rows
+ * that were on the bill of their own month (issued before this rule, or in
+ * a year locked then).
  */
 export function buildBill({
   statement,
@@ -165,6 +181,7 @@ export function buildBill({
   demands,
   interest,
   contactNumber,
+  sameMonth,
   now = Date.now(),
 }: {
   statement: MemberStatement;
@@ -174,6 +191,7 @@ export function buildBill({
   demands: DemandHead[];
   interest: InterestSettings;
   contactNumber?: string;
+  sameMonth?: (row: StatementRow) => boolean;
   now?: number;
 }): Bill {
   const end = nextMonth(billDate);
@@ -190,9 +208,18 @@ export function buildBill({
   const interestLines: BillLine[] = [];
   const charges: BillLine[] = [];
   let dueDate = Number.POSITIVE_INFINITY;
+  let ownDueDate = Number.POSITIVE_INFINITY;
 
   statement.rows.forEach((row) => {
     if (row.date === null) return;
+    if (isRaisedDuringMonth(row, frequencies) && !sameMonth?.(row)) {
+      if (row.date > previousMonth && row.date < billDate) {
+        const payBy = billDueDate(row.date, interest.graceDays, "one-time");
+        charges.push({ particulars: row.particulars, amount: row.debit, raisedOn: row.date, payBy });
+        ownDueDate = Math.min(ownDueDate, payBy);
+      } else if (row.date < billDate) before = round2(before + row.debit);
+      return;
+    }
     const isInterest = row.kind === "demand" && row.headId === INTEREST_HEAD_ID;
     const beforeBill =
       row.date < billDate || (row.kind === "transfer-in" && row.date <= billDate);
@@ -220,11 +247,14 @@ export function buildBill({
     memberName: member.name,
     location: formatMemberLocation(member),
     contactNumber,
+    serial,
     billNo: `${shortYear(yearLabel)}/${String(month.getMonth() + 1).padStart(2, "0")}/${String(serial).padStart(3, "0")}`,
     billDate,
     dueDate: Number.isFinite(dueDate)
       ? dueDate
-      : billDueDate(billDate, interest.graceDays),
+      : Number.isFinite(ownDueDate) && ownDueDate >= billDate
+        ? ownDueDate
+        : billDueDate(billDate, interest.graceDays),
     previousBalance,
     interestLines,
     interest: interestAmount,
@@ -235,6 +265,10 @@ export function buildBill({
   };
 }
 
+/** A one-time charge that isn't dated the 1st, the day of the bills. */
+const isRaisedDuringMonth = (row: StatementRow, frequencies: Map<string, DemandFrequency>): boolean =>
+  row.kind === "demand" && row.date !== null && frequencies.get(row.headId || "") === "one-time" && new Date(row.date).getDate() !== 1;
+
 /** Bills of a month for everyone who is a member on the bill date or is charged in it. */
 export function buildMonthBills({
   statements,
@@ -244,6 +278,8 @@ export function buildMonthBills({
   demands,
   interest,
   contactOf,
+  issued = {},
+  asLocked = false,
   now = Date.now(),
 }: {
   statements: Map<string, MemberStatement>;
@@ -253,25 +289,41 @@ export function buildMonthBills({
   demands: DemandHead[];
   interest: InterestSettings;
   contactOf?: (memberId: string) => string | undefined;
+  /** The bills issued so far, by month: they keep their numbers. */
+  issued?: Record<string, IssuedBills>;
+  /** A year locked before these rules (keepsOldDues): printed as it was. */
+  asLocked?: boolean;
   now?: number;
 }): Bill[] {
   const bills: Bill[] = [];
+  const frequencies = new Map<string, DemandFrequency>(demands.map((h) => [h.id, h.frequency]));
+  const theirs = asLocked ? undefined : issued[monthKey(billDate)];
+  // Issued before the numbers were kept: they went by the order of the flats.
+  const numbers =
+    theirs?.numbers ||
+    Object.fromEntries(orderedMembers.filter((m) => theirs?.totals?.[m.id] !== undefined).map((m, i) => [m.id, i + 1]));
+  let last = Math.max(0, ...Object.values(numbers));
   orderedMembers.forEach((member) => {
     const statement = statements.get(member.id);
     if (!statement) return;
-    const bill = buildBill({
-      statement,
-      billDate,
-      serial: bills.length + 1,
-      yearLabel,
-      demands,
-      interest,
-      contactNumber: contactOf?.(member.id),
-      now,
-    });
+    const build = (date: number, serial: number, sameMonth?: (row: StatementRow) => boolean) =>
+      buildBill({ statement, billDate: date, serial, yearLabel, demands, interest, contactNumber: contactOf?.(member.id), sameMonth, now });
+    /** It was on the bill of its own month, by what was issued then. */
+    const wasOnItsMonth = (row: StatementRow): boolean => {
+      const month = new Date(row.date as number);
+      const first = new Date(month.getFullYear(), month.getMonth(), 1).getTime();
+      const then = issued[monthKey(first)];
+      const total = then && !then.numbers ? then.totals?.[member.id] : undefined;
+      if (total === undefined) return false;
+      const raised = statement.rows.filter((r) => isRaisedDuringMonth(r, frequencies) && monthKey(r.date as number) === monthKey(first));
+      const without = build(first, 0).totalPayable;
+      return Math.abs(total - without) > 0.004 && Math.abs(total - without - raised.reduce((sum, r) => sum + r.debit, 0)) < 0.005;
+    };
+    const bill = build(billDate, numbers[member.id] || last + 1, asLocked ? () => true : wasOnItsMonth);
     const member0 = isMemberOnDate(member, billDate);
     if (bill.charges.length > 0 || (member0 && Math.abs(bill.totalPayable) > 0.004)) {
       bills.push(bill);
+      if (!numbers[member.id]) last += 1;
     }
   });
   return bills;
@@ -288,12 +340,14 @@ export function billMessage(bill: Bill, society: SocietyProfile, formatMoney: (n
   if (bill.previousBalance > 0) lines.push(`Arrears: ${formatMoney(bill.previousBalance)}`);
   if (bill.previousBalance < 0) lines.push(`Advance: -${formatMoney(-bill.previousBalance)}`);
   if (bill.interest > 0) lines.push(`Interest on arrears: ${formatMoney(bill.interest)}`);
-  bill.charges.forEach((c) => lines.push(`${c.particulars}: ${formatMoney(c.amount)}`));
+  bill.charges.forEach((c) => lines.push(`${c.particulars}${c.raisedOn ? ` (of ${formatDate(c.raisedOn)})` : ""}: ${formatMoney(c.amount)}`));
   lines.push("");
   lines.push(
     bill.totalPayable > 0
       ? `*Total payable: ${formatMoney(bill.totalPayable)}* by ${formatDate(bill.dueDate)}`
-      : `Nothing to pay – advance of ${formatMoney(-bill.totalPayable)} held.`,
+      : bill.totalPayable < 0
+        ? `Nothing to pay – advance of ${formatMoney(-bill.totalPayable)} held.`
+        : "Nothing to pay. Thank you.",
   );
   if (society.upiId) lines.push(`UPI: ${society.upiId}`);
   if (society.bankAccountNumber) {
@@ -309,7 +363,7 @@ export function billMessage(bill: Bill, society: SocietyProfile, formatMoney: (n
 export type AgeBucket = "broughtForward" | "upTo1" | "upTo3" | "upTo6" | "over6";
 
 export const AGE_BUCKETS: Array<{ key: AgeBucket; label: string }> = [
-  { key: "broughtForward", label: "Brought forward" },
+  { key: "broughtForward", label: "From before, date not known" },
   { key: "upTo1", label: "Up to 1 month" },
   { key: "upTo3", label: "1–3 months" },
   { key: "upTo6", label: "3–6 months" },
@@ -321,43 +375,117 @@ export interface DuesAgeing {
   total: number;
   interest: number;
   buckets: Record<AgeBucket, number>;
-  /** Date of the oldest unpaid amount (FY start for brought-forward dues). */
+  /** Date of the oldest unpaid amount (FY start for brought-forward dues of no known date). */
   oldestDate: number | null;
+  /** What it is made of, the oldest last year's first. */
+  lots: AgedLot[];
+  /** The oldest is from before that date, or from last year without a date. */
+  oldestIs?: "before" | "unknown";
+  /** The part that is older than three months. */
+  older: number;
+  /** Owed from last year, it isn't known since when, and it can be less than three months. */
+  undated: number;
+  /** Of bills for several months: the months still to come, which aren't in the total. */
+  later: number;
   overThreeMonths: boolean;
 }
 
+/** A lot with what is known of its date. */
+export type AgedLot = DuesLot & { known?: "date" | "before" | "unknown" };
+
+/** A bill for several months as one for each month: who pays month by month is behind only with the months that have begun. */
+const monthByMonth = (s: MemberStatement): MemberStatement => ({
+  ...s,
+  rows: s.rows.flatMap((row): StatementRow[] =>
+    row.kind === "demand" && row.monthParts
+      ? row.monthParts.map((p, i) => ({ ...row, key: `${row.key}-${i}`, date: p.month, debit: p.amount, monthParts: undefined }))
+      : [row],
+  ),
+});
+
 /**
- * Outstanding dues of one member split by age. Payments clear the oldest
- * amounts first; entries dated after `asOf` are left out.
+ * What this year started with, by the dates last year's books have for it.
+ * What was paid since cleared the oldest of it first. Where last year isn't
+ * in the app, or closed with another amount, the date isn't known.
+ */
+function dateOpening(own: DuesLot[], openingDue: number, last: MemberStatement | undefined, lastStart: number): AgedLot[] {
+  if (!last || Math.abs(last.closingDue - openingDue) > 0.01) return own.map((lot) => ({ ...lot, known: "unknown" }));
+  const prior = unpaidOf(monthByMonth(last)).reverse();
+  const names = new Map(last.charges.map((c) => [c.headId, c.name]));
+  return [true, false].flatMap((interest): AgedLot[] => {
+    let left = round2(own.reduce((sum, lot) => (!!lot.interest === interest ? sum + lot.amount : sum), 0));
+    const lots = prior.flatMap((lot): AgedLot[] => {
+      const amount = !!lot.interest === interest ? Math.min(lot.amount, left) : 0;
+      if (!(amount > 0)) return [];
+      left = round2(left - amount);
+      const name = lot.name || names.get(lot.headId);
+      return [{ ...lot, ...(name ? { name } : {}), amount, before: true, date: lot.date ?? lastStart, known: lot.date === null ? "before" : "date" }];
+    });
+    return left > 0 ? [...lots, { headId: EARLIER_DUES, amount: left, before: true, date: null, known: "unknown", ...(interest ? { interest } : {}) }] : lots;
+  });
+}
+
+/**
+ * What a year locked before the ages followed the charges leaves unpaid, as
+ * it was printed then: everything paid clears the oldest dues first, a
+ * returned cheque is a new bill, and interest brought forward isn't told apart.
+ */
+function lotsAsPrinted(s: MemberStatement, start: number, asOf: number): DuesLot[] {
+  const lots: Array<DuesLot & { on: number; bf: boolean }> = [];
+  let credit = Math.max(-s.openingDue, 0);
+  if (s.openingDue > 0) {
+    (s.openingParts?.length ? s.openingParts : [{ name: "", amount: s.openingDue }]).forEach((p) =>
+      lots.push({ headId: EARLIER_DUES, ...(p.name ? { name: p.name } : {}), amount: p.amount, before: true, date: null, on: start, bf: true }),
+    );
+  }
+  s.rows.forEach((row) => {
+    if (row.date === null || row.date > asOf) return;
+    if (row.debit > 0) {
+      const bf = row.kind === "transfer-in";
+      const interest = row.headId === INTEREST_HEAD_ID;
+      lots.push({ headId: row.headId || (bf ? TAKEN_OVER_DUES : EARLIER_DUES), amount: row.debit, before: false, date: row.date, on: row.date, bf, ...(bf ? { takenOver: true } : {}), ...(interest ? { interest } : {}) });
+    }
+    credit += row.credit;
+  });
+  lots.sort((a, b) => Number(b.bf) - Number(a.bf) || a.on - b.on);
+  return lots.flatMap(({ on: _on, bf: _bf, ...lot }) => {
+    void [_on, _bf];
+    const used = Math.min(lot.amount, credit);
+    credit = round2(credit - used);
+    const amount = round2(lot.amount - used);
+    return amount > 0 ? [{ ...lot, amount }] : [];
+  });
+}
+
+/**
+ * Outstanding dues of one member split by age: what the charges leave unpaid
+ * (unpaidOf, as in the balance sheet); entries dated after `asOf` are left out.
+ *
+ * `lastYear`: the members' accounts of the year before, for the dates of what
+ * was brought forward; `statements`: this year's, for arrears taken over with
+ * a flat. A year locked before these were used stays as it was printed.
  */
 export function ageDues(
   statement: MemberStatement,
   yearLabel: string | undefined,
   asOf: number,
+  { lastYear, statements }: { lastYear?: Map<string, MemberStatement> | null; statements?: Map<string, MemberStatement> } = {},
 ): DuesAgeing | null {
-  const range = getFinancialYearRange(yearLabel);
-  const start = range?.start ?? 0;
-  type Lot = { date: number; amount: number; bf: boolean; interest: boolean };
-  const lots: Lot[] = [];
-  let credit = 0;
-  if (statement.openingDue > 0) {
-    lots.push({ date: start, amount: statement.openingDue, bf: true, interest: false });
-  } else {
-    credit += -statement.openingDue;
-  }
-  statement.rows.forEach((row) => {
-    if (row.date === null || row.date > asOf) return;
-    if (row.debit > 0) {
-      lots.push({
-        date: row.date,
-        amount: row.debit,
-        bf: row.kind === "transfer-in",
-        interest: row.headId === INTEREST_HEAD_ID,
-      });
-    }
-    credit += row.credit;
-  });
-  lots.sort((a, b) => Number(b.bf) - Number(a.bf) || a.date - b.date);
+  const start = getFinancialYearRange(yearLabel)?.start ?? 0;
+  const lastStart = new Date(new Date(start).getFullYear() - 1, 3, 1).getTime();
+  const counts = (row: StatementRow) => row.date !== null && row.date <= asOf;
+  const unpaid = (s: MemberStatement, whenSold: boolean, depth = 0): AgedLot[] => {
+    const seller = depth < 6 ? statements?.get(s.transferredIn?.fromMemberId || "") : undefined;
+    const all: AgedLot[] = unpaidOf(monthByMonth(s), {
+      counts,
+      whenSold,
+      sellerLots: seller && (() => unpaid(seller, true, depth + 1).map((lot) => ({ ...lot, known: lot.known || "date" }))),
+    });
+    const opening = (lot: AgedLot) => lot.date === null && !lot.known;
+    const own = all.filter(opening);
+    return own.length ? [...dateOpening(own, s.openingDue, lastYear?.get(s.member.id), lastStart), ...all.filter((lot) => !opening(lot))] : all;
+  };
+  const lots: AgedLot[] = statement.duesOldestFirst ? lotsAsPrinted(statement, start, asOf) : unpaid(statement, false);
 
   const buckets: Record<AgeBucket, number> = {
     broughtForward: 0,
@@ -367,18 +495,21 @@ export function ageDues(
     over6: 0,
   };
   let total = 0;
-  let interest = 0;
+  let older = 0;
+  let undated = 0;
   let oldest: number | null = null;
+  let oldestIs: DuesAgeing["oldestIs"];
   for (const lot of lots) {
-    const used = Math.min(lot.amount, credit);
-    credit = round2(credit - used);
-    const left = round2(lot.amount - used);
-    if (left <= 0) continue;
-    total += left;
-    if (lot.interest) interest += left;
-    if (oldest === null || lot.date < oldest) oldest = lot.date;
-    const days = (startOfDay(asOf) - startOfDay(lot.date)) / DAY;
-    const key: AgeBucket = lot.bf
+    const date = lot.date ?? start;
+    total += lot.amount;
+    if (oldest === null || date < oldest || (date === oldest && lot.known === "unknown")) {
+      oldest = date;
+      oldestIs = lot.known === "before" || lot.known === "unknown" ? lot.known : undefined;
+    }
+    const days = Math.round((startOfDay(asOf) - startOfDay(date)) / DAY);
+    if (days > 91) older += lot.amount;
+    else if (lot.known === "unknown") undated += lot.amount;
+    const key: AgeBucket = lot.date === null || (lot.takenOver && !lot.known)
       ? "broughtForward"
       : days <= 30
         ? "upTo1"
@@ -387,20 +518,66 @@ export function ageDues(
           : days <= 182
             ? "upTo6"
             : "over6";
-    buckets[key] = round2(buckets[key] + left);
+    buckets[key] = round2(buckets[key] + lot.amount);
   }
   total = round2(total);
   if (total <= 0.004) return null;
+  lots.sort((a, b) => (a.date ?? 0) - (b.date ?? 0));
+  const balance = statement.rows.reduce((sum, row) => (counts(row) ? sum + row.debit - row.credit : sum), statement.openingDue);
   return {
     statement,
     total,
-    interest: round2(interest),
+    lots,
+    older: round2(older),
+    undated: round2(undated),
+    later: Math.max(round2(balance - total), 0),
+    ...(oldestIs ? { oldestIs } : {}),
+    interest: interestIn(lots),
     buckets,
     oldestDate: oldest,
-    overThreeMonths:
-      oldest !== null && (startOfDay(asOf) - startOfDay(oldest)) / DAY > 91,
+    overThreeMonths: older > 0.004,
   };
 }
+
+/** Everyone's dues by age. `lastYear`: see ageDues. */
+export function ageAll(list: MemberStatement[], yearLabel: string | undefined, asOf: number, lastYear?: Map<string, MemberStatement> | null): DuesAgeing[] {
+  const statements = new Map(list.map((s) => [s.member.id, s]));
+  return list.map((s) => ageDues(s, yearLabel, asOf, { lastYear, statements })).filter((a): a is DuesAgeing => !!a);
+}
+
+/**
+ * Of bills for several months, what is for the months still to come: in the
+ * members' accounts, but not pending yet. Also of members who owe nothing
+ * else, so that the pending dues and this come to what the accounts say.
+ */
+export function billedAhead(list: MemberStatement[], ageing: DuesAgeing[], asOf: number): number {
+  const due = list.reduce(
+    (sum, s) => sum + Math.max(s.rows.reduce((balance, row) => (row.date !== null && row.date <= asOf ? balance + row.debit - row.credit : balance), s.openingDue), 0),
+    0,
+  );
+  return Math.max(round2(due - ageing.reduce((sum, a) => sum + a.total, 0)), 0);
+}
+
+/** What a member owes by what it is for, and since when; null: from last year, date not known. */
+export function owedByKind(a: DuesAgeing, demands: DemandHead[]): Array<{ name: string; amount: number; since: number | null }> {
+  const { ofLot, compare } = kindsOfDues(demands);
+  const kinds = new Map<string, { key: string; name: string; amount: number; since: number | null }>();
+  a.lots.forEach((lot) => {
+    const kind = ofLot(lot);
+    const date = lot.known === "unknown" || lot.known === "before" ? null : lot.date;
+    const was = kinds.get(kind.key);
+    kinds.set(kind.key, {
+      ...kind,
+      amount: round2((was?.amount || 0) + lot.amount),
+      since: was ? (was.since === null || date === null ? null : Math.min(was.since, date)) : date,
+    });
+  });
+  return Array.from(kinds.values()).sort(compare);
+}
+
+/** "Unpaid since 01/04/2026" */
+export const unpaidSince = (a: Pick<DuesAgeing, "oldestDate" | "oldestIs">, formatDate: (n: number) => string): string =>
+  a.oldestDate === null ? "" : a.oldestIs === "unknown" ? "From last year, date not known" : `Unpaid since ${a.oldestIs === "before" ? "before " : ""}${formatDate(a.oldestDate)}`;
 
 export interface HeadDues {
   /** Demand head, INTEREST_HEAD_ID, EARLIER_DUES, TAKEN_OVER_DUES, or a kind only last year had. */
@@ -427,11 +604,11 @@ export function duesByHead(statements: Iterable<MemberStatement>, demands: Deman
     .sort((a, b) => compare({ key: a.headId, name: a.name }, { key: b.headId, name: b.name }));
 }
 
-/** "As on" date for a year: today, or the year's last day for a past year. */
+/** "As on" date for a year: today, the last day of a past year, or the first of one that hasn't begun. */
 export function yearAsOf(yearLabel?: string, now = Date.now()): number {
   const range = getFinancialYearRange(yearLabel);
   if (!range) return now;
-  return Math.min(now, range.end - 1);
+  return Math.max(range.start, Math.min(now, range.end - 1));
 }
 
 export function reminderMessage(
@@ -449,6 +626,7 @@ export function reminderMessage(
     `This is a gentle reminder from ${society.name || "the society"} that ${formatMoney(a.total)} is outstanding${
       location ? ` for flat ${location}` : ""
     } as on ${formatDate(asOf)}${a.interest > 0 ? ` (including interest of ${formatMoney(a.interest)})` : ""}.`,
+    ...(a.older > 0.004 && a.older < a.total - 0.004 ? [`Of it ${formatMoney(a.older)} is older than 3 months.`] : []),
     "Kindly pay at the earliest.",
   ];
   if (society.upiId) lines.push(`UPI: ${society.upiId}`);
@@ -534,21 +712,24 @@ export function lowestCashBalance(
   entries: Entry[],
   openingCash: number,
 ): { balance: number; date: number | null } {
-  let cash = Number(openingCash) || 0;
-  let lowest = { balance: cash, date: null as number | null };
+  let lowest = { balance: Number(openingCash) || 0, date: null as number | null };
+  balancesByDay(entries.filter((t) => !isBankMethod(t.paymentMethod)), openingCash).forEach(({ day, balance }) => {
+    if (balance < lowest.balance) lowest = { balance, date: day };
+  });
+  return lowest;
+}
+
+/** What cash or one bank account held at the end of every day that had an entry. */
+export function balancesByDay(entries: Array<CashEntry & { date: number }>, opening: number): Array<{ day: number; balance: number }> {
   const byDay = new Map<number, number>();
   entries.forEach((t) => {
-    if (isBankMethod(t.paymentMethod)) return;
     const day = startOfDay(t.date);
     byDay.set(day, (byDay.get(day) || 0) + cashEffect(t));
   });
-  Array.from(byDay.keys())
+  let balance = Number(opening) || 0;
+  return Array.from(byDay.keys())
     .sort((a, b) => a - b)
-    .forEach((day) => {
-      cash = round2(cash + (byDay.get(day) || 0));
-      if (cash < lowest.balance) lowest = { balance: cash, date: day };
-    });
-  return lowest;
+    .map((day) => ({ day, balance: (balance = round2(balance + (byDay.get(day) || 0))) }));
 }
 
 // ---------------------------------------------------------------------------
@@ -625,13 +806,15 @@ export function buildDuesControl({
     else closingAdvance += -balance;
   });
 
-  const counted = countedIncomeHeads(demands);
-  const inLedgers = entriesInLedgers(statements);
+  const counted = countedIncomeHeads(demands, statements.some((s) => s.duesOldestFirst));
+  const inLedgers = amountsInLedgers(statements);
   const unallocated: DuesTransaction[] = [];
   let cashbookReceipts = 0;
   transactions.forEach((t) => {
-    if (t.date > asOf || t.type === "debit" || !(isDuesReceipt(t, counted) || inLedgers.has(t.id))) return;
-    cashbookReceipts += Number(t.amount) || 0;
+    if (t.date > asOf || t.type === "debit" || t.transactionType !== "income") return;
+    const dues = duesPartOf(t, counted, inLedgers, members);
+    if (!dues) return;
+    cashbookReceipts += dues;
     if (!members.some((m) => isIncomeFromMember(t, m))) unallocated.push(t);
   });
 
@@ -688,7 +871,13 @@ export function buildDemandRegister(
   statements: MemberStatement[],
   yearLabel: string | undefined,
   now = Date.now(),
-): { heads: Array<{ id: string; name: string }>; rows: DemandRegisterRow[]; opening: number } {
+): {
+  heads: Array<{ id: string; name: string }>;
+  rows: DemandRegisterRow[];
+  opening: number;
+  /** Charged and received up to today, as in the dues control account; the rows have the whole year. */
+  soFar: Pick<DemandRegisterRow, "byHead" | "interest" | "total" | "received">;
+} {
   const months = yearMonths(yearLabel);
   const heads: Array<{ id: string; name: string }> = [];
   const rows: DemandRegisterRow[] = months.map((month) => ({
@@ -700,6 +889,7 @@ export function buildDemandRegister(
     closing: 0,
     upcoming: month > now,
   }));
+  const soFar = { byHead: {} as Record<string, number>, interest: 0, total: 0, received: 0 };
   const rowOf = (date: number | null) => {
     if (date === null) return undefined;
     for (let k = months.length - 1; k >= 0; k--) if (date >= months[k]) return rows[k];
@@ -709,6 +899,7 @@ export function buildDemandRegister(
     s.rows.forEach((row) => {
       const target = rowOf(row.date);
       if (!target) return;
+      const counts = (row.date as number) <= now;
       if (row.kind === "demand") {
         if (row.headId === INTEREST_HEAD_ID) target.interest += row.debit;
         else {
@@ -718,12 +909,14 @@ export function buildDemandRegister(
             heads.push({ id, name: charge?.name || "Other" });
           }
           target.byHead[id] = round2((target.byHead[id] || 0) + row.debit);
+          if (counts) soFar.byHead[id] = round2((soFar.byHead[id] || 0) + row.debit);
         }
         target.total = round2(target.total + row.debit);
-      } else if (row.kind === "payment") {
-        target.received = round2(target.received + row.credit);
-      } else if (row.kind === "reversal") {
-        target.received = round2(target.received - row.debit);
+        if (counts) soFar.total = round2(soFar.total + row.debit);
+      } else if (row.kind === "payment" || row.kind === "reversal") {
+        const received = row.kind === "payment" ? row.credit : -row.debit;
+        target.received = round2(target.received + received);
+        if (counts) soFar.received = round2(soFar.received + received);
       } else {
         // Refunds, flat transfers and dues written off move the balance too.
         target.other = round2((target.other || 0) + row.debit - row.credit);
@@ -737,30 +930,175 @@ export function buildDemandRegister(
     running = round2(running + r.total - r.received + (r.other || 0));
     r.closing = running;
   });
-  return { heads, rows, opening };
+  soFar.interest = round2(soFar.total - Object.values(soFar.byHead).reduce((sum, n) => sum + n, 0));
+  return { heads, rows, opening, soFar };
 }
 
 // ---------------------------------------------------------------------------
 // Receipt numbers
 // ---------------------------------------------------------------------------
 
-const receiptKey = (value?: string) => (value || "").trim().toLowerCase();
+/** Typed where a paper has no number. */
+const NO_NUMBER = /^(n\.?\s*\/?\s*a\.?|nil|none|no|0+|[-–—.]+)$/i;
+/** A year at the end of a number: "001/2025-26", "001/25-26". */
+const YEAR_AT_END = /^(.*\d)(\s*[/_\s-]\s*(?:(?:19|20)?(\d\d)\s*-\s*(?:19|20)?(\d\d)))$/;
+
+interface TypedNumber {
+  prefix: string;
+  digits: string;
+  /** The year at the end, as typed and as the last two digits it starts with. */
+  suffix: string;
+  year: string;
+}
+
+/** The parts of a receipt or voucher number; null when it doesn't end in a number, or in one too long to count on from: a bank's reference. */
+function readNumber(value: string): TypedNumber | null {
+  const y = value.match(YEAR_AT_END);
+  const dated = !!y && (Number(y[3]) + 1) % 100 === Number(y[4]);
+  const m = (dated ? y[1] : value).match(/^(.*?)(\d+)$/);
+  return m && Number.isSafeInteger(Number(m[2])) ? { prefix: m[1], digits: m[2], suffix: dated ? y[2] : "", year: dated ? y[3] : "" } : null;
+}
+
+/** The same book: capitals and spaces don't matter. */
+const bookKey = (n: TypedNumber) => `${n.prefix.toLowerCase().replace(/\s+/g, "")}|${n.year}`;
+
+/** Equal for the same number however it was typed (12 and 012); "" when there is none. */
+function receiptKey(value?: string): string {
+  const typed = String(value ?? "").trim();
+  if (!typed || NO_NUMBER.test(typed)) return "";
+  const n = readNumber(typed);
+  return n ? `${bookKey(n)}|${n.digits.replace(/^0+(?=\d)/, "")}` : typed.toLowerCase();
+}
+
+type Numbered = Pick<DuesTransaction, "transactionType" | "receiptNumber" | "type">;
+
+/** The parts of a receipt's number, or of a payment's voucher number; null for any other entry, and without a number. */
+function numberOf(t: Numbered, kind: "income" | "expense"): TypedNumber | null {
+  if (t.transactionType !== kind || (kind === "income" && t.type === "debit") || !receiptKey(t.receiptNumber)) return null;
+  return readNumber(String(t.receiptNumber).trim());
+}
+
+/** Numbers that follow each other: one receipt book. */
+export interface NumberSeries {
+  prefix: string;
+  suffix: string;
+  from: number;
+  to: number;
+  /** Digits the numbers were typed with, when they have zeros in front. */
+  width: number;
+}
+
+const numberText = (s: NumberSeries, n: number) => `${s.prefix}${String(n).padStart(s.width, "0")}${s.suffix}`;
+
+/** "R-001 to R-040" */
+export const seriesText = (s: NumberSeries): string => `${numberText(s, s.from)} to ${numberText(s, s.to)}`;
 
 export interface ReceiptCheck {
   duplicates: Array<{ number: string; entries: DuesTransaction[] }>;
   withoutNumber: DuesTransaction[];
-  /** Cancelled receipts (their numbers count as used, not as missing). */
+  /** Cancelled receipts or vouchers (their numbers count as used, not as missing). */
   cancelled: DuesTransaction[];
+  /** The first of the missing numbers, of every series; `gapCount`: all of them. */
   gaps: string[];
   gapCount: number;
-  series: { prefix: string; from: number; to: number } | null;
+  /** The longest series. */
+  series: NumberSeries | null;
+  /** Every series, the longest first. */
+  list: NumberSeries[];
+  /** Numbers far from all others, or that aren't numbers: nothing can be said about what is missing beside them. */
+  odd: DuesTransaction[];
+  /** Given when the next year had gone on with the book already. */
+  late: string[];
+  /** Between this year's numbers, but used in a year beside it. */
+  elsewhere: Array<{ number: string; year: string }>;
+  /** Used in this year and in one beside it. */
+  both: Array<{ number: string; year: string }>;
 }
 
-export function checkReceiptNumbers(transactions: DuesTransaction[]): ReceiptCheck {
-  // Pass every entry of the year, cancelled receipts included: their
+/** A receipt pad has up to 100 numbers: one number alone, further off than that, was mistyped or is no receipt number. */
+const FAR = 100;
+/** Two pads further from each other than this are two series, not one with hundreds missing. */
+const ANOTHER_BOOK = 500;
+/** So many receipts in a row can have been forgotten; more are a pad that was in use. */
+const FEW = 5;
+/** Between the last number of a year and the first of the next so many can be missing; more are pages left free, or not entered yet. */
+const BETWEEN_YEARS = 20;
+
+function runsOf(numbers: number[]): number[][] {
+  const runs: number[][] = [];
+  numbers.forEach((n) => {
+    const run = runs[runs.length - 1];
+    if (run && n - run[run.length - 1] <= FAR) run.push(n);
+    else runs.push([n]);
+  });
+  const long = runs.filter((r) => r.length > 1);
+  if (!long.length) return numbers.length > 1 && numbers[numbers.length - 1] - numbers[0] <= ANOTHER_BOOK ? [numbers] : [];
+  return long.reduce<number[][]>((books, r) => {
+    const book = books[books.length - 1];
+    if (book && r[0] - book[book.length - 1] <= ANOTHER_BOOK) book.push(...r);
+    else books.push([...r]);
+    return books;
+  }, []);
+}
+
+/**
+ * Of this year's numbers in a book, those given when the next year had gone
+ * on with it: a few in a row, close behind a number of that year. A longer
+ * row is another pad of this year's, and one further off was mistyped.
+ */
+function givenLate(own: number[], next: Iterable<number>): number[] {
+  const mine = new Set(own);
+  // Each row starts with a number of the next year; this year's that come after it follow.
+  const rows: number[][] = [];
+  Array.from(new Set([...own, ...next]))
+    .sort((a, b) => a - b)
+    .forEach((n) => {
+      if (mine.has(n)) rows[rows.length - 1]?.push(n);
+      else rows.push([n]);
+    });
+  return rows.flatMap(([before, ...row]) => (row.length <= FEW ? row.filter((n) => n - before <= FAR) : []));
+}
+
+const isContra = (t: DuesTransaction) => ((t.transactionType === "expense" ? t.expenseType : t.incomeType) || "") === CONTRA_HEAD;
+
+/** Receipts that should have a number: not what the bank pays in by itself. */
+export const receiptsWithoutNumber = (check: ReceiptCheck, chart?: ChartConfig): DuesTransaction[] => check.withoutNumber.filter((t) => givesReceipt(t.incomeType || "", chart));
+
+/** Numbers that have to do with another year, year by year. */
+const byYear = (list: Array<{ number: string; year: string }>) =>
+  Array.from(new Set(list.map((x) => x.year)), (year) => ({ year, numbers: list.filter((x) => x.year === year).map((x) => x.number) }));
+
+/** What is wrong with the numbers, in words. */
+export function numbersInWords({ duplicates, gapCount, gaps, odd = [], both = [] }: ReceiptCheck, what: "receipt" | "voucher"): string[] {
+  const some = (n: number) => `${n} ${what} number${n === 1 ? "" : "s"}`;
+  const few = (list: string[], all: number) => `${list.slice(0, 5).join(", ")}${all > 5 ? " …" : ""}`;
+  return [
+    duplicates.length && `${some(duplicates.length)} used twice (${few(duplicates.map((d) => d.number), duplicates.length)})`,
+    ...byYear(both).map(({ year, numbers }) => `${some(numbers.length)} used in FY ${year} too (${few(numbers, numbers.length)})`),
+    gapCount && `${some(gapCount)} missing (${few(gaps, gapCount)})`,
+    odd.length && `${some(odd.length)} far from the others or not a number (${few(odd.map((t) => String(t.receiptNumber).trim()), odd.length)})`,
+  ].filter((text): text is string => !!text);
+}
+
+/** A year beside this one, with every entry of it, cancelled receipts included. */
+export interface YearBeside {
+  year: string;
+  entries: DuesTransaction[];
+}
+
+/**
+ * `kind`: receipts, or the vouchers of payments, a series of their own.
+ * `beside`: the year before and the year after, which can use the same book.
+ */
+export function checkReceiptNumbers(
+  transactions: DuesTransaction[],
+  kind: "income" | "expense" = "income",
+  { before, after }: { before?: YearBeside | null; after?: YearBeside | null } = {},
+): ReceiptCheck {
+  // Pass every entry of the year, the cancelled ones included: their
   // numbers are used, so they are neither missing nor free.
   const receipts = transactions.filter(
-    (t) => t.transactionType === "income" && t.type !== "debit",
+    (t) => t.transactionType === kind && (kind === "expense" || t.type !== "debit"),
   );
   const cancelled = receipts.filter((t) => !!t.cancelled);
   const byNumber = new Map<string, DuesTransaction[]>();
@@ -768,7 +1106,8 @@ export function checkReceiptNumbers(transactions: DuesTransaction[]): ReceiptChe
   receipts.forEach((t) => {
     const key = receiptKey(t.receiptNumber);
     if (!key) {
-      withoutNumber.push(t);
+      // A cancelled entry needs none.
+      if (!t.cancelled && (kind === "income" || !isContra(t))) withoutNumber.push(t);
       return;
     }
     byNumber.set(key, [...(byNumber.get(key) || []), t]);
@@ -777,45 +1116,140 @@ export function checkReceiptNumbers(transactions: DuesTransaction[]): ReceiptChe
     .filter((list) => list.length > 1)
     .map((entries) => ({ number: (entries[0].receiptNumber || "").trim(), entries }));
 
-  // Largest numbered series (same prefix), then the numbers missing in it.
-  const series = new Map<string, { display: string; numbers: Set<number>; width: number }>();
-  byNumber.forEach((list, key) => {
-    const m = key.match(/^(.*?)(\d+)$/);
-    if (!m) return;
-    const s = series.get(m[1]) || {
-      display: (list[0].receiptNumber || "").trim().slice(0, m[1].length),
-      numbers: new Set<number>(),
-      width: 0,
-    };
-    s.numbers.add(Number(m[2]));
-    s.width = Math.max(s.width, m[2].length);
-    series.set(m[1], s);
-  });
-  let main: { prefix: string; display: string; numbers: Set<number>; width: number } | null = null;
-  series.forEach((s, prefix) => {
-    if (!main || s.numbers.size > main.numbers.size) main = { prefix, ...s };
-  });
-  const gaps: string[] = [];
-  let gapCount = 0;
-  let info: ReceiptCheck["series"] = null;
-  const chosen = main as { prefix: string; display: string; numbers: Set<number>; width: number } | null;
-  if (chosen && chosen.numbers.size >= 2) {
-    const nums = Array.from(chosen.numbers);
-    const from = Math.min(...nums);
-    const to = Math.max(...nums);
-    info = { prefix: chosen.display, from, to };
-    if (to - from <= 20000) {
-      const padded = nums.some((n) => String(n).length < chosen.width);
-      for (let n = from; n <= to; n++) {
-        if (chosen.numbers.has(n)) continue;
-        gapCount++;
-        if (gaps.length < 60) {
-          gaps.push(`${chosen.display}${padded ? String(n).padStart(chosen.width, "0") : n}`);
-        }
-      }
+  // What the years beside this one used of the same book isn't missing here.
+  const thereIn = new Map<string, string>();
+  const [lastYear, nextYear] = [new Map<string, Set<number>>(), new Map<string, Set<number>>()];
+  const same = yearsOfSameBooks(transactions, { before, after }, kind);
+  [same.before, same.after].forEach((beside) =>
+    beside?.entries.forEach((t) => {
+      const typed = numberOf(t, kind);
+      if (!typed) return;
+      const [book, n] = [bookKey(typed), Number(typed.digits)];
+      thereIn.set(`${book}|${n}`, beside.year);
+      const used = beside === same.after ? nextYear : lastYear;
+      used.set(book, (used.get(book) || new Set<number>()).add(n));
+    }),
+  );
+  const late: string[] = [];
+  const elsewhere: ReceiptCheck["elsewhere"] = [];
+  const both: ReceiptCheck["both"] = [];
+
+  // The numbers of each book, and what is missing between its first and last.
+  const books = new Map<string, { typed: TypedNumber; width: number; numbers: Map<number, DuesTransaction[]> }>();
+  const odd: DuesTransaction[] = [];
+  byNumber.forEach((entries) => {
+    const typed = readNumber(String(entries[0].receiptNumber).trim());
+    if (!typed) {
+      odd.push(...entries);
+      return;
     }
-  }
-  return { duplicates, withoutNumber, cancelled, gaps, gapCount, series: info };
+    const book = books.get(bookKey(typed)) || { typed, width: 0, numbers: new Map() };
+    book.numbers.set(Number(typed.digits), entries);
+    if (typed.digits.startsWith("0")) book.width = Math.max(book.width, typed.digits.length);
+    books.set(bookKey(typed), book);
+  });
+  const found: Array<{ series: NumberSeries; count: number; missing: number[] }> = [];
+  books.forEach(({ typed, width, numbers }, book) => {
+    const all = Array.from(numbers.keys()).sort((a, b) => a - b);
+    const text = (n: number) => numberText({ prefix: typed.prefix, suffix: typed.suffix, width, from: n, to: n }, n);
+    const behind = new Set(givenLate(all, nextYear.get(book) || []));
+    all.forEach((n) => {
+      const year = thereIn.get(`${book}|${n}`);
+      if (year) both.push({ number: text(n), year });
+      else if (behind.has(n)) late.push(text(n));
+    });
+    // A forgotten receipt, numbered after the next year's: what is missing there is looked for in that year.
+    const sorted = all.filter((n) => !behind.has(n));
+    const runs = runsOf(sorted);
+    const theirs = runsOf(Array.from(lastYear.get(book) || []).sort((a, b) => a - b)).flat();
+    runs.forEach((run) => {
+      const [first, to] = [run[0], run[run.length - 1]];
+      // Forgotten at the turn of the year, in neither: looked for right after the last number of the year before.
+      const last = theirs.filter((n) => n < first).pop();
+      const from = last !== undefined && first - last - 1 <= BETWEEN_YEARS ? last + 1 : first;
+      const missing: number[] = [];
+      for (let n = from; n <= to; n++) {
+        if (numbers.has(n)) continue;
+        const year = thereIn.get(`${book}|${n}`);
+        if (year) elsewhere.push({ number: text(n), year });
+        else missing.push(n);
+      }
+      found.push({ series: { prefix: typed.prefix, suffix: typed.suffix, from, to, width }, count: run.length, missing });
+    });
+    sorted.filter((n) => !runs.some((r) => n >= r[0] && n <= r[r.length - 1])).forEach((n) => odd.push(...(numbers.get(n) || [])));
+  });
+  found.sort((a, b) => b.count - a.count);
+  const gaps = found.flatMap(({ series, missing }) => missing.map((n) => numberText(series, n)));
+  const list = found.map((f) => f.series);
+  return {
+    duplicates,
+    withoutNumber,
+    cancelled,
+    gaps: gaps.slice(0, 60),
+    gapCount: gaps.length,
+    series: list[0] || null,
+    list,
+    // The one number there is so far isn't odd.
+    odd: byNumber.size > 1 ? odd.sort((a, b) => a.date - b.date) : [],
+    late,
+    elsewhere,
+    both,
+  };
+}
+
+/** What the numbers have to do with the years beside this one: what it is, and the numbers. */
+export function numbersBeside({ late, elsewhere, both }: ReceiptCheck): Array<{ what: string; numbers: string; wrong?: boolean }> {
+  return [
+    ...byYear(both).map(({ year, numbers }) => ({ what: `Used in FY ${year} too`, numbers: numbers.join(", "), wrong: true })),
+    ...byYear(elsewhere).map(({ year, numbers }) => ({ what: `Not missing, but used in FY ${year}`, numbers: numbers.join(", ") })),
+    ...(late.length ? [{ what: "Entered late, with a number after the next year's first ones", numbers: late.join(", ") }] : []),
+  ];
+}
+
+export interface NumberedLine<T> {
+  entry: T;
+  number: string;
+  /** Less when a receipt was taken back; nothing for a cancelled one. */
+  amount: number;
+}
+
+/**
+ * Receipts given, or the vouchers of payments, in the order of their
+ * numbers, as counterfoils and vouchers are filed; those without a number
+ * at the end. Money no receipt is given for (bank interest) is in `others`;
+ * money that only moved between cash and bank is in neither.
+ */
+export function numberedList<T extends DuesTransaction>(
+  transactions: T[],
+  kind: "income" | "expense",
+  chart?: ChartConfig,
+): { rows: Array<NumberedLine<T>>; total: number; others: number } {
+  const rows: Array<NumberedLine<T> & { key: string; n: number }> = [];
+  let others = 0;
+  transactions.forEach((t) => {
+    if (t.transactionType !== kind) return;
+    const key = receiptKey(t.receiptNumber);
+    const amount = t.cancelled ? 0 : kind === "income" ? cashEffect(t) : Number(t.amount) || 0;
+    if (!key && isContra(t)) return;
+    if (!key && kind === "income" && !givesReceipt(t.incomeType || "", chart)) {
+      others = round2(others + amount);
+      return;
+    }
+    const typed = key ? readNumber(String(t.receiptNumber).trim()) : null;
+    rows.push({ entry: t, number: key ? String(t.receiptNumber).trim() : "", amount, key: typed ? bookKey(typed) : key, n: typed ? Number(typed.digits) : 0 });
+  });
+  rows.sort(
+    (a, b) =>
+      Number(!a.number) - Number(!b.number) ||
+      a.key.localeCompare(b.key, "en", { numeric: true }) ||
+      a.n - b.n ||
+      a.entry.date - b.entry.date,
+  );
+  return {
+    rows: rows.map(({ entry, number, amount }) => ({ entry, number, amount })),
+    total: round2(rows.reduce((sum, r) => sum + r.amount, 0)),
+    others,
+  };
 }
 
 /**
@@ -825,26 +1259,109 @@ export function checkReceiptNumbers(transactions: DuesTransaction[]): ReceiptChe
  * no number ending in digits, the last one entered and no next.
  */
 export function lastReceiptNumber(
-  transactions: Array<Pick<DuesTransaction, "transactionType" | "receiptNumber"> & { createdAt?: number }>,
+  transactions: Array<Pick<DuesTransaction, "transactionType" | "receiptNumber" | "type"> & { createdAt?: number }>,
   kind: "income" | "expense" = "income",
 ): { last: string; next: string } {
-  let best: { value: string; prefix: string; n: number; width: number } | null = null;
+  let best: { value: string; prefix: string; suffix: string; n: number; width: number } | null = null;
   let latest: { value: string; at: number } | null = null;
   transactions.forEach((t) => {
-    if (t.transactionType !== kind) return;
+    // A returned cheque is taken back under the receipt's own number, perhaps one of last year's.
+    if (t.transactionType !== kind || (kind === "income" && t.type === "debit")) return;
     const value = String(t.receiptNumber ?? "").trim();
-    if (!value) return;
+    if (!value || NO_NUMBER.test(value)) return;
     const at = t.createdAt || 0;
     if (!latest || at >= latest.at) latest = { value, at };
-    const m = value.match(/^(.*?)(\d+)$/);
-    if (!m) return;
-    const n = Number(m[2]);
-    if (!best || n > best.n) best = { value, prefix: m[1], n, width: m[2].length };
+    const typed = readNumber(value);
+    // Twelve digits and more: the reference of a UPI payment or transfer.
+    if (!typed || typed.digits.length >= 12) return;
+    const n = Number(typed.digits);
+    if (!best || n > best.n) best = { value, prefix: typed.prefix, suffix: typed.suffix, n, width: typed.digits.length };
   });
-  const b = best as { value: string; prefix: string; n: number; width: number } | null;
+  const b = best as { value: string; prefix: string; suffix: string; n: number; width: number } | null;
   if (!b) return { last: (latest as { value: string } | null)?.value || "", next: "" };
   const next = String(b.n + 1);
-  return { last: b.value, next: `${b.prefix}${next.length < b.width ? next.padStart(b.width, "0") : next}` };
+  return { last: b.value, next: `${b.prefix}${next.padStart(b.width, "0")}${b.suffix}` };
+}
+
+/**
+ * Whether the year after this one went on with its receipts (or vouchers):
+ * most numbers of this year's book are lower than the first there. A
+ * forgotten entry of this year then takes the number after the last of both;
+ * a year that began again at 1 has numbers of its own.
+ */
+export function numbersWentOn(transactions: Numbered[], after: Numbered[], kind: "income" | "expense" = "income"): boolean {
+  const numbers = (list: Numbered[]) =>
+    list.flatMap((t) => {
+      const typed = numberOf(t, kind);
+      return typed && typed.digits.length < 12 ? [{ book: bookKey(typed), n: Number(typed.digits) }] : [];
+    });
+  const own = numbers(transactions);
+  if (!own.length) return false;
+  const last = own.reduce((a, b) => (b.n > a.n ? b : a));
+  const inBook = (list: typeof own) => list.filter((x) => x.book === last.book).map((x) => x.n);
+  const [ours, theirs] = [inBook(own), inBook(numbers(after))];
+  if (!theirs.length) return false;
+  const first = theirs.reduce((a, b) => Math.min(a, b));
+  if (ours.filter((n) => n < first).length * 2 > ours.length) return true;
+  // Or two pads are in use side by side: it goes on right behind one of this year's numbers, with numbers this year left free.
+  const between = theirs.filter((n) => n <= last.n);
+  return ours.includes(first - 1) && between.filter((n) => ours.includes(n)).length * 10 <= between.length;
+}
+
+/**
+ * The years beside this one, each with only its entries of the books that
+ * went on from one year to the next: the main book can go on while another,
+ * with a prefix of its own, begins again at 1 every year.
+ */
+export function yearsOfSameBooks(
+  transactions: DuesTransaction[],
+  { before, after }: { before?: YearBeside | null; after?: YearBeside | null },
+  kind: "income" | "expense",
+): { before: YearBeside | null; after: YearBeside | null } {
+  const byBook = (entries: DuesTransaction[]) => {
+    const books = new Map<string, DuesTransaction[]>();
+    entries.forEach((t) => {
+      const typed = numberOf(t, kind);
+      if (!typed) return;
+      const book = books.get(bookKey(typed)) || [];
+      book.push(t);
+      books.set(bookKey(typed), book);
+    });
+    return books;
+  };
+  const own = byBook(transactions);
+  const only = ({ year, entries }: YearBeside, wentOn: (ours: DuesTransaction[], theirs: DuesTransaction[]) => boolean): YearBeside => ({
+    year,
+    entries: Array.from(byBook(entries)).flatMap(([book, theirs]) => (wentOn(own.get(book) || [], theirs) ? theirs : [])),
+  });
+  return {
+    before: before ? only(before, (ours, theirs) => numbersWentOn(theirs, ours, kind)) : null,
+    after: after ? only(after, (ours, theirs) => numbersWentOn(ours, theirs, kind)) : null,
+  };
+}
+
+/**
+ * The last number given, and the next one, which the entry forms offer: this
+ * year's, or a later one that a year beside it gave from the same book, with
+ * that `year`. A year without a number goes on from last year's.
+ */
+export function lastNumberGiven(
+  transactions: DuesTransaction[],
+  beside: { before?: YearBeside | null; after?: YearBeside | null },
+  kind: "income" | "expense",
+): { last: string; next: string; year?: string } {
+  const own = lastReceiptNumber(transactions, kind);
+  const same = own.last ? yearsOfSameBooks(transactions, beside, kind) : { before: beside.before, after: null };
+  const others = [same.before, same.after].filter((y): y is YearBeside => !!y);
+  const theirs = others.flatMap((y) => y.entries);
+  // One of theirs far from all others was mistyped there: the next one doesn't go on from it, unless there is no other.
+  const { odd } = checkReceiptNumbers([...transactions, ...theirs], kind);
+  const sure = lastReceiptNumber([...transactions, ...theirs.filter((t) => !odd.includes(t))], kind);
+  const { last, next } = sure.last ? sure : lastReceiptNumber(theirs, kind);
+  if (last === own.last) return own;
+  const year = others.find((y) => y.entries.some((t) => String(t.receiptNumber ?? "").trim() === last))?.year;
+  // Numbers with the year in them begin again in a new year.
+  return { last, next: !own.last && startsAgain(last) ? "" : next, year };
 }
 
 /** Next receipt number after the highest one used in the year ("" if none are numbered). */
@@ -898,42 +1415,48 @@ export interface ComplianceCheck {
 
 /** Highest monthly charge per flat (recurring heads; one-time levies left out). */
 export function monthlyChargeByMember(statements: MemberStatement[]): Array<{ statement: MemberStatement; monthly: number }> {
-  return statements.map((s) => ({
-    statement: s,
-    monthly: round2(
-      s.charges
-        .filter((c) => c.headId !== INTEREST_HEAD_ID && c.frequency !== "one-time")
-        .reduce((sum, c) => sum + annualAmount(c.amount, c.frequency) / 12, 0),
-    ),
-  }));
+  return statements.map((s) => {
+    const recurring = s.charges.filter((c) => c.headId !== INTEREST_HEAD_ID && c.frequency !== "one-time");
+    // The last months of what changed during the year, and the end of it: every sum there was is in one of them.
+    const months = new Set(["9999-12", ...recurring.flatMap((c) => [...(c.earlier || []).map((e) => e.until), ...(c.lastMonth ? [c.lastMonth] : [])])]);
+    const inMonth = (month: string) =>
+      recurring.reduce((sum, c) => (chargedInMonth(c, month) ? sum + annualAmount(amountInMonth(c.amount, c.earlier, month), c.frequency) / 12 : sum), 0);
+    return { statement: s, monthly: round2(Math.max(...Array.from(months, inMonth))) };
+  });
 }
 
 export function buildChecks({
+  yearLabel,
   society,
   interest,
   statements,
   ageing,
   duesControl,
   receiptCheck,
+  chart,
   lowestCash,
   openingMismatch,
   formatMoney,
   formatDate,
 }: {
+  yearLabel?: string;
   society: SocietyProfile;
   interest: InterestSettings;
   statements: MemberStatement[];
   ageing: DuesAgeing[];
   duesControl: DuesControl;
   receiptCheck: ReceiptCheck;
+  /** Where the heads go: no receipt is given for a deposit that ended. */
+  chart?: ChartConfig;
   lowestCash: { balance: number; date: number | null };
-  /** `banks`: each account that differs, when the society has several. */
-  openingMismatch: { bank: number; cash: number; banks?: Array<{ name: string; amount: number }> } | null;
+  /** Cash and the bank accounts that don't start with what last year's books closed with. */
+  openingMismatch: Array<{ name: string; opening: number; closing: number }> | null;
   formatMoney: (n: number) => string;
   formatDate: (n: number) => string;
 }): ComplianceCheck[] {
   const checks: ComplianceCheck[] = [];
   const mh = isMaharashtra(society.state);
+  const cap = interestRateCap(yearLabel);
 
   // Interest on late payment
   if (!isInterestOn(interest)) {
@@ -942,16 +1465,16 @@ export function buildChecks({
       tone: "info",
       title: "Interest on late payment is off",
       detail:
-        "If your general body has fixed a rate, set it under Billing → Demands & interest so it is charged the same way to everyone.",
+        "If your general body has fixed a rate, set it in Bills → Charges & interest so it is charged the same way to everyone.",
       link: { label: "Set interest", path: "/demands#interest" },
     });
-  } else if (mh && interest.rate > INTEREST_RATE_CAP_MAHARASHTRA) {
+  } else if (mh && interest.rate > cap) {
     checks.push({
       id: "interest",
       tone: "warning",
-      title: `Interest rate ${interest.rate}% is above ${INTEREST_RATE_CAP_MAHARASHTRA}%`,
+      title: `Interest rate ${interest.rate}% is above ${cap}%`,
       detail:
-        "The Maharashtra co-operative housing rules of 2026 allow at most 12% simple interest a year on late payment. Please check with your general body and auditor.",
+        "Since 22 June 2026 the Maharashtra rules (rule 106C-12) allow at most 12% simple interest a year on late payment. Please check with your general body and auditor.",
       link: { label: "Change rate", path: "/demands#interest" },
     });
   } else if (!interest.resolution) {
@@ -971,16 +1494,29 @@ export function buildChecks({
     });
   }
 
+  // Without charges there is nothing to test: a green tick would say too much.
+  const charged = statements.some((s) => s.demandTotal > 0);
+  const owing = charged || ageing.length > 0 || statements.some((s) => s.openingDue > 0);
+  if (!charged) {
+    checks.push({
+      id: "charges",
+      tone: "info",
+      title: "No charges are entered for this year",
+      detail: `So ${owing ? "GST was" : "dues and GST were"} not checked. If the members were charged, enter it in Bills → Charges & interest.`,
+      link: { label: "Charges & interest", path: "/demands" },
+    });
+  }
+
   // GST on maintenance (Circular 109/28/2019)
   const monthly = monthlyChargeByMember(statements).filter((m) => m.monthly > GST_MONTHLY_LIMIT);
-  if (monthly.length === 0) {
+  if (charged && monthly.length === 0) {
     checks.push({
       id: "gst",
       tone: "ok",
       title: "GST: every flat pays up to ₹7,500 a month",
       detail: "Maintenance up to ₹7,500 per flat per month is exempt from GST.",
     });
-  } else {
+  } else if (charged) {
     const yearly = statements.reduce((s, x) => s + x.demandTotal - x.interestTotal, 0);
     const over = yearly > GST_TURNOVER_LIMIT;
     checks.push({
@@ -995,16 +1531,26 @@ export function buildChecks({
 
   // Defaulters
   const old = ageing.filter((a) => a.overThreeMonths);
-  checks.push(
+  const undated = ageing.filter((a) => a.undated > 0.004);
+  const seeDues = { label: "See pending dues", path: "/defaulters" };
+  if (owing) checks.push(
     old.length
       ? {
           id: "defaulters",
           tone: "warning",
           title: `${old.length} member${old.length === 1 ? " has" : "s have"} dues older than 3 months`,
-          detail: `Together ${formatMoney(old.reduce((s, a) => s + a.total, 0))}. Send reminders; please verify under your bye-laws whether they count as defaulters.`,
-          link: { label: "See defaulters", path: "/defaulters" },
+          detail: `${formatMoney(old.reduce((s, a) => s + a.older, 0))} is older than 3 months; ${old.length === 1 ? "this member owes" : "these members owe"} ${formatMoney(old.reduce((s, a) => s + a.total, 0))} in all. Send reminders; please check your bye-laws before calling a member a defaulter.`,
+          link: seeDues,
         }
-      : {
+      : undated.length
+        ? {
+            id: "defaulters",
+            tone: "warning",
+            title: `${undated.length} member${undated.length === 1 ? " still owes" : "s still owe"} from last year`,
+            detail: `${formatMoney(undated.reduce((s, a) => s + a.undated, 0))} is from last year. Since when it is owed isn't known here, so it may be older than 3 months. Send reminders.`,
+            link: seeDues,
+          }
+        : {
           id: "defaulters",
           tone: "ok",
           title: "No dues older than 3 months",
@@ -1024,17 +1570,28 @@ export function buildChecks({
   }
 
   // Receipt numbers
-  if (receiptCheck.duplicates.length || receiptCheck.gapCount) {
-    const parts = [
-      receiptCheck.duplicates.length && `${receiptCheck.duplicates.length} receipt number${receiptCheck.duplicates.length === 1 ? " is" : "s are"} used twice`,
-      receiptCheck.gapCount && `${receiptCheck.gapCount} number${receiptCheck.gapCount === 1 ? " is" : "s are"} missing in the series`,
-    ].filter(Boolean);
+  const receipts = numbersInWords(receiptCheck, "receipt");
+  const unnumbered = receiptsWithoutNumber(receiptCheck, chart).length;
+  if (receipts.length || unnumbered) {
     checks.push({
       id: "receipts",
-      tone: "warning",
-      title: "Receipt numbers need a look",
-      detail: `${parts.join(" and ")}. Auditors ask about duplicate and missing receipt numbers (e.g. cancelled receipts).`,
-      link: { label: "See receipts", path: "/statements?tab=receipts" },
+      tone: receipts.length ? "warning" : "info",
+      title: receipts.length ? "Receipt numbers need a look" : `${unnumbered} receipt${unnumbered === 1 ? " has" : "s have"} no number`,
+      detail: [
+        receipts.length && `${receipts.join("; ")}.`,
+        receipts.length && unnumbered && `${unnumbered} receipt${unnumbered === 1 ? " has" : "s have"} no number.`,
+        "The auditor compares every number with the receipt book. For a spoilt receipt, enter it and cancel it.",
+      ]
+        .filter(Boolean)
+        .join(" "),
+      link: { label: "See the numbers", path: "/statements?tab=receipts" },
+    });
+  } else if (receiptCheck.list?.length) {
+    checks.push({
+      id: "receipts",
+      tone: "ok",
+      title: "No receipt number is missing or used twice",
+      detail: `${receiptCheck.list.map(seriesText).join("; ")}.`,
     });
   }
 
@@ -1045,7 +1602,7 @@ export function buildChecks({
       tone: "warning",
       title: "Cash in hand went below zero",
       detail: `Cash was ${formatMoney(lowestCash.balance)} on ${formatDate(lowestCash.date)}. Usually a receipt or a bank withdrawal (contra) is missing or dated wrongly.`,
-      link: { label: "Open cashbook", path: "/cashbook" },
+      link: { label: "Cash book", path: "/cashbook" },
     });
   }
 
@@ -1055,13 +1612,10 @@ export function buildChecks({
       id: "opening",
       tone: "warning",
       title: "Opening balances differ from last year's closing",
-      detail: openingMismatch.banks
-        ? `Differences: ${[...openingMismatch.banks, { name: "Cash", amount: openingMismatch.cash }]
-            .filter((d) => d.amount)
-            .map((d) => `${d.name} ${formatMoney(d.amount)}`)
-            .join(", ")}.`
-        : `Bank differs by ${formatMoney(openingMismatch.bank)}, cash by ${formatMoney(openingMismatch.cash)}.`,
-      link: { label: "Open cashbook", path: "/cashbook" },
+      detail: `${openingMismatch
+        .map((d) => `${d.name}: this year starts with ${formatMoney(d.opening)}, but last year ended with ${formatMoney(d.closing)}`)
+        .join(". ")}. If last year's books are right, correct this year's opening balance in Cash & bank → Cash book.`,
+      link: { label: "Cash book", path: "/cashbook" },
     });
   }
 
@@ -1078,11 +1632,13 @@ export function buildChecks({
   return checks;
 }
 
-/** Interest settings described in one line, for bills. */
-export function interestTerms(interest: InterestSettings, formatDate: (n: number) => string): string {
+/** Interest settings described in one line, for bills. A bill that can be paid later than the usual days says its own date. */
+export function interestTerms(interest: InterestSettings, formatDate: (n: number) => string, bill?: Pick<Bill, "billDate" | "dueDate">): string {
   if (!isInterestOn(interest)) return "";
   const from = interest.fromDate ? ` from ${formatDate(interest.fromDate)}` : "";
-  return `Simple interest @ ${interest.rate}% p.a.${from} is charged on dues not paid within ${interest.graceDays} days of the bill date${
+  return `Simple interest @ ${interest.rate}% p.a.${from} is charged on dues not paid ${
+    bill && bill.dueDate !== billDueDate(bill.billDate, interest.graceDays) ? `by ${formatDate(bill.dueDate)}` : `within ${interest.graceDays} days of the bill date`
+  }${
     interest.resolution ? ` (${interest.resolution})` : ""
   }. ${INTEREST_HEAD_NAME} is not charged on interest.`;
 }

@@ -10,9 +10,11 @@ import { Alert } from "@/components/ui";
 import { type FixedDeposit, MEMBERS_DUES_GROUP, depositLabel, depositsInBooks, fdsHeldOn } from "@/lib/accounts";
 import { type FixedAsset, proposedRate } from "@/lib/assets";
 import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
+import { TYPED_OPENINGS } from "@/lib/carryForward";
 import { duesChoices } from "@/lib/duesKinds";
 import { formatMoney } from "@/lib/format";
 import {
+  type ListedDues,
   type NewItem,
   type NewItemKind,
   SECTIONS,
@@ -20,14 +22,18 @@ import {
   type SheetSection,
   type SheetSide,
   type Surplus,
+  type SurplusEntry,
   type TypedLine,
   depositsTotal,
+  duesListedAlready,
   newItemProblem,
   rateProblem,
   receiptsProblem,
   sheetTotals,
   sheetUpdates,
+  surplusAmount,
   surplusBalance,
+  surplusTyped,
 } from "@/lib/lastYearSheet";
 import type { NewDeposit } from "@/lib/newDeposit";
 
@@ -60,6 +66,8 @@ const NAME_HINTS: Partial<Record<NewItemKind, string>> = {
   current: "e.g. Insurance claim due",
 };
 
+const NEEDED_FOR = "Which income or expense was it? Needed, so that it isn't counted again this year.";
+
 const amountText = (n: number) => (n ? String(n) : "");
 const savedRow = (l: SheetLine): Row => ({ amount: amountText(l.amount), head: l.head, rate: amountText(l.rate || 0) });
 const groupTitle = "text-sm font-semibold tracking-wide text-slate-900 uppercase";
@@ -82,6 +90,7 @@ export function LastYearSheetDialog({
   fds,
   lastDay,
   duesNames,
+  onlyTyped,
   onMembers,
   onAddBank,
   canAddReceipts,
@@ -97,7 +106,7 @@ export function LastYearSheetDialog({
   /** The Income & Expenditure A/c as saved now. */
   surplus: Surplus;
   /** From the members' own opening balances. */
-  members: { dues: number; advances: number; /** What the dues are for, when the list says so. */ kinds: string };
+  members: { dues: number; advances: number; /** What the dues are for, when the list says so. */ kinds: string; /** The same, by kind. */ listed: ListedDues[] };
   /** Opens the list those come from, on top of this form. */
   onMembers?: () => void;
   /** Opens the form for another bank account, on top of this one. */
@@ -114,6 +123,8 @@ export function LastYearSheetDialog({
   lastDay: number;
   /** Kinds of members' dues to choose from. */
   duesNames: string[];
+  /** There was no older year to bring the figures forward from. */
+  onlyTyped: boolean;
   onClose: () => void;
   onSaved: () => void;
 }) {
@@ -124,12 +135,11 @@ export function LastYearSheetDialog({
   const [rows, setRows] = useState<Record<string, Row>>(() =>
     Object.fromEntries(lines.map((l) => [l.id, savedRow(l)])),
   );
-  const [fund, setFund] = useState(() => {
-    const last = moved.length ? moved.reduce((s, l) => s + (l.side === "assets" ? -l.amount : l.amount), 0) : surplus.last;
+  const [fund, setFund] = useState<Record<keyof Surplus, SurplusEntry>>(() => {
+    const entry = (n: number | null): SurplusEntry => ({ amount: n === null ? "" : String(Math.abs(n)), deficit: (n || 0) < 0 });
     return {
-      last: last === null ? "" : String(last),
-      year: surplus.year === null ? "" : String(Math.abs(surplus.year)),
-      deficit: (surplus.year || 0) < 0,
+      last: entry(moved.length ? moved.reduce((s, l) => s + (l.side === "assets" ? -l.amount : l.amount), 0) : surplus.last),
+      year: entry(surplus.year),
     };
   });
   const [added, setAdded] = useState<Added[]>([]);
@@ -174,17 +184,11 @@ export function LastYearSheetDialog({
     setReceipts(list);
   };
 
-  const changeFund = (value: Partial<typeof fund>) => {
+  const changeFund = (part: keyof Surplus, entry: SurplusEntry) => {
     setTouched(true);
-    setFund((all) => ({ ...all, ...value }));
+    setFund((all) => ({ ...all, [part]: entry }));
   };
-  const typedFund = useMemo<Surplus>(
-    () => ({
-      last: fund.last.trim() === "" ? null : Number(fund.last) || 0,
-      year: fund.year.trim() === "" ? null : Math.abs(Number(fund.year) || 0) * (fund.deficit ? -1 : 1),
-    }),
-    [fund],
-  );
+  const typedFund = useMemo<Surplus>(() => ({ last: surplusAmount(fund.last), year: surplusAmount(fund.year) }), [fund]);
   const balance = surplusBalance(typedFund);
 
   const totals = sheetTotals(
@@ -220,7 +224,7 @@ export function LastYearSheetDialog({
       }),
     );
     const deposits: NewDeposit[] = receipts.map((r) => ({ ...r, amount: Number(r.amount) || 0 }));
-    const problem = newItemProblem(items, lines) || rateProblem(lines, typed, items) || receiptsProblem(deposits, fds, lastDay);
+    const problem = newItemProblem(items, lines, members.listed, typed) || rateProblem(lines, typed, items) || receiptsProblem(deposits, fds, lastDay);
     if (problem) {
       setError(problem);
       return;
@@ -240,6 +244,8 @@ export function LastYearSheetDialog({
       onClose();
       return;
     }
+    // Typed now: no longer simply what last year's books closed with (openingsTyped).
+    if (changed.some((c) => !c.percent)) updates[`financialYears/${yearId}/openingFrom`] = onlyTyped ? TYPED_OPENINGS : null;
     setBusy(true);
     setError("");
     try {
@@ -298,22 +304,25 @@ export function LastYearSheetDialog({
     const income = account === "accruedIncome" || account === "incomeInAdvance";
     const list = (income ? heads.income : heads.expenditure).map((h) => `${income ? "inc" : "exp"}:${h}`);
     return (
-      <select
-        id={id}
-        className="input"
-        aria-label="What it is for"
-        value={value}
-        autoFocus={ownName}
-        onChange={(e) => onChange(e.target.value)}
-      >
-        <option value="">What is it for?</option>
-        {ownName && <option value={OWN_NAME}>Other: write name</option>}
-        {(value && value !== OWN_NAME && !list.includes(value) ? [value, ...list] : list).map((h) => (
-          <option key={h} value={h}>
-            {h.slice(4)}
-          </option>
-        ))}
-      </select>
+      <div>
+        <select
+          id={id}
+          className="input"
+          aria-label="What it is for"
+          value={value}
+          autoFocus={ownName}
+          onChange={(e) => onChange(e.target.value)}
+        >
+          <option value="">What is it for?</option>
+          {ownName && <option value={OWN_NAME}>Other: write name</option>}
+          {(value && value !== OWN_NAME && !list.includes(value) ? [value, ...list] : list).map((h) => (
+            <option key={h} value={h}>
+              {h.slice(4)}
+            </option>
+          ))}
+        </select>
+        {value !== OWN_NAME && <p className="hint">{NEEDED_FOR}</p>}
+      </div>
     );
   };
 
@@ -346,33 +355,43 @@ export function LastYearSheetDialog({
       ),
     );
 
+  const surplusLine = (part: keyof Surplus, name: string) => (
+    <div className="flex flex-wrap items-center justify-end gap-2">
+      <label htmlFor={`sheet-surplus-${part}`} className="w-full min-w-0 text-sm text-slate-700 sm:w-auto sm:flex-1">
+        {name}
+      </label>
+      <select
+        className="input w-32 shrink-0"
+        aria-label={`${name}: surplus or deficit`}
+        value={fund[part].deficit ? "deficit" : "surplus"}
+        onChange={(e) => changeFund(part, { ...fund[part], deficit: e.target.value === "deficit" })}
+      >
+        <option value="surplus">Surplus</option>
+        <option value="deficit">Deficit</option>
+      </select>
+      {amountInput(`sheet-surplus-${part}`, fund[part].amount, (amount) => changeFund(part, surplusTyped(amount, fund[part].deficit)))}
+    </div>
+  );
   /** The Income & Expenditure A/c in its two printed lines. */
   const surplusLines = (
     <div className="space-y-2">
       <p className={`${groupTitle} pt-2`}>Income &amp; Expenditure A/c</p>
-      <div className="flex items-center gap-2">
-        <label htmlFor="sheet-surplus-last" className="min-w-0 flex-1 text-sm text-slate-700">
-          As per last balance sheet
-          <span className="block text-xs text-slate-500">For a deficit, put a minus sign</span>
-        </label>
-        {amountInput("sheet-surplus-last", fund.last, (last) => changeFund({ last }))}
-      </div>
-      <div className="flex items-center gap-2">
-        <select
-          className="input min-w-0 flex-1"
-          aria-label="Current year: surplus or deficit"
-          value={fund.deficit ? "less" : "add"}
-          onChange={(e) => changeFund({ deficit: e.target.value === "less" })}
-        >
-          <option value="add">Add: Current year</option>
-          <option value="less">Less: Current year</option>
-        </select>
-        {amountInput("sheet-surplus-year", fund.year, (year) => changeFund({ year }), "Current year: amount")}
-      </div>
+      <p className="text-xs text-slate-500">
+        Choose Surplus or Deficit on each line; the amount needs no sign. “Current year” is the result of {label}, added to the
+        balance or taken off it.
+      </p>
+      {surplusLine("last", "As per last balance sheet")}
+      {surplusLine("year", "Current year")}
       {totals.surplus >= 0 &&
         fixedLine("Balance", balance === null ? "not typed, so worked out as the difference" : "the two lines together", totals.surplus)}
     </div>
   );
+
+  /** Dues typed as one amount that the members' list has already. */
+  const listedNote = (name: string) => {
+    const already = duesListedAlready(name, members.listed);
+    return already && <p className="text-xs font-medium text-amber-800">{already}</p>;
+  };
 
   const lineRow = (line: SheetLine) => {
     const row = rowOf(line);
@@ -391,6 +410,7 @@ export function LastYearSheetDialog({
         </div>
         {line.accrual && !line.named && Number(row.amount) !== 0 &&
           headSelect(`sheet-head-${line.id}`, line.account, row.head, (head) => change(line, { head }))}
+        {line.dues && Number(row.amount) > line.amount && listedNote(line.label)}
       </div>
     );
   };
@@ -434,6 +454,7 @@ export function LastYearSheetDialog({
               autoFocus
               onChange={(name) => changeAdded(i, { name })}
             />
+            {listedNote(a.name)}
           </div>
           {takeOut}
           {amountInput(`sheet-added-amount-${i}`, a.amount, (amount) => changeAdded(i, { amount }), "Amount")}
@@ -445,7 +466,7 @@ export function LastYearSheetDialog({
         <div key={i} className="space-y-2 rounded-lg border border-slate-200 p-2">
           <AssetNameInput
             value={a.name}
-            taken={[...lines.map((l) => l.label), ...added.map((o) => o.name)]}
+            taken={[...lines, ...added].filter((l) => l.side === "assets").map((l) => ("label" in l ? l.label : l.name))}
             autoFocus
             onChange={(name) => changeAdded(i, { name, ...(a.ownRate ? {} : { rate: amountText(proposedRate(name, start, assets) || 0) }) })}
           />

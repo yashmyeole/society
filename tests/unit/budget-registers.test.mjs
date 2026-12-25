@@ -94,3 +94,22 @@ test("budget and statutory registers", () => {
   const stranger = { id: "Z", name: "Z", register: { shareFrom: 30, shareTo: 31 } };
   eq(r.overlappingShares([loop1, loop2, stranger]).map(([a, x]) => `${a.id}-${x.id}`), ["L1-Z", "L2-Z"], "a loop in bad data ends");
 });
+
+test("budget: last year's typed figures are used, before its books", () => {
+  const typed = { [encodeURIComponent("income:Member Contribution A/C")]: 90000, [encodeURIComponent("expense:Festival exp")]: 7000, [encodeURIComponent("expense:electric bill")]: 40000 };
+  const books = { postings: [{}], income: [], expenditure: [{ key: "exp:Water Bill", account: "exp:Water Bill", amount: 9000 }] };
+  const lines = b.lastYearLines(typed, books);
+  const actual = { income: [], expenditure: [{ key: "exp:Electric Bill", account: "exp:Electric Bill", label: "Electric Bill", amount: 100 }] };
+  const rows = b.budgetRows({ actual, previous: lines });
+  assert.deepStrictEqual(rows.map((x) => [x.name, x.lastYear]), [["Member Contribution A/C", 90000], ["Electric Bill", 40000], ["Festival exp", 7000]]);
+  assert.deepStrictEqual(b.fromLastYear(rows, 0)["exp:Festival exp"], 7000);
+  assert.equal(b.lastYearLines(null, null), null);
+  assert.equal(b.lastYearLines({}, books), books);
+});
+
+test("budget: spending without a budget is told, a typed 0 is a budget", () => {
+  const actual = { income: [], expenditure: [["exp:Building Repair", 120000], ["exp:CCTV", 500]].map(([account, amount]) => ({ key: account, account, label: account.slice(4), amount })) };
+  const rows = b.budgetRows({ actual, budget: { lines: { [b.budgetKey("exp:CCTV")]: 0 } } });
+  assert.deepStrictEqual(rows.map((x) => [x.name, x.budget, b.outsideBudget(x, true)]), [["Building Repair", null, true], ["CCTV", 0, false]]);
+  assert.equal(b.outsideBudget(rows[0], false), false, "no budget made at all");
+});

@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { Icon } from "@/components/Icon";
@@ -8,10 +8,13 @@ import { DocumentHeader, SignatureBlock } from "@/components/DocumentHeader";
 import { Alert, EmptyState, PageHeader, PageLoader } from "@/components/ui";
 import { amountInWords, formatAmount, formatMoney } from "@/lib/format";
 import { formatDate } from "@/lib/dateFormat";
+import { STAMP_ABOVE, hasReference } from "@/lib/entryDetails";
 import { formatMemberLocation, isIncomeFromMember } from "@/lib/memberDues";
 import { SendButtons } from "@/components/SendButtons";
 import { PAYMENT_METHOD_LABELS, paidUpToText, receiptMessage, receiptSubject } from "@/lib/receiptMessage";
-import { useYearData } from "@/lib/useYearData";
+import { type YearTransaction, useYearData } from "@/lib/useYearData";
+import { loadYearTransactions } from "@/lib/access";
+import { returnedLater, yearsWithReturns } from "@/lib/brs";
 import { useAuth } from "@/context/AuthContext";
 import { useYearAccess } from "@/context/SocietyAccess";
 import { saveChanges } from "@/lib/audit";
@@ -27,7 +30,7 @@ export default function ReceiptPage() {
   const back = `/society/${societyId}/year/${yearId}/transactions`;
   const data = useYearData(societyId, yearId);
   const { user } = useAuth();
-  const { canEdit } = useYearAccess();
+  const { canEdit, ownerId } = useYearAccess();
   const [sentNow, setSentNow] = useState<SentMark | null>(null);
 
   // Cancelled receipts are shown too, marked as cancelled.
@@ -41,12 +44,30 @@ export default function ReceiptPage() {
     return data.statements.get(member.id)?.rows.find((r) => r.key === t.id);
   }, [member, t, data.statements]);
 
+  // The bank can have returned the cheque after the year was over: that is entered in the later year.
+  const [later, setLater] = useState<YearTransaction[]>([]);
+  const { societyYears, year } = data;
+  useEffect(() => {
+    if (!t || t.paymentMethod !== "cheque" || t.cancelled || t.bounced || !ownerId) return;
+    const years = yearsWithReturns([t], societyYears, year?.year);
+    if (!years.length) return;
+    let dropped = false;
+    loadYearTransactions<Omit<YearTransaction, "id">>(years.map((y) => y.id), ownerId)
+      .then((entries) => !dropped && setLater(entries as YearTransaction[]))
+      .catch((error) => console.error("Error reading the cheques returned later:", error));
+    return () => {
+      dropped = true;
+    };
+  }, [t, societyYears, year, ownerId]);
+  const since = t && returnedLater([t], later).get(t.id);
+  const bounced = !!t?.bounced || !!since;
+
   if (data.loading) return <div className="page"><PageLoader /></div>;
 
   if (!t || t.transactionType !== "income" || t.type === "debit") {
     return (
       <div className="page">
-        <PageHeader title="Receipt" back={{ href: back, label: "Transactions" }} />
+        <PageHeader title="Receipt" back={{ href: back, label: "Money in & out" }} />
         <div className="card">
           <EmptyState
             icon="receipt"
@@ -58,7 +79,7 @@ export default function ReceiptPage() {
             }
             action={
               <Link href={back} className="btn btn-primary">
-                Back to transactions
+                Back to Money in &amp; out
               </Link>
             }
           />
@@ -87,6 +108,8 @@ export default function ReceiptPage() {
     date: t.date,
     paymentMethod: t.paymentMethod,
     chequeNumber: t.chequeNumber,
+    drawnOn: t.drawnOn,
+    paymentRef: t.paymentRef,
     towards,
     balance,
     paidUpTo,
@@ -125,11 +148,15 @@ export default function ReceiptPage() {
       <div className="no-print">
         <PageHeader
           title={`Receipt ${t.receiptNumber || ""}`.trim()}
-          description="Print it, save it as PDF from the print window, or send it by WhatsApp, SMS or e-mail."
-          back={{ href: back, label: "Transactions" }}
+          description={
+            t.cancelled || bounced
+              ? "Print it, or save it as PDF from the print window."
+              : "Print it, save it as PDF from the print window, or send it by WhatsApp, SMS or e-mail."
+          }
+          back={{ href: back, label: "Money in & out" }}
           actions={
             <>
-              {!t.cancelled && !t.bounced && (
+              {!t.cancelled && !bounced && (
                 <SendButtons
                   className="btn btn-secondary"
                   text={message}
@@ -154,12 +181,14 @@ export default function ReceiptPage() {
           </div>
         )}
       </div>
-      {(t.cancelled || t.bounced) && (
+      {(t.cancelled || bounced) && (
         <div className="mx-auto mb-4 max-w-3xl">
           <Alert tone="danger" title={t.cancelled ? "This receipt is cancelled" : "Cheque returned unpaid"}>
             {t.cancelled
               ? `Cancelled on ${formatDate(t.cancelled.at)}${t.cancelled.reason ? ` – ${t.cancelled.reason}` : ""}. It doesn't count anywhere; keep it only for the record.`
-              : `The bank returned this cheque on ${formatDate(t.bounced?.on || t.date)}. The amount is due again from the member.`}
+              : `The bank returned this cheque on ${formatDate(since?.on || t.bounced?.on || t.date)}${since ? ` (entered in FY ${since.label})` : ""}. ${
+                  statementRow ? "The amount is due again from the member." : "The money counts as not received."
+                }`}
           </Alert>
         </div>
       )}
@@ -167,7 +196,7 @@ export default function ReceiptPage() {
       <article className="card print-sheet mx-auto max-w-3xl p-5 sm:p-8">
         <DocumentHeader
           society={society}
-          title={t.cancelled ? "Receipt – CANCELLED" : t.bounced ? "Receipt – CHEQUE RETURNED" : "Receipt"}
+          title={t.cancelled ? "Receipt – CANCELLED" : bounced ? "Receipt – CHEQUE RETURNED" : "Receipt"}
           subtitle={isCheque ? "Subject to realisation" : undefined}
         />
 
@@ -196,7 +225,9 @@ export default function ReceiptPage() {
               {" "}
               no. <span className="font-semibold">{t.chequeNumber}</span>
             </>
-          )}{" "}
+          )}
+          {isCheque && t.drawnOn && <>, {t.drawnOn},</>}
+          {hasReference(t.paymentMethod) && t.paymentRef && <> (reference no. {t.paymentRef})</>}{" "}
           towards <span className="font-semibold">{towards}</span>.
         </p>
 
@@ -225,6 +256,9 @@ export default function ReceiptPage() {
           )}
         </div>
 
+        {amount > STAMP_ABOVE && (
+          <p className="mt-6 flex h-14 w-20 items-center justify-center border border-dashed border-slate-500 text-center text-[11px] leading-tight text-slate-500">₹1 revenue stamp</p>
+        )}
         <SignatureBlock society={society} />
         {isCheque && (
           <p className="mt-4 text-xs text-slate-500">

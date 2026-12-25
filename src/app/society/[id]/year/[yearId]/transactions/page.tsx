@@ -1,15 +1,17 @@
 "use client";
 
-import { useState, useEffect, useMemo, useRef } from "react";
+import { useState, useCallback, useEffect, useMemo, useRef } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { ref, get } from "firebase/database";
 import { db } from "@/lib/firebase";
+import { membersOfYear } from "@/lib/lockedMembers";
 import { useAuth } from "@/context/AuthContext";
 import { useYearAccess } from "@/context/SocietyAccess";
 import { loadSocietyRecords, loadYearTransactions } from "@/lib/access";
 import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
-import { activeEntries, describeEntry } from "@/lib/entries";
+import { type StoredEntry, activeEntries, describeEntry, enteredBefore, isNumberedReceipt, isNumberedVoucher, linkedSide, moneyInAndOut, onSameCheque, otherSideOf, paidFor, returnedTogether } from "@/lib/entries";
+import { type TypedDetails, NO_DETAILS, cashPaymentHint, detailsOf, drawnOnToSave, entryProblem, expenseDetails, hasPayer, hasReference, referenceToSave, tdsProblem } from "@/lib/entryDetails";
 import {
   type AccountsResult,
   type ChartConfig,
@@ -18,20 +20,26 @@ import {
   type OpeningBalanceItem,
   FD_HEADS,
   chartOfYear,
+  fdsHeldOn,
   fixedDeposits,
   unpaidOfLastYear,
 } from "@/lib/accounts";
+import { returnedLater, yearsWithReturns } from "@/lib/brs";
 import { type BankAccount, MAIN_BANK, bankAccounts, bankAccountsOf, bankIdOf } from "@/lib/banks";
 import { isBankMethod } from "@/lib/cash";
 import { accountsOfRecords, ownExpenseNames, unpaidElsewhere } from "@/lib/expenseNames";
-import { type LastYearFigures, lastYearExpenditure } from "@/lib/finalStatements";
-import { findPreviousYear, getFinancialYearRange } from "@/lib/memberDues";
+import { type LastYearFigures, lastYearExpenditure, lastYearIncome } from "@/lib/finalStatements";
+import { type EntryKind, type HeadPlace, OF_THE_YEAR, givesReceipt, newHeadRecords, ownIncomeNames, sameHead, usualHead } from "@/lib/ownHeads";
+import { ADVANCE_REFUND_EXPENSE_TYPE, type MemberDuesRecord, findPreviousYear, getFinancialYearRange, normaliseDemands } from "@/lib/memberDues";
+import { duesName, headsOfOpeningDues } from "@/lib/duesKinds";
 import { Modal } from "@/components/Modal";
 import { DatePicker } from "@/components/DatePicker";
+import { SavedNote } from "@/components/SavedNote";
 import { BLANK_DEPOSIT, DepositFields } from "@/components/DepositFields";
 import { FdRenewalForm } from "@/components/FdRenewalForm";
+import { HeadField } from "@/components/HeadField";
 import { SearchableSelect } from "@/components/SearchableSelect";
-import { TdsFields, type TdsValue } from "@/components/TdsFields";
+import { TdsFields, type TdsValue, paidFromBill } from "@/components/TdsFields";
 import { type Vendor, adviseTdsSeries, tdsRule, PAN_PATTERN } from "@/lib/tds";
 import { Icon } from "@/components/Icon";
 import {
@@ -48,16 +56,19 @@ import { formatMoney } from "@/lib/format";
 import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
 import {
   FD_INTEREST_HEAD,
+  FD_INTEREST_OLD_HEAD,
   FD_RENEWAL_HEAD,
   PREVIOUS_DUES_HEAD,
   expenseTypeOptions,
   incomeTypeOptions,
 } from "@/lib/transactionHeads";
+import { changedPaths } from "@/lib/updatePaths";
 import { duesInOneAmount } from "@/lib/membersContribution";
+import { countedInterest, depositName, depositsOfYear } from "@/lib/fdInterest";
 import { type NewDeposit, newDepositProblem, newDepositRecord } from "@/lib/newDeposit";
 import { previousDuesHint } from "@/lib/previousDues";
 import { accountsOfYear, statementsOfYear } from "@/lib/yearBooks";
-import { isReceiptNumberUsed, isVoucherNumberUsed, lastReceiptNumber, yearMonths } from "@/lib/reports";
+import { type YearBeside, isReceiptNumberUsed, isVoucherNumberUsed, lastNumberGiven, yearMonths, yearsOfSameBooks } from "@/lib/reports";
 import {
   type EntryEdit,
   type EntryRow,
@@ -112,6 +123,13 @@ interface Transaction {
   incomeType?: string;
   expenseType?: string;
   chequeNumber?: string;
+  /** See entryDetails.ts. */
+  paymentRef?: string | null;
+  drawnOn?: string | null;
+  payee?: string | null;
+  billNo?: string | null;
+  billDate?: number | null;
+  bounceGroup?: string | null;
   createdAt: number;
   /** Cancelled receipts keep their number but count for nothing. */
   cancelled?: { at: number; reason?: string; by?: string; byEmail?: string } | null;
@@ -119,14 +137,24 @@ interface Transaction {
   bounced?: { on: number; reversalId: string; chargesId?: string | null } | null;
   /** Set on the reversal that a bounced cheque created. */
   bounceOf?: string | null;
+  /** On the return of an earlier year's cheque: the bank's charges entered with it. */
+  returnChargesId?: string | null;
   vendorId?: string | null;
   /** Last year's dues received: which of them (see previousDues.ts). */
   duesOf?: string | null;
+  /** Interest the bank paid out: of which fixed deposit, when it was said. */
+  interestOfFdId?: string | null;
+  /** Entered when a fixed deposit ended (fdClosing.ts): which. */
+  endedFdId?: string | null;
+  /** Contra: the entry of the other side, when both were saved together. */
+  contraWith?: string | null;
   /** Money put into a fixed deposit: the deposit in the F.D. register that was added with it. */
   fdId?: string | null;
   /** TDS held back from the bill (the amount is what was paid). */
   tdsAmount?: number | null;
   tdsSection?: string | null;
+  /** GST the bill shows separately: no TDS on it. */
+  gstAmount?: number | null;
 }
 
 interface FinancialYear {
@@ -136,6 +164,7 @@ interface FinancialYear {
   openingBalances?: Record<string, OpeningBalanceItem>;
   journals?: Record<string, Omit<Journal, "id">>;
   lastYearFigures?: LastYearFigures | null;
+  memberDues?: Record<string, MemberDuesRecord> | null;
 }
 
 interface Society {
@@ -152,11 +181,6 @@ const paymentMethodOptions = [
   { value: "bank", label: "Bank transfer (NEFT/IMPS/auto-debit)" },
 ];
 
-const typeOptions = [
-  { value: "credit", label: "Credit – money received" },
-  { value: "debit", label: "Debit – reverses a receipt" },
-];
-
 const formatMemberLabel = (member: Member) => formatMemberOptionLabel(member);
 
 type View = "all" | "income" | "expense";
@@ -167,13 +191,52 @@ const viewOptions: Array<{ value: View; label: string }> = [
   { value: "expense", label: "Expenses" },
 ];
 
-const CONTRA_HINT = "Contra = moving money between cash and bank.";
-const CONTRA_HINT_BANKS =
-  "Contra = moving money between cash and bank, or between two bank accounts. Enter it twice: as an expense from where it went out, and as income where it came in.";
+/** Contra: money that only moves. An expense entry writes both sides at once, except for several months. */
+const CONTRA_HINTS = {
+  out: "Money moved between cash and bank, or between two bank accounts. It is neither an expense nor income: below, say where it came from and where it went.",
+  in: "Money moved between cash and bank has two sides. “Contra” in Add expense enters both at once. Here you enter only the side where it came in.",
+  months: "Money moved between cash and bank. For several months only the side where it went out is entered here; enter the other side in Add income, also under “Contra”.",
+};
 
 /** Heads for which the form asks for a member (see handleAddIncome). */
-const headNeedsMember = (incomeType: string) =>
-  ["Member Contribution A/C", "Transfer Fee", "Shares Fee"].includes(incomeType);
+const MEMBER_HEADS = ["Member Contribution A/C", "Transfer Fee", "Shares Fee", "Advance A/C"];
+/** Whether something was typed in a form; what was only chosen from a list is quickly chosen again. */
+const typedIn = (form: Record<string, unknown>, fields: string[]) => fields.some((f) => !!String(form[f] ?? "").trim());
+
+/** Payments without a bill of a supplier. */
+/** Paid to a vendor or a person: TDS may be held back from it. */
+const takesTds = (head: string) => head !== "TDS Paid" && head !== "Contra" && head !== ADVANCE_REFUND_EXPENSE_TYPE;
+const NO_BILL = ["Contra", "TDS Paid", FD_HEADS.placed, ADVANCE_REFUND_EXPENSE_TYPE];
+
+const BLANK_INCOME = {
+  date: "",
+  receiptNumber: "",
+  incomeType: "Member Contribution A/C",
+  memberId: "",
+  /** Who paid, when it isn't a member. */
+  payer: "",
+  type: "credit",
+  paymentMethod: "cash",
+  bankId: "",
+  chequeNumber: "",
+  drawnOn: "",
+  paymentRef: "",
+  amount: "",
+  notes: "",
+};
+/** Nothing chosen beforehand: a box that is overlooked would book the wrong head, or cash for a cheque. */
+const BLANK_EXPENSE = {
+  date: "",
+  receiptNumber: "",
+  expenseType: "",
+  /** Advance Return: the member it is paid back to. */
+  memberId: "",
+  reason: "",
+  amount: "",
+  paymentMethod: "",
+  bankId: "",
+  chequeNumber: "",
+};
 
 const SHORT_METHOD: Record<string, string> = {
   cash: "Cash",
@@ -192,7 +255,10 @@ const isReversal = (t: Transaction) =>
 const entryTitle = (t: Transaction) =>
   t.transactionType === "income"
     ? t.memberName || t.incomeType || "Income"
-    : t.reason || t.expenseType || "Expense";
+    : paidFor(t) || t.expenseType || "Expense";
+
+/** "Voucher 12" for a payment, "Receipt 12" for money received. */
+const numberLabel = (t: Transaction) => `${t.transactionType === "expense" ? "Voucher" : "Receipt"} ${t.receiptNumber}`;
 
 const entryHead = (t: Transaction) =>
   (t.transactionType === "income" ? t.incomeType : t.expenseType) || "";
@@ -222,19 +288,23 @@ function EntryIcon({ income, size = "md" }: { income: boolean; size?: "sm" | "md
   );
 }
 
-/** Under a number box: the year's last number, and a button for the next one. */
+/** Money received by cheque, which the bank can return later, also in the next year. */
+const isChequeReceipt = (t: Transaction) => t.transactionType === "income" && t.type !== "debit" && t.paymentMethod === "cheque";
+
+/** Under a number box: the last number, and a button for the next one. */
 function LastNumberHint({
   info,
   value,
   onUse,
 }: {
-  info: { last: string; next: string };
+  /** `year`: the number is one of that other year. */
+  info: { last: string; next: string; year?: string };
   value: string;
   onUse: (next: string) => void;
 }) {
   return (
     <span>
-      Last no. this year: <span className="font-medium text-slate-700">{info.last}</span>
+      Last no. {info.year ? `in ${info.year}` : "this year"}: <span className="font-medium text-slate-700">{info.last}</span>
       {info.next && value.trim() !== info.next && (
         <>
           {" · "}
@@ -313,24 +383,14 @@ export default function TransactionsPage() {
   );
   const [year, setYear] = useState<FinancialYear | null>(null);
   /** The books of the year before, when its figures weren't typed in. */
-  const [previous, setPrevious] = useState<{ label: string; accounts: AccountsResult } | null>(null);
+  const [previous, setPrevious] = useState<{ label: string; accounts: AccountsResult; years?: Array<Pick<YearData, "year" | "journals" | "openingBalances">> } | null>(null);
   const [members, setMembers] = useState<Member[]>([]);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [loading, setLoading] = useState(true);
   const [isIncomeModalOpen, setIsIncomeModalOpen] = useState(false);
   const [isExpenseModalOpen, setIsExpenseModalOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [incomeForm, setIncomeForm] = useState({
-    date: "",
-    receiptNumber: "",
-    incomeType: "Member Contribution A/C",
-    memberId: "",
-    type: "credit",
-    paymentMethod: "cash",
-    bankId: "",
-    chequeNumber: "",
-    amount: "",
-  });
+  const [incomeForm, setIncomeForm] = useState(BLANK_INCOME);
   // Add income in bulk: several months and/or several members, one entry each.
   const blankBulk = {
     months: false,
@@ -338,6 +398,8 @@ export default function TransactionsPage() {
     to: "",
     members: false,
     memberIds: [] as string[],
+    /** One payment for all the months, on the date above. */
+    oneDate: false,
     sameAmount: true,
     edits: {} as Record<string, EntryEdit>,
   };
@@ -356,21 +418,30 @@ export default function TransactionsPage() {
   };
   const [expenseBulk, setExpenseBulk] = useState(blankExpenseBulk);
   const [confirmingExpense, setConfirmingExpense] = useState(false);
-  const [expenseForm, setExpenseForm] = useState({
-    date: "",
-    receiptNumber: "",
-    expenseType: "Repair & Maintenance",
-    reason: "",
-    amount: "",
-    paymentMethod: "cash",
-    bankId: "",
-    chequeNumber: "",
-  });
+  const [expenseForm, setExpenseForm] = useState(BLANK_EXPENSE);
+  /** Who was paid, the bill and the reference number: of the expense being added, and of the entry being edited. */
+  const [details, setDetails] = useState<TypedDetails>(NO_DETAILS);
+  const [editDetails, setEditDetails] = useState<TypedDetails>(NO_DETAILS);
+  /** Where a new head goes (ownHeads.ts), in each of the forms. */
+  const [incomePlace, setIncomePlace] = useState<HeadPlace>(OF_THE_YEAR);
+  const [expensePlace, setExpensePlace] = useState<HeadPlace>(OF_THE_YEAR);
+  const [editPlace, setEditPlace] = useState<HeadPlace>(OF_THE_YEAR);
+  /** The Edit form as it was opened, to see whether anything was changed. */
+  const [editStart, setEditStart] = useState("");
+  /** A transfer that turns out to be something else: its other side goes too. */
+  const [dropOther, setDropOther] = useState(true);
+  /** What was saved last, and how to go on with one more like it. */
+  const [saved, setSaved] = useState<{ text: string; again?: () => void } | null>(null);
   /** Previous Year Member Dues: which of last year's dues, in the add and in the edit form. */
   const [duesOf, setDuesOf] = useState("");
   const [editDuesOf, setEditDuesOf] = useState("");
+  /** F.D. interest: of which deposit, in the add and in the edit form. */
+  const [interestOf, setInterestOf] = useState("");
+  const [editInterestOf, setEditInterestOf] = useState("");
   /** Fixed Deposit: the receipt. */
   const [deposit, setDeposit] = useState(BLANK_DEPOSIT);
+  /** Contra: where the money went, "cash" or a bank account. */
+  const [movedInto, setMovedInto] = useState("");
   const { user } = useAuth();
   const { ownerId, canEdit, canEditSociety } = useYearAccess();
   /** What was just saved without a line in this list: a renewed deposit. */
@@ -380,7 +451,7 @@ export default function TransactionsPage() {
   const [cancelling, setCancelling] = useState<Transaction | null>(null);
   const [cancelReason, setCancelReason] = useState("");
   const [bouncing, setBouncing] = useState<Transaction | null>(null);
-  const [bounceForm, setBounceForm] = useState({ date: "", charges: "" });
+  const [bounceForm, setBounceForm] = useState({ date: "", charges: "", others: true });
   const [actionError, setActionError] = useState("");
   const [vendors, setVendors] = useState<Vendor[]>([]);
   const blankTds: TdsValue = { vendorId: "", billAmount: "", tdsAmount: "" };
@@ -393,11 +464,14 @@ export default function TransactionsPage() {
   const [monthInitialized, setMonthInitialized] = useState(false);
   // Which entries the list shows (display only)
   const [view, setView] = useState<View>("all");
+  const [search, setSearch] = useState("");
   const deepLinkHandled = useRef(false);
 
   // Edit/Delete Transaction State
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
   const [isDeleteConfirmOpen, setIsDeleteConfirmOpen] = useState(false);
+  /** Undoing a returned cheque: its bank charges go too. */
+  const [deleteCharges, setDeleteCharges] = useState(true);
   const [editingTransaction, setEditingTransaction] =
     useState<Transaction | null>(null);
   const [deletingTransactionId, setDeletingTransactionId] = useState<
@@ -422,6 +496,42 @@ export default function TransactionsPage() {
   useEffect(() => {
     fetchData();
   }, [ownerId, societyId, yearId]);
+
+  // A cheque of a year that is over can have come back in a later one: its return is entered there.
+  const [laterEntries, setLaterEntries] = useState<Transaction[]>([]);
+  const yearOver = !!year && Date.now() >= (getFinancialYearRange(year.year)?.end ?? Infinity);
+  const loadLater = async (): Promise<Transaction[]> => {
+    if (!yearOver || !ownerId) return [];
+    const years = (await loadSocietyRecords<{ year?: string }>("financialYears", societyId, ownerId)).map((y) => ({ ...y, year: y.year || "" }));
+    const later = yearsWithReturns(transactions, years, year?.year);
+    return later.length ? loadYearTransactions<Omit<Transaction, "id">>(later.map((y) => y.id), ownerId) : [];
+  };
+  const returnedElsewhere = useMemo(() => returnedLater(transactions, laterEntries), [transactions, laterEntries]);
+  // Read after the page itself, once.
+  const asksLater = yearOver && transactions.some((t) => t.paymentMethod === "cheque");
+  useEffect(() => {
+    if (!asksLater) return;
+    let dropped = false;
+    loadLater()
+      .then((entries) => !dropped && setLaterEntries(entries))
+      // Asked again before a return or a cancellation is saved.
+      .catch((error) => console.error("Error reading the cheques returned later:", error));
+    return () => {
+      dropped = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [asksLater, ownerId, societyId, yearId]);
+  /** Why these can't be taken back or cancelled here: read anew, as it may have been entered since the page was opened. */
+  const returnedSince = async (list: Transaction[]): Promise<string> => {
+    const later = await loadLater();
+    setLaterEntries(later);
+    const returns = returnedLater(transactions, later);
+    const found = list.find((t) => returns.has(t.id));
+    const back = found && returns.get(found.id);
+    return back
+      ? `The bank returned the cheque of ${numberLabel(found)} on ${formatDate(back.on)}: that is entered in FY ${back.label}, and the amount is taken back there. If it is wrong, delete the return in that year first.`
+      : "";
+  };
 
   // Recompute available months when transactions change
   useEffect(() => {
@@ -453,28 +563,27 @@ export default function TransactionsPage() {
     // … and &head= with what it is for.
     const head = asked.get("head");
     if (add === "expense" && head) setExpenseForm((form) => ({ ...form, expenseType: head }));
-    if (add === "income" && incomeTypeOptions.some((o) => o.value === head)) {
-      setIncomeForm((form) => ({ ...form, incomeType: head as string }));
-    }
+    if (add === "income" && head) setIncomeForm((form) => ({ ...form, incomeType: head }));
     window.history.replaceState(null, "", window.location.pathname);
     if (add === "income") setIsIncomeModalOpen(true);
     else setIsExpenseModalOpen(true);
   }, [loading, canEdit]);
 
-  // Last year's expense names, for "Add expense". Read after the page itself.
+  // Last year's income and expense names, for the forms. Read after the page itself.
   const needsPrevious = !!year && canEdit && !Object.keys(year.lastYearFigures || {}).length;
   useEffect(() => {
     if (!needsPrevious || !ownerId) return;
     let cancelled = false;
     (async () => {
       try {
-        const years = (await loadSocietyRecords<{ year?: string; createdAt?: number }>("financialYears", societyId, ownerId)).map(
+        const years = (await loadSocietyRecords<Partial<YearData>>("financialYears", societyId, ownerId)).map(
           (y) => ({ ...y, year: y.year || "" }),
         );
         const current = years.find((y) => y.id === yearId);
         const before = current && findPreviousYear(years, current);
-        const accounts = before ? accountsOfRecords(await loadYearRecords(societyId, before.id, ownerId)) : null;
-        if (!cancelled) setPrevious(before && accounts ? { label: before.year, accounts } : null);
+        const records = before ? await loadYearRecords(societyId, before.id, ownerId) : null;
+        const accounts = records && accountsOfRecords(records);
+        if (!cancelled) setPrevious(before && accounts ? { label: before.year, accounts, years } : null);
       } catch (error) {
         // The usual heads are there without it.
         console.error("Error reading last year's expense names:", error);
@@ -536,7 +645,7 @@ export default function TransactionsPage() {
 
       // Fetch members
       const memberRecords = await loadSocietyRecords<Partial<Member>>("members", societyId, ownerId);
-      const membersData: Member[] = memberRecords.map((value) => ({
+      const membersData: Member[] = membersOfYear(yearSnapshot.val() as FinancialYear | null, memberRecords).map((value) => ({
         id: value.id,
         name: value.name || "",
         wing: value.wing || "",
@@ -576,14 +685,50 @@ export default function TransactionsPage() {
   /** What the entry keeps: nothing for cash and for the main account. */
   const bankIdToSave = (form: { paymentMethod: string; bankId: string }) =>
     asksBank(form.paymentMethod) && form.bankId !== MAIN_BANK ? form.bankId : null;
-  const contraHint = banks.length > 1 ? CONTRA_HINT_BANKS : CONTRA_HINT;
 
   const yearBanks = bankAccountsOf(chartOfYear(year, society?.accounts), transactions);
   /** Name of an entry's bank account; "" for cash, or when there is only one account. */
   const bankNameOf = (t: { paymentMethod?: string; bankId?: string | null }) =>
     (yearBanks.length > 1 && yearBanks.find((b) => b.id === bankIdOf(t))?.name) || "";
+  /** One side of a transfer: "₹500.00 into cash". */
+  const whereMoved = (t: Transaction) =>
+    `${formatMoney(t.amount)} ${t.transactionType === "income" ? "into" : "out of"} ${t.paymentMethod === "cash" ? "cash" : bankNameOf(t) || "the bank"}`;
   /** The entry in one line, with its bank account. */
   const describe = (t: Partial<Transaction>) => [describeEntry(t), bankNameOf(t)].filter(Boolean).join(" – ");
+  /** Says that it was saved, and shows the month it is in: the list has one month at a time. */
+  const noteSaved = (records: Array<Partial<Transaction>>, again?: () => void, text = "") => {
+    const [first] = records;
+    const total = records.reduce((sum, r) => sum + (Number(r.amount) || 0), 0);
+    setSaved({
+      text: text
+        ? `Saved: ${text}, ${formatDate(first.date as number)}`
+        : records.length === 1
+          ? `Saved: ${describe(first)}, ${formatDate(first.date as number)}`
+          : `Saved: ${records.length} entries, ${formatMoney(total)} in all`,
+      again,
+    });
+    setSearch("");
+    setView((now) => (now === "all" || now === first.transactionType ? now : "all"));
+    setSelectedMonth((now) => (now === "all" || records.some((r) => monthKey(r.date as number) === now) ? now : monthKey(first.date as number)));
+  };
+  /** Asks when an entry looks like one that is in the books already. */
+  const isMeant = (record: Partial<Transaction>) => {
+    if ((record.date as number) > Date.now() && !window.confirm(`${formatDate(record.date as number)} is still to come. Enter money on the day it is received or paid.\n\nOK saves it all the same.`)) {
+      return false;
+    }
+    const twin = enteredBefore(record as Omit<StoredEntry, "id">, transactions);
+    if (twin) {
+      return window.confirm(`This is already entered: ${describe(twin)}, ${formatDate(twin.date)}.\n\nIs it another one of the same amount? OK saves it.`);
+    }
+    const number = (record.receiptNumber || "").trim();
+    const income = record.transactionType === "income";
+    if (!number || (income && record.type === "debit")) return true;
+    const used = usedIn(income ? "income" : "expense", number);
+    if (!used) return true;
+    return window.confirm(
+      `${income ? "Receipt" : "Voucher"} no. ${number} is already used ${used}.\n\nOne ${income ? "receipt" : "voucher"} can cover two heads. If this belongs to it, OK saves it; otherwise press Cancel and correct the number.`,
+    );
+  };
 
   // Last year's unpaid bills and provisions: a payment under their head clears them first.
   const unpaid = useMemo(
@@ -596,6 +741,50 @@ export default function TransactionsPage() {
       }).items,
     [year, society, transactions],
   );
+  /** What members are billed for, and the head it is received under. */
+  const charges = useMemo(() => normaliseDemands(year as unknown as YearData).map((h) => ({ name: h.name, incomeHead: h.incomeHead })), [year]);
+  const ownIncome = useMemo(
+    () =>
+      year
+        ? ownIncomeNames({
+            chart: chartOfYear(year, society?.accounts),
+            lastYear: lastYearIncome({ year, previous }),
+            used: transactions.filter((t) => t.transactionType === "income").map((t) => t.incomeType || ""),
+            charges,
+          })
+        : [],
+    [year, society, previous, transactions, charges],
+  );
+  /** The head F.D. interest had before there were two for it: only where the books have it already. */
+  const oldFdHead = useMemo(
+    () =>
+      transactions.some((t) => t.incomeType === FD_INTEREST_OLD_HEAD) ||
+      (!!year && lastYearIncome({ year, previous }).some((l) => sameHead(l.label, FD_INTEREST_OLD_HEAD))),
+    [transactions, year, previous],
+  );
+  /** Members' money first, then the society's own names, then the other usual heads. */
+  const incomeHeadOptions = [
+    ...incomeTypeOptions.slice(0, 2),
+    ...ownIncome.map((name) => ({ value: name, label: name })),
+    ...incomeTypeOptions.slice(2).filter((o) => o.value !== FD_INTEREST_OLD_HEAD || oldFdHead),
+  ];
+  /** Money under these heads goes to a member's account. */
+  const headNeedsMember = (incomeType: string) =>
+    MEMBER_HEADS.includes(incomeType) || (!usualHead("income", incomeType) && charges.some((c) => c.incomeHead === incomeType));
+  /** Whether last year's dues are paid under the chosen head too, also the first time: without the member the money would count as this year's income. */
+  const openingHeads = useMemo(
+    () => headsOfOpeningDues(Object.values(year?.memberDues || {}), charges, [incomeForm.incomeType, editForm.incomeType]),
+    [year, charges, incomeForm.incomeType, editForm.incomeType],
+  );
+  const lastYearsDuesUnder = (head: string) => {
+    const found = headNeedsMember(head) ? undefined : openingHeads.get(head);
+    return found ? `${found.members === 1 ? "One member" : `${found.members} members`} started the year owing “${duesName(found.name)}”, which ${found.members === 1 ? "is" : "are"} paid under this head too` : "";
+  };
+  /** Asks when no member is chosen under such a head. */
+  const isNotForDues = (head: string) => {
+    const dues = lastYearsDuesUnder(head);
+    return !dues || window.confirm(`No member is chosen, so the money counts as income of this year. ${dues}: if it is for them, press Cancel and choose the member.\n\nOK saves it without a member.`);
+  };
   const ownNames = useMemo(
     () =>
       year
@@ -624,6 +813,23 @@ export default function TransactionsPage() {
       ...expenseTypeOptions,
     ];
   };
+  /** What a head that isn't in the list yet needs saved with its first entry. */
+  const newHead = (kind: EntryKind, name: string, place: HeadPlace) => {
+    const known = kind === "income" ? incomeHeadOptions : expenseHeadOptions(true);
+    if (!name || known.some((o) => sameHead(o.value, name))) return { updates: {}, note: "" };
+    const { updates, note } = newHeadRecords(
+      kind,
+      name,
+      canEditSociety ? place : OF_THE_YEAR,
+      society?.accounts || {},
+      newKey(`societies/${societyId}/accounts/custom`),
+    );
+    return {
+      updates: Object.fromEntries(Object.entries(updates).map(([path, value]) => [`societies/${societyId}/accounts/${path}`, value])),
+      note: note && ` – ${note}`,
+    };
+  };
+  const chartNow = chartOfYear(year, society?.accounts);
   const unpaidUnder = (head: string) => unpaid.reduce((sum, u) => (u.head === head && u.left > 0 ? sum + u.left : sum), 0);
   const unpaidHint = (head: string) => {
     if (unpaidUnder(head) > 0.004) {
@@ -636,7 +842,7 @@ export default function TransactionsPage() {
   };
 
   /** Add income → several members. */
-  const membersOn = bulk.members && incomeForm.type === "credit";
+  const membersOn = bulk.members && incomeForm.type === "credit" && hasPayer(incomeForm.incomeType);
 
   // Last year's dues: what is still to come, and what the money goes against.
   const asksPreviousDues =
@@ -656,11 +862,44 @@ export default function TransactionsPage() {
       items: (lump?.items || []).filter((i) => i.opening > 0),
     };
   }, [asksPreviousDues, year, yearId, members, transactions, legacyOpening, society]);
+  /** Renewing a fixed deposit: what the books have as deposits now, so that no interest counts twice. */
+  const renews = isIncomeModalOpen && incomeForm.incomeType === FD_RENEWAL_HEAD;
+  const inDeposits = useMemo(() => {
+    if (!renews || !year) return undefined;
+    const entries = activeEntries(transactions);
+    const thisYear = { ...(year as unknown as YearData), id: yearId };
+    const accounts = accountsOfYear(thisYear, entries, statementsOfYear(thisYear, members, entries, legacyOpening), chartOfYear(year, society?.accounts), Date.now());
+    return accounts?.balances.get("investments")?.closing ?? 0;
+  }, [renews, year, yearId, members, transactions, legacyOpening, society]);
+  /** … and what of it is each deposit's interest, earlier years' entries included. */
+  const interestCounted = (range: { start: number; end: number }) =>
+    year && inDeposits !== undefined
+      ? countedInterest(fixedDeposits(society?.fds), {
+          date: Math.min(Date.now(), range.end - 1),
+          inBooks: inDeposits,
+          year: year as unknown as YearData,
+          years: previous?.years,
+          chart: chartNow,
+        })
+      : undefined;
   /** Under the income head: what the money does. */
   const incomeHeadHint = () => {
-    if (incomeForm.incomeType === "Contra") return contraHint;
+    if (incomeForm.incomeType === "Contra") return CONTRA_HINTS.in;
     if (incomeForm.incomeType === FD_INTEREST_HEAD) {
       return `Interest the bank paid into the bank account or in cash. If it stayed in the F.D. when that was renewed, choose “${FD_RENEWAL_HEAD}”.`;
+    }
+    if (incomeForm.incomeType === FD_HEADS.closed) {
+      return canEditSociety && fixedDeposits(society?.fds).some((f) => f.status === "active") ? (
+        <>
+          Is the deposit on{" "}
+          <Link className="link" href={`/society/${societyId}/year/${yearId}/funds`}>
+            Funds &amp; FDs
+          </Link>
+          ? Press “Closed” beside it there: the deposit and its interest are then entered together. Here you enter only the money that was put in; its interest goes under “{FD_INTEREST_HEAD}”.
+        </>
+      ) : (
+        `Only the money that was put in. Its interest goes under “${FD_INTEREST_HEAD}”.`
+      );
     }
     if (!earlier) return undefined;
     if (membersOn && earlier.byMember) return "The money clears what each member owed from last year.";
@@ -677,6 +916,10 @@ export default function TransactionsPage() {
     !!earlier && earlier.items.length > 1 && !(memberId && (earlier.statements.get(memberId)?.openingDue || 0) > 0) && !(several && earlier.byMember);
   const incomeAsksDuesOf = incomeForm.incomeType === PREVIOUS_DUES_HEAD && asksDuesOf(membersOn ? "" : incomeForm.memberId, membersOn);
   const editAsksDuesOf = editForm.incomeType === PREVIOUS_DUES_HEAD && asksDuesOf(editForm.memberId);
+  const editingOther = linkedSide(editingTransaction ?? undefined, transactions);
+  const editContraHint = editingOther
+    ? "Money that only moved. A new date or amount is also saved on its other side."
+    : "Money that only moved between cash and bank. Its other side is an entry of its own: change that too.";
   const duesOfField = (value: string, onChange: (account: string) => void) => (
     <Field label="Which dues of last year?" required>
       <SearchableSelect
@@ -692,6 +935,25 @@ export default function TransactionsPage() {
       />
     </Field>
   );
+  /** Interest the bank paid out can name its deposit, for the register of investments. */
+  const range = getFinancialYearRange(year?.year);
+  const depositChoices = range ? depositsOfYear(fixedDeposits(chartNow?.audited?.fds || society?.fds), range) : [];
+  const interestNamesDeposit = (head: string) => depositChoices.length > 0 && [FD_INTEREST_HEAD, FD_INTEREST_OLD_HEAD].includes(head);
+  const interestOfField = (value: string, onChange: (id: string) => void) => (
+    <Field label="Interest of which F.D.? (optional)" hint="The register of investments then shows it beside that F.D.">
+      <SearchableSelect
+        value={value}
+        onChange={onChange}
+        options={[
+          { value: "", label: "Not chosen" },
+          ...depositChoices.map((f) => ({ value: f.id, label: `${depositName(f) || "F.D. without a number"} – ${formatMoney(f.principal)}` })),
+        ]}
+        placeholder="Choose the F.D."
+        searchPlaceholder="Search F.D.s..."
+        emptyText="No F.D. found"
+      />
+    </Field>
+  );
   /** Money put into a fixed deposit: its receipt can be entered with it. */
   const asksDeposit = canEditSociety && expenseForm.expenseType === FD_HEADS.placed && !expenseBulk.months;
   const typedDeposit: NewDeposit | null =
@@ -701,7 +963,7 @@ export default function TransactionsPage() {
 
   /** vendorId / tdsAmount / tdsSection of an expense (none for TDS payments and contra). */
   const tdsRecord = (value: TdsValue, head: string) => {
-    if (head === "TDS Paid" || head === "Contra") return { vendorId: null, tdsAmount: null, tdsSection: null };
+    if (!takesTds(head)) return { vendorId: null, tdsAmount: null, tdsSection: null, gstAmount: null };
     const vendor = vendors.find((v) => v.id === value.vendorId);
     const tds = Math.round((Number(value.tdsAmount) || 0) * 100) / 100;
     const range = getFinancialYearRange(year?.year);
@@ -713,6 +975,7 @@ export default function TransactionsPage() {
       vendorId: vendor ? vendor.id : null,
       tdsAmount: tds > 0 ? tds : null,
       tdsSection: tds > 0 ? rule?.section || null : null,
+      gstAmount: rule && Number(value.gst) > 0 ? Math.round(Number(value.gst) * 100) / 100 : null,
     };
   };
 
@@ -720,11 +983,11 @@ export default function TransactionsPage() {
     const missingFields: string[] = [];
 
     if (!incomeForm.date) missingFields.push("Date");
-    if (!incomeForm.receiptNumber) missingFields.push("Receipt no.");
+    if (needsNumber && !incomeForm.receiptNumber.trim()) missingFields.push("Receipt no.");
     if (!incomeForm.incomeType) missingFields.push("Income head");
     if (incomeAsksDuesOf && !duesOf) missingFields.push("Which dues of last year");
     if (!incomeForm.paymentMethod) missingFields.push("Payment method");
-    if (bankMissing(incomeForm)) missingFields.push("Bank account");
+    if (bankMissing(incomeForm)) missingFields.push(bankFieldLabel({ transactionType: "income", type: incomeForm.type }));
     if (!incomeForm.amount) missingFields.push("Amount");
     if (incomeForm.paymentMethod === "cheque" && !incomeForm.chequeNumber && !membersOn) {
       missingFields.push("Cheque no.");
@@ -738,8 +1001,10 @@ export default function TransactionsPage() {
       );
       return false;
     }
-
-    return true;
+    // In bulk every line has its own amount, checked with the line.
+    const problem = entryProblem({ date: incomeForm.date, amount: bulkOn ? "1" : incomeForm.amount, yearLabel: year?.year });
+    if (problem) alert(problem);
+    return !problem;
   };
 
   const handleAddIncome = async (e: React.FormEvent) => {
@@ -754,6 +1019,7 @@ export default function TransactionsPage() {
         return;
       }
     }
+    if (!membersOn && incomeForm.type === "credit" && hasPayer(incomeForm.incomeType) && !members.some((m) => m.id === incomeForm.memberId) && !isNotForDues(incomeForm.incomeType)) return;
 
     // In bulk: check every entry, then show them all to confirm.
     if (bulkOn) {
@@ -768,6 +1034,15 @@ export default function TransactionsPage() {
       const issue = bulkRows.find((r) => bulkIssues[r.key]);
       if (issue) {
         alert(`${entryLabel(issue)}: ${bulkIssues[issue.key]}`);
+        return;
+      }
+      const ahead = bulkRows.filter((r) => (parseDDMMYYYY(r.date) ?? 0) > Date.now());
+      if (
+        ahead.length &&
+        !window.confirm(
+          `${ahead.length === 1 ? "One entry is" : `${ahead.length} entries are`} dated after today (${ahead[0].date}), when the money hasn't come in yet.\n\nIf it was paid in one go, press Cancel and choose “Received together on the date above”. OK goes on.`,
+        )
+      ) {
         return;
       }
       setConfirmingBulk(true);
@@ -797,8 +1072,8 @@ export default function TransactionsPage() {
         memberName = selectedMember?.name || incomeForm.incomeType;
         memberId = incomeForm.memberId;
       } else {
-        // If member not selected, use income type as name
-        memberName = incomeForm.incomeType;
+        // Not from a member: who paid, else what it is for.
+        memberName = incomePayerName || incomeForm.incomeType;
         memberId = "";
       }
 
@@ -809,18 +1084,23 @@ export default function TransactionsPage() {
         memberId: memberId,
         incomeType: incomeForm.incomeType,
         ...(incomeAsksDuesOf ? { duesOf } : {}),
+        ...(interestOf && interestNamesDeposit(incomeForm.incomeType) ? { interestOfFdId: interestOf } : {}),
         type: incomeForm.type,
         paymentMethod: incomeForm.paymentMethod,
         bankId: bankIdToSave(incomeForm),
         chequeNumber:
           incomeForm.paymentMethod === "cheque" ? incomeForm.chequeNumber : "",
+        paymentRef: referenceToSave(incomeForm.paymentRef, incomeForm.paymentMethod),
+        drawnOn: drawnOnToSave(incomeForm.drawnOn, incomeForm.paymentMethod),
         amount: parseFloat(incomeForm.amount),
+        reason: incomeForm.notes.trim(),
         transactionType: "income",
         societyId,
         yearId,
         userId: ownerId || user.uid,
         createdAt: Date.now(),
       };
+      if (!isMeant(record as Partial<Transaction>)) return;
       // The receipt by e-mail: the treasurer's e-mail app opens with it filled in.
       const payer = members.find((m) => m.id === memberId);
       const mail =
@@ -840,6 +1120,8 @@ export default function TransactionsPage() {
                   date: record.date,
                   paymentMethod: record.paymentMethod,
                   chequeNumber: record.chequeNumber,
+                  paymentRef: record.paymentRef,
+                  drawnOn: record.drawnOn,
                   towards: record.incomeType,
                 }),
               ),
@@ -848,31 +1130,26 @@ export default function TransactionsPage() {
       if (mail) {
         Object.assign(record, { receiptSent: { at: Date.now(), via: "email", byEmail: user.email || null } });
       }
+      const head = newHead("income", incomeForm.incomeType, incomePlace);
       await saveChanges(
-        { [`transactions/${id}`]: record },
+        { [`transactions/${id}`]: record, ...head.updates },
         {
           societyId,
           yearId,
           action: "create",
           entity: "transaction",
           entityId: id,
-          summary: describe(record as Partial<Transaction>),
+          summary: `${describe(record as Partial<Transaction>)}${head.note}`,
           after: record,
         },
       );
 
-      setIncomeForm({
-        date: "",
-        receiptNumber: "",
-        incomeType: "Member Contribution A/C",
-        memberId: "",
-        type: "credit",
-        paymentMethod: "cash",
-        bankId: "",
-        chequeNumber: "",
-        amount: "",
+      closeIncome();
+      noteSaved([record as Partial<Transaction>], () => {
+        const { date, incomeType, paymentMethod, bankId } = incomeForm;
+        setIncomeForm({ ...BLANK_INCOME, date, incomeType, paymentMethod, bankId });
+        setIsIncomeModalOpen(true);
       });
-      setIsIncomeModalOpen(false);
       if (mail) {
         setReceiptMail({ ...mail, receiptNumber: record.receiptNumber });
         // Still within the click on "Add income", so the browser lets it open.
@@ -887,17 +1164,29 @@ export default function TransactionsPage() {
     }
   };
 
+  /** Contra: both sides are saved together. */
+  const movesMoney = expenseForm.expenseType === "Contra" && !expenseBulk.months;
+  const intoOptions =
+    expenseForm.paymentMethod === "cash"
+      ? banks.map((b) => ({ value: b.id, label: b.name }))
+      : [
+          { value: "cash", label: "Cash in hand" },
+          ...banks.filter((b) => b.id !== (bankIdToSave(expenseForm) || (bankMissing(expenseForm) ? "" : MAIN_BANK))).map((b) => ({ value: b.id, label: b.name })),
+        ].slice(0, banks.length > 1 ? undefined : 1);
+  const into = intoOptions.length === 1 ? intoOptions[0].value : intoOptions.some((o) => o.value === movedInto) ? movedInto : "";
+
   const validateExpenseForm = () => {
     const missingFields: string[] = [];
 
     if (!expenseForm.date) missingFields.push("Date");
     if (!expenseForm.expenseType) missingFields.push("Expense head");
     if (!expenseForm.paymentMethod) missingFields.push("Payment method");
-    if (bankMissing(expenseForm)) missingFields.push("Bank account");
+    if (bankMissing(expenseForm)) missingFields.push(bankFieldLabel({ transactionType: "expense", type: "debit" }));
     if (!expenseForm.amount) missingFields.push("Amount");
     if (expenseForm.paymentMethod === "cheque" && !expenseForm.chequeNumber && !expenseBulk.months) {
       missingFields.push("Cheque no.");
     }
+    if (movesMoney && !into) missingFields.push("Where the money went");
 
     if (missingFields.length > 0) {
       alert(
@@ -907,8 +1196,18 @@ export default function TransactionsPage() {
       );
       return false;
     }
-
-    return true;
+    const tdsWrong = expenseBulk.months ? "" : tdsProblem(expenseTds);
+    if (tdsWrong) {
+      alert(tdsWrong);
+      return false;
+    }
+    if (refunding && !refundMember) {
+      alert("Please choose the member the advance is paid back to: it then comes off their account.");
+      return false;
+    }
+    const problem = entryProblem({ date: expenseForm.date, amount: expenseBulk.months ? "1" : expenseForm.amount, yearLabel: year?.year });
+    if (problem) alert(problem);
+    return !problem;
   };
 
   /** Income in bulk, confirmed: one entry per month and member, all saved together. */
@@ -922,15 +1221,21 @@ export default function TransactionsPage() {
         return {
           date: parseDDMMYYYY(r.date) as number,
           receiptNumber: r.receiptNumber.trim(),
-          memberName: member?.name || incomeForm.incomeType,
+          memberName: member?.name || incomePayerName || incomeForm.incomeType,
           memberId: member ? member.id : "",
           incomeType: incomeForm.incomeType,
           ...(incomeAsksDuesOf ? { duesOf } : {}),
+          ...(interestOf && interestNamesDeposit(incomeForm.incomeType) ? { interestOfFdId: interestOf } : {}),
           type: "credit",
           paymentMethod: incomeForm.paymentMethod,
           bankId: bankIdToSave(incomeForm),
           chequeNumber: incomeForm.paymentMethod === "cheque" ? r.chequeNumber.trim() : "",
+          // One payment for several months of one payer; several members each paid their own.
+          paymentRef: membersOn ? null : referenceToSave(incomeForm.paymentRef, incomeForm.paymentMethod),
+          drawnOn: membersOn ? null : drawnOnToSave(incomeForm.drawnOn, incomeForm.paymentMethod),
           amount: rowAmount(r),
+          // All on one day: the notes say which month each is for.
+          reason: [incomeForm.notes.trim(), monthsOn && bulk.oneDate ? monthName(r.month) : ""].filter(Boolean).join(" – "),
           transactionType: "income",
           societyId,
           yearId,
@@ -964,7 +1269,9 @@ export default function TransactionsPage() {
                       date: r.date,
                       paymentMethod: r.paymentMethod,
                       chequeNumber: r.chequeNumber,
-                      towards: `${r.incomeType} – ${monthName(monthKey(r.date))}`,
+                      paymentRef: r.paymentRef,
+                      drawnOn: r.drawnOn,
+                      towards: `${r.incomeType} – ${monthsOn && bulk.oneDate ? r.reason : monthName(monthKey(r.date))}`,
                     }),
                   )
                   .join("\n\n"),
@@ -979,6 +1286,8 @@ export default function TransactionsPage() {
       const updates: Record<string, unknown> = {};
       const ids = records.map(() => newKey("transactions"));
       ids.forEach((id, i) => (updates[`transactions/${id}`] = records[i]));
+      const newOne = newHead("income", incomeForm.incomeType, incomePlace);
+      Object.assign(updates, newOne.updates);
       const firstMonth = monthName(monthKey(first.date));
       const lastMonth = monthName(monthKey(last.date));
       await saveChanges(updates, {
@@ -991,7 +1300,7 @@ export default function TransactionsPage() {
           payers > 1 ? `${payers} members` : first.memberName
         }, ${firstMonth === lastMonth ? firstMonth : `${firstMonth} to ${lastMonth}`}: ${formatMoney(total)}${
           bankNameOf(incomeForm) ? ` – ${bankNameOf(incomeForm)}` : ""
-        }`,
+        }${newOne.note}`,
         after: {
           receipts: records.map((r) => ({
             receiptNumber: r.receiptNumber,
@@ -1001,18 +1310,8 @@ export default function TransactionsPage() {
           })),
         },
       });
-      setIncomeForm({
-        date: "",
-        receiptNumber: "",
-        incomeType: "Member Contribution A/C",
-        memberId: "",
-        type: "credit",
-        paymentMethod: "cash",
-        bankId: "",
-        chequeNumber: "",
-        amount: "",
-      });
       closeIncome();
+      noteSaved(records as Array<Partial<Transaction>>);
       if (mail) {
         setReceiptMail({ ...mail, receiptNumber: numbers });
         window.location.href = mail.href;
@@ -1085,18 +1384,33 @@ export default function TransactionsPage() {
         transactionType: "expense",
         type: "debit",
         memberName: expenseForm.expenseType,
-        memberId: "",
+        memberId: refundMember?.id || "",
         ...tdsRecord(expenseTds, expenseForm.expenseType),
+        ...expenseRecordDetails(details, expenseForm, expenseTds.vendorId),
         ...(fdId ? { fdId } : {}),
         societyId,
         yearId,
         userId: ownerId || user.uid,
         createdAt: Date.now(),
       };
+      if (!isMeant(record as Partial<Transaction>)) return;
+      const head = newHead("expense", expenseForm.expenseType, expensePlace);
+      // Money that only moved: where it came in is entered with it.
+      const otherId = movesMoney ? newKey("transactions") : "";
+      const other = movesMoney
+        ? { ...otherSideOf(record, into), contraWith: id, societyId, yearId, userId: record.userId, createdAt: record.createdAt }
+        : null;
+      const transfer = other
+        ? `Moved ${formatMoney(record.amount)} from ${record.paymentMethod === "cash" ? "cash" : bankNameOf(record as Partial<Transaction>) || "the bank"} to ${
+            into === "cash" ? "cash" : banks.length > 1 ? intoOptions.find((o) => o.value === into)?.label : "the bank"
+          }`
+        : "";
       await saveChanges(
         {
-          [`transactions/${id}`]: record,
+          [`transactions/${id}`]: other ? { ...record, contraWith: otherId } : record,
+          ...(other ? { [`transactions/${otherId}`]: other } : {}),
           ...(typedDeposit ? { [`societies/${societyId}/fds/${fdId}`]: newDepositRecord(typedDeposit) } : {}),
+          ...head.updates,
         },
         {
           societyId,
@@ -1104,24 +1418,19 @@ export default function TransactionsPage() {
           action: "create",
           entity: "transaction",
           entityId: id,
-          summary: `${describe(record as Partial<Transaction>)}${typedDeposit ? ` – F.D. receipt ${deposit.number.trim() || deposit.bank.trim()}` : ""}`,
-          after: record,
+          summary: transfer
+            ? transfer
+            : `${describe(record as Partial<Transaction>)}${typedDeposit ? ` – F.D. receipt ${deposit.number.trim() || deposit.bank.trim()}` : ""}${head.note}`,
+          after: other ? { entries: [record, other] } : record,
         },
       );
 
-      setExpenseForm({
-        date: "",
-        receiptNumber: "",
-        expenseType: "Repair & Maintenance",
-        reason: "",
-        amount: "",
-        paymentMethod: "cash",
-        bankId: "",
-        chequeNumber: "",
-      });
-      setDeposit(BLANK_DEPOSIT);
-      setExpenseTds(blankTds);
-      setIsExpenseModalOpen(false);
+      closeExpense();
+      noteSaved([record as Partial<Transaction>, ...(other ? [other as Partial<Transaction>] : [])], () => {
+        const { date, expenseType, paymentMethod, bankId } = expenseForm;
+        setExpenseForm({ ...BLANK_EXPENSE, date, expenseType, paymentMethod, bankId });
+        setIsExpenseModalOpen(true);
+      }, transfer);
       fetchData();
     } catch (error) {
       console.error("Error adding expense:", error);
@@ -1152,8 +1461,10 @@ export default function TransactionsPage() {
           transactionType: "expense",
           type: "debit",
           memberName: head,
-          memberId: "",
-          ...tdsRecord({ vendorId: expenseTds.vendorId, billAmount: "", tdsAmount: String(line.tds) }, head),
+          memberId: refundMember?.id || "",
+          ...tdsRecord({ vendorId: expenseTds.vendorId, billAmount: "", tdsAmount: String(line.tds), gst: String(expenseGst) }, head),
+          // Each month has a bill of its own.
+          ...expenseRecordDetails({ ...details, billNo: "", billDate: "" }, expenseForm, expenseTds.vendorId),
           societyId,
           yearId,
           userId: ownerId || user.uid,
@@ -1163,6 +1474,8 @@ export default function TransactionsPage() {
       const updates: Record<string, unknown> = {};
       const ids = records.map(() => newKey("transactions"));
       ids.forEach((id, i) => (updates[`transactions/${id}`] = records[i]));
+      const newOne = newHead("expense", head, expensePlace);
+      Object.assign(updates, newOne.updates);
       const total = records.reduce((sum, r) => sum + r.amount, 0);
       const first = monthName(expenseKept[0].month);
       const last = monthName(expenseKept[expenseKept.length - 1].month);
@@ -1172,11 +1485,11 @@ export default function TransactionsPage() {
         action: "create",
         entity: "transaction",
         entityId: ids[0],
-        summary: `Added ${records.length} expenses – ${head}${expenseVendor ? ` to ${expenseVendor.name}` : ""}${
+        summary: `Added ${records.length} expenses – ${head}${expensePayee ? ` to ${expensePayee}` : ""}${
           expenseForm.reason.trim() ? ` (${expenseForm.reason.trim()})` : ""
         }, ${first === last ? first : `${first} to ${last}`}: ${formatMoney(total)}${
           bankNameOf(expenseForm) ? ` – ${bankNameOf(expenseForm)}` : ""
-        }`,
+        }${newOne.note}`,
         after: {
           expenses: records.map((r) => ({
             date: formatDate(r.date),
@@ -1186,18 +1499,8 @@ export default function TransactionsPage() {
           })),
         },
       });
-      setExpenseForm({
-        date: "",
-        receiptNumber: "",
-        expenseType: "Repair & Maintenance",
-        reason: "",
-        amount: "",
-        paymentMethod: "cash",
-        bankId: "",
-        chequeNumber: "",
-      });
-      setExpenseTds(blankTds);
       closeExpense();
+      noteSaved(records as Array<Partial<Transaction>>);
       fetchData();
     } catch (error) {
       console.error("Error adding expenses in bulk:", error);
@@ -1230,29 +1533,60 @@ export default function TransactionsPage() {
     return "";
   };
 
-  // Cancelled receipts stay in the list but count for nothing.
-  const countedEntries = activeEntries(transactions);
-  const incomeTransactions = countedEntries.filter(
-    (t) => t.transactionType === "income",
-  );
-  const expenseTransactions = countedEntries.filter(
-    (t) => t.transactionType === "expense",
-  );
-
-  const totalIncome = incomeTransactions.reduce(
-    (sum, t) => sum + (t.type === "credit" ? t.amount : -t.amount),
-    0,
-  );
-  const totalExpense = expenseTransactions.reduce(
-    (sum, t) => sum + t.amount,
-    0,
-  );
+  const wholeYear = moneyInAndOut(transactions);
 
   const receiptBase = `/society/${societyId}/year/${yearId}/transactions/receipt`;
-  // The year's last receipt (income) and voucher (expense) numbers.
-  const incomeNumbers = useMemo(() => lastReceiptNumber(transactions, "income"), [transactions]);
-  const expenseNumbers = useMemo(() => lastReceiptNumber(transactions, "expense"), [transactions]);
-  const nextReceiptNumber = incomeNumbers.next;
+  const voucherBase = `/society/${societyId}/year/${yearId}/transactions/voucher`;
+  // The years beside this one can use the same receipt book: a new year goes on with last year's, and a forgotten entry of a year that is over comes after the next one's.
+  const [beside, setBeside] = useState<{ before: YearBeside | null; after: YearBeside | null } | null>(null);
+  const asksBeside = !beside && (isIncomeModalOpen || isExpenseModalOpen || !!editingTransaction);
+  useEffect(() => {
+    if (!asksBeside || !ownerId) return;
+    let dropped = false;
+    (async () => {
+      try {
+        const years = (await loadSocietyRecords<{ year?: string; createdAt?: number }>("financialYears", societyId, ownerId)).map(
+          (y) => ({ ...y, year: y.year || "" }),
+        );
+        const current = years.find((y) => y.id === yearId);
+        const withEntries = async (y: { id: string; year: string } | null | undefined): Promise<YearBeside | null> =>
+          y ? { year: y.year, entries: await loadYearTransactions<Omit<Transaction, "id">>([y.id], ownerId) } : null;
+        const [before, after] = await Promise.all([
+          withEntries(current && findPreviousYear(years, current)),
+          withEntries(yearOver ? years.find((y) => findPreviousYear(years, y)?.id === yearId) : null),
+        ]);
+        if (!dropped) setBeside({ before, after });
+      } catch (error) {
+        // Only a help: the number can be typed.
+        console.error("Error reading the receipt numbers of the years beside this one:", error);
+      }
+    })();
+    return () => {
+      dropped = true;
+    };
+  }, [asksBeside, ownerId, societyId, yearId, yearOver]);
+  /** Their entries whose numbers and this year's are of one book. */
+  const sameBook = useMemo(
+    () => ({ income: yearsOfSameBooks(transactions, beside || {}, "income"), expense: yearsOfSameBooks(transactions, beside || {}, "expense") }),
+    [beside, transactions],
+  );
+  /** The last receipt and voucher number given, with its year when that isn't this one. */
+  const [receiptHint, voucherHint] = useMemo(
+    () => [lastNumberGiven(transactions, beside || {}, "income"), lastNumberGiven(transactions, beside || {}, "expense")],
+    [transactions, beside],
+  );
+  const nextReceiptNumber = receiptHint?.next;
+  /** Where a receipt or voucher number is used already, in words; "" when it is free. */
+  const usedIn = useCallback(
+    (kind: "income" | "expense", number: string, exceptId?: string): string => {
+      const isUsed = kind === "income" ? isReceiptNumberUsed : isVoucherNumberUsed;
+      if (isUsed(transactions, number, exceptId)) return "this year";
+      const { before, after } = sameBook[kind];
+      const other = [before, after].find((y) => !!y && isUsed(y.entries, number));
+      return other ? `in FY ${other.year}` : "";
+    },
+    [transactions, sameBook],
+  );
 
   // Several months of income: the year's months, one row each, what's wrong.
   const fyMonths = useMemo(() => yearMonths(year?.year).map(monthKey), [year?.year]);
@@ -1260,6 +1594,12 @@ export default function TransactionsPage() {
   const bulkOn = monthsOn || membersOn;
   // Several members by cheque: each brings their own cheque.
   const bulkCheque = membersOn && incomeForm.paymentMethod === "cheque";
+  /** Who paid, when it isn't a member. */
+  const asksPayer = !membersOn && !incomeForm.memberId && !headNeedsMember(incomeForm.incomeType) && hasPayer(incomeForm.incomeType);
+  const incomePayerName = asksPayer ? incomeForm.payer.trim() : "";
+  const isReceipted = (head: string, place: HeadPlace) => givesReceipt(head, chartNow, canEditSociety ? place : OF_THE_YEAR);
+  /** Interest, a deposit that ended, contra: no receipt is given, unless it is a reversal of one. */
+  const needsNumber = isReceipted(incomeForm.incomeType, incomePlace) || incomeForm.type === "debit";
   const memberById = (id: string) => (id ? members.find((m) => m.id === id) : undefined);
   const pickedIds = useMemo(
     () => members.filter((m) => bulk.memberIds.includes(m.id)).map((m) => m.id),
@@ -1280,13 +1620,14 @@ export default function TransactionsPage() {
       receiptNumber: incomeForm.receiptNumber,
       amount: incomeForm.amount,
       sameAmount: bulk.sameAmount,
+      oneDate: bulk.oneDate && monthsOn,
       chequeNumber: membersOn ? "" : incomeForm.chequeNumber,
       edits: bulk.edits,
     });
   }, [bulkOn, monthsOn, membersOn, bulk, pickedIds, fyMonths, incomeForm.date, incomeForm.receiptNumber, incomeForm.amount, incomeForm.chequeNumber]);
   const bulkIssues = useMemo(
-    () => rowProblems(bulkRows, (n) => isReceiptNumberUsed(transactions, n), { needCheque: bulkCheque }),
-    [bulkRows, transactions, bulkCheque],
+    () => rowProblems(bulkRows, (n) => usedIn("income", n), { needCheque: bulkCheque, needNumber: needsNumber }),
+    [bulkRows, usedIn, bulkCheque, needsNumber],
   );
   const bulkTotal = bulkRows.reduce((sum, r) => sum + (rowAmount(r) > 0 ? rowAmount(r) : 0), 0);
   const entryLabel = (r: EntryRow) =>
@@ -1317,14 +1658,39 @@ export default function TransactionsPage() {
     setBulk(blankBulk);
     setBulkSearch("");
     setDuesOf("");
+    setInterestOf("");
+    setIncomePlace(OF_THE_YEAR);
+    setIncomeForm(BLANK_INCOME);
   };
 
   // Add expense → several months.
   const expenseVendor = vendors.find((v) => v.id === expenseTds.vendorId);
+  /** An advance paid back comes off the member's account. */
+  const refunding = expenseForm.expenseType === ADVANCE_REFUND_EXPENSE_TYPE;
+  const refundMember = refunding ? memberById(expenseForm.memberId) : undefined;
+  /** Payee, bill and reference as saved; nobody is paid for moving money between cash and bank. */
+  const expenseRecordDetails = (typed: TypedDetails, form: { expenseType: string; paymentMethod: string; memberId: string }, vendorId: string) => {
+    const saved = expenseDetails(typed, form.paymentMethod);
+    const head = form.expenseType;
+    const vendor = head === "TDS Paid" ? undefined : vendors.find((v) => v.id === vendorId);
+    const payee = head === "Contra" || head === "TDS Paid" ? null : head === ADVANCE_REFUND_EXPENSE_TYPE ? memberById(form.memberId)?.name || saved.payee : vendor?.name || saved.payee;
+    return { ...saved, payee, ...(NO_BILL.includes(head) ? { billNo: null, billDate: null } : {}) };
+  };
+  const expensePayee = expenseRecordDetails(details, expenseForm, expenseTds.vendorId).payee;
+  /** Names typed under "Paid to" this year, to choose again. */
+  const payees = useMemo(
+    () => Array.from(new Set(transactions.filter((t) => t.transactionType === "expense" && !t.vendorId && !t.memberId).map((t) => (t.payee || "").trim()).filter(Boolean))).sort(),
+    [transactions],
+  );
   const expenseHeadHasTds = expenseForm.expenseType !== "TDS Paid" && expenseForm.expenseType !== "Contra";
   /** Several months to a vendor whose payments carry TDS: bill, TDS and paid for each month. */
   const expenseWithTds =
     expenseBulk.months && expenseHeadHasTds && !!expenseVendor && expenseVendor.nature !== "none";
+  /** The GST in each month's bill, when all months have the same one. */
+  const expenseGst = expenseWithTds && expenseBulk.sameAmount ? Number(expenseTds.gst) || 0 : 0;
+  /** The amount follows from the bill (TdsFields). */
+  const expenseFromBill = !expenseBulk.months && takesTds(expenseForm.expenseType) && paidFromBill(expenseTds, vendors);
+  const editFromBill = editForm.transactionType === "expense" && takesTds(editForm.expenseType) && paidFromBill(editTds, vendors);
   const expenseCheque = expenseBulk.months && expenseForm.paymentMethod === "cheque";
   const expenseRows: EntryRow[] = useMemo(
     () =>
@@ -1355,13 +1721,14 @@ export default function TransactionsPage() {
           key: r.key,
           date: parseDDMMYYYY(r.date) ?? 0,
           bill: rowAmount(r) > 0 ? rowAmount(r) : 0,
+          gst: expenseGst,
           tds: typed === undefined ? undefined : Number(typed) || 0,
         };
       }),
       transactions,
       getFinancialYearRange(year?.year)?.start ?? 0,
     );
-  }, [expenseWithTds, expenseVendor, expenseKept, expenseBulk.edits, transactions, year?.year]);
+  }, [expenseWithTds, expenseVendor, expenseKept, expenseBulk.edits, expenseGst, transactions, year?.year]);
   /** Bill (before TDS), TDS and the amount paid for a month. */
   const expenseLine = (r: EntryRow) => {
     const bill = rowAmount(r);
@@ -1369,7 +1736,7 @@ export default function TransactionsPage() {
     return { bill, tds, paid: Math.round(((Number.isFinite(bill) ? bill : 0) - tds) * 100) / 100 };
   };
   const expenseIssues = useMemo(() => {
-    const problems = rowProblems(expenseRows, (n) => isVoucherNumberUsed(transactions, n), {
+    const problems = rowProblems(expenseRows, (n) => usedIn("expense", n), {
       needCheque: expenseCheque,
       needNumber: false,
       numberLabel: "Voucher no.",
@@ -1383,7 +1750,7 @@ export default function TransactionsPage() {
       });
     }
     return problems;
-  }, [expenseRows, expenseKept, transactions, expenseCheque, expenseWithTds, expenseTdsPlan]);
+  }, [expenseRows, expenseKept, usedIn, expenseCheque, expenseWithTds, expenseTdsPlan]);
   /** The same head (to the same payee) already entered in a month: likely the same payment. */
   const expenseRepeats = useMemo(() => {
     const found: Record<string, string> = {};
@@ -1419,6 +1786,9 @@ export default function TransactionsPage() {
     const from = d !== null && fyMonths.includes(monthKey(d)) ? monthKey(d) : fyMonths[0] || "";
     const i = Math.max(fyMonths.indexOf(from), 0);
     setExpenseBulk({ ...blankExpenseBulk, months: true, from, to: fyMonths[Math.min(i + 2, fyMonths.length - 1)] || from });
+    // Each month's amount is its bill, before TDS.
+    if (Number(expenseTds.billAmount) > 0) setExpenseForm({ ...expenseForm, amount: expenseTds.billAmount });
+    setExpenseTds({ ...expenseTds, billAmount: "", tdsAmount: "", byHand: false, said: "" });
   };
   const editExpenseMonth = (key: string, change: EntryEdit) =>
     setExpenseBulk((prev) => ({ ...prev, edits: { ...prev.edits, [key]: { ...prev.edits[key], ...change } } }));
@@ -1427,15 +1797,17 @@ export default function TransactionsPage() {
     setConfirmingExpense(false);
     setExpenseBulk(blankExpenseBulk);
     setDeposit(BLANK_DEPOSIT);
+    setMovedInto("");
+    setExpensePlace(OF_THE_YEAR);
+    setExpenseForm(BLANK_EXPENSE);
+    setDetails(NO_DETAILS);
+    setExpenseTds(blankTds);
   };
-  const incomeReceiptTaken =
-    incomeForm.type !== "debit" &&
-    isReceiptNumberUsed(transactions, incomeForm.receiptNumber);
-  const editReceiptTaken =
-    !!editingTransaction &&
-    editingTransaction.transactionType === "income" &&
-    editForm.type !== "debit" &&
-    isReceiptNumberUsed(transactions, editForm.receiptNumber, editingTransaction.id);
+  const incomeReceiptTaken = incomeForm.type !== "debit" ? usedIn("income", incomeForm.receiptNumber) : "";
+  const editNumberTaken =
+    editingTransaction && (editingTransaction.transactionType === "expense" || editForm.type !== "debit")
+      ? usedIn(editingTransaction.transactionType, editForm.receiptNumber, editingTransaction.id)
+      : "";
 
   const handleEditTransaction = (transaction: Transaction) => {
     setEditingTransaction(transaction);
@@ -1454,15 +1826,27 @@ export default function TransactionsPage() {
       type: transaction.type || "credit",
       transactionType: transaction.transactionType,
     });
+    setEditDetails(detailsOf(transaction));
+    setEditPlace(OF_THE_YEAR);
+    setDropOther(true);
     setEditDuesOf(transaction.duesOf || "");
+    setEditInterestOf(transaction.interestOfFdId || "");
     const tds = Number(transaction.tdsAmount) || 0;
     setEditTds({
       vendorId: transaction.vendorId || "",
-      billAmount: tds ? String(Math.round((Number(transaction.amount) + tds) * 100) / 100) : "",
+      billAmount:
+        tds || vendors.some((v) => v.id === transaction.vendorId && v.nature !== "none")
+          ? String(Math.round((Number(transaction.amount) + tds) * 100) / 100)
+          : "",
       tdsAmount: tds ? String(tds) : "",
+      gst: transaction.gstAmount ? String(transaction.gstAmount) : "",
+      byHand: true,
     });
+    setEditStart("");
     setIsEditModalOpen(true);
   };
+  const editNow = JSON.stringify([editForm, editDetails, editTds, editDuesOf, editInterestOf]);
+  if (isEditModalOpen && !editStart) setEditStart(editNow);
 
   const handleUpdateTransaction = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1473,6 +1857,33 @@ export default function TransactionsPage() {
     }
     if (editAsksDuesOf && !editDuesOf) {
       alert("Please choose which dues of last year the money is for.");
+      return;
+    }
+    const problem = entryProblem({ date: editForm.date, amount: editForm.amount, yearLabel: year?.year });
+    if (problem) {
+      alert(problem);
+      return;
+    }
+    const tdsWrong = editForm.transactionType === "expense" ? tdsProblem(editTds) : "";
+    if (tdsWrong) {
+      alert(tdsWrong);
+      return;
+    }
+    if (editForm.transactionType === "expense" && editForm.expenseType === ADVANCE_REFUND_EXPENSE_TYPE && !memberById(editForm.memberId)) {
+      alert("Please choose the member the advance is paid back to: it then comes off their account.");
+      return;
+    }
+    if (
+      editForm.transactionType === "income" &&
+      headNeedsMember(editForm.incomeType) &&
+      !memberById(editForm.memberId) &&
+      !window.confirm(`No member is chosen, so the money isn't in anybody's account. ${editForm.incomeType} needs a member.\n\nOK saves it all the same.`)
+    ) {
+      return;
+    }
+    if (editForm.transactionType === "income" && editForm.type === "credit" && hasPayer(editForm.incomeType) && !memberById(editForm.memberId) && !isNotForDues(editForm.incomeType)) return;
+    if (!(editForm.transactionType === "income" ? editForm.incomeType : editForm.expenseType)) {
+      alert(`Please choose the ${editForm.transactionType} head.`);
       return;
     }
     setSubmitting(true);
@@ -1490,8 +1901,8 @@ export default function TransactionsPage() {
         ...before,
         date: parsedDate.getTime(),
         receiptNumber: editForm.receiptNumber,
-        memberId: editForm.memberId,
-        memberName: editForm.memberName,
+        memberId: editForm.transactionType === "income" || editForm.expenseType === ADVANCE_REFUND_EXPENSE_TYPE ? editForm.memberId : "",
+        memberName: (editForm.transactionType === "income" && editForm.memberName.trim()) || (editForm.transactionType === "income" ? editForm.incomeType : editForm.expenseType),
         incomeType: editForm.incomeType,
         expenseType: editForm.expenseType,
         reason: editForm.reason,
@@ -1503,31 +1914,64 @@ export default function TransactionsPage() {
         type: editForm.type,
         transactionType: editForm.transactionType,
         ...(before.duesOf || editAsksDuesOf ? { duesOf: editAsksDuesOf ? editDuesOf : null } : {}),
-        ...(editForm.transactionType === "expense" ? tdsRecord(editTds, editForm.expenseType) : {}),
+        ...(before.interestOfFdId || editInterestOf ? { interestOfFdId: (interestNamesDeposit(editForm.incomeType) && editInterestOf) || null } : {}),
+        ...(editForm.transactionType === "expense"
+          ? {
+              ...tdsRecord(editTds, editForm.expenseType),
+              ...expenseRecordDetails(editDetails, editForm, editTds.vendorId),
+            }
+          : {
+              paymentRef: referenceToSave(editDetails.paymentRef, editForm.paymentMethod),
+              drawnOn: drawnOnToSave(editDetails.drawnOn, editForm.paymentMethod),
+            }),
       } as Omit<Transaction, "id">;
+      const head =
+        editForm.transactionType === "income"
+          ? newHead("income", editForm.incomeType, editPlace)
+          : newHead("expense", editForm.expenseType, editPlace);
       // The deposit that was added with the entry has its amount.
       const fd = before.fdId ? society?.fds?.[before.fdId] : undefined;
       const sameDeposit = fd && canEditSociety && Number(fd.principal) === before.amount && after.amount !== before.amount;
+      // Money that only moved: the other side has the same date and amount.
+      const stillMoves = entryHead(after as Transaction) === "Contra";
+      const follows = editingOther && stillMoves && (editingOther.date !== after.date || editingOther.amount !== after.amount);
+      // It was no transfer: the other side goes, or stays as an entry of its own.
+      const left = stillMoves ? undefined : editingOther;
+      const saving = before.contraWith && !stillMoves ? { ...after, contraWith: null } : after;
       const bankWas = bankNameOf(before);
       const moved = !!bankWas && !!bankNameOf(after) && bankNameOf(after) !== bankWas;
+      const updates = {
+        // Only what was changed: the day the bank cleared the cheque may have been entered since this page was opened.
+        ...changedPaths(`transactions/${editingTransaction.id}`, before, saving),
+        ...(follows ? { [`transactions/${editingOther.id}/date`]: after.date, [`transactions/${editingOther.id}/amount`]: after.amount } : {}),
+        ...(left ? (dropOther ? { [`transactions/${left.id}`]: null } : { [`transactions/${left.id}/contraWith`]: null }) : {}),
+        ...(sameDeposit ? { [`societies/${societyId}/fds/${before.fdId}/principal`]: after.amount } : {}),
+        ...head.updates,
+      };
+      if (!Object.keys(updates).length) {
+        closeEdit();
+        return;
+      }
+      const returned = isChequeReceipt(editingTransaction) ? await returnedSince([editingTransaction]) : "";
+      if (returned) {
+        alert(returned);
+        return;
+      }
       await saveChanges(
-        {
-          [`transactions/${editingTransaction.id}`]: after,
-          ...(sameDeposit ? { [`societies/${societyId}/fds/${before.fdId}/principal`]: after.amount } : {}),
-        },
+        updates,
         {
           societyId,
           yearId,
           action: "update",
           entity: "transaction",
           entityId: editingTransaction.id,
-          summary: `${describe(after)}${moved ? ` (was in ${bankWas})` : ""}`,
-          before,
-          after,
+          summary: `${describe(after)}${moved ? ` (was in ${bankWas})` : ""}${follows ? ", and its other side" : ""}${left && dropOther ? `, and its other side deleted (${whereMoved(left)})` : ""}${head.note}`,
+          before: left && dropOther ? { ...before, otherSide: { id: left.id, ...recordOf(left) } } : before,
+          after: saving,
         },
       );
-      setIsEditModalOpen(false);
-      setEditingTransaction(null);
+      closeEdit();
+      noteSaved([after as Partial<Transaction>]);
       fetchData();
     } catch (error) {
       console.error("Error updating transaction:", error);
@@ -1542,7 +1986,16 @@ export default function TransactionsPage() {
   /** The deposit that was added with the entry being deleted; one that was closed or renewed since stays. */
   const deletingDeposit = deletingFd && deletingFd.status !== "closed" ? { ...deletingFd, id: deletingFdId as string } : null;
 
+  /** The reversal of a returned cheque: all that were made with it, and the bank's charges. */
+  const deletingEntry = transactions.find((t) => t.id === deletingTransactionId);
+  const undoing = deletingEntry?.bounceOf ? [deletingEntry, ...returnedTogether(deletingEntry, transactions)] : [];
+  const undoneChargesId = undoing.length ? (deletingEntry?.returnChargesId ?? transactions.find((t) => t.id === deletingEntry?.bounceOf)?.bounced?.chargesId) : null;
+  const undoneCharges = undoneChargesId ? transactions.find((t) => t.id === undoneChargesId) : undefined;
+  /** Money that only moved: the other side goes with it. */
+  const deletingOther = linkedSide(deletingEntry, transactions);
+
   const handleDeleteTransaction = (transactionId: string) => {
+    setDeleteCharges(true);
     setDeletingTransactionId(transactionId);
     setIsDeleteConfirmOpen(true);
   };
@@ -1552,13 +2005,21 @@ export default function TransactionsPage() {
     setSubmitting(true);
     try {
       const deleting = transactions.find((t) => t.id === deletingTransactionId);
+      const returned = deleting && isChequeReceipt(deleting) ? await returnedSince([deleting]) : "";
+      if (returned) {
+        alert(returned);
+        return;
+      }
       const paths: Record<string, unknown> = { [`transactions/${deletingTransactionId}`]: null };
-      // Deleting the reversal of a bounced cheque makes the receipt count again.
-      const original = deleting?.bounceOf
-        ? transactions.find((t) => t.id === deleting.bounceOf)
-        : undefined;
-      if (original) paths[`transactions/${original.id}/bounced`] = null;
+      // Deleting the reversal of a bounced cheque makes the receipt count
+      // again, and with it the others the cheque had paid for.
+      undoing.forEach((t) => {
+        paths[`transactions/${t.id}`] = null;
+        if (t.bounceOf && transactions.some((x) => x.id === t.bounceOf)) paths[`transactions/${t.bounceOf}/bounced`] = null;
+      });
+      if (undoneCharges && deleteCharges) paths[`transactions/${undoneCharges.id}`] = null;
       if (deletingDeposit) paths[`societies/${societyId}/fds/${deletingDeposit.id}`] = null;
+      if (deletingOther) paths[`transactions/${deletingOther.id}`] = null;
       await saveChanges(
         paths,
         {
@@ -1567,8 +2028,16 @@ export default function TransactionsPage() {
           action: "delete",
           entity: "transaction",
           entityId: deletingTransactionId,
-          summary: deleting ? describe(deleting) : "Deleted an entry",
-          before: deleting ? recordOf(deleting) : null,
+          summary: `${deleting ? describe(deleting) : "Deleted an entry"}${
+            undoing.length > 1 ? `, with ${undoing.length - 1} more of the same cheque` : ""
+          }${undoneCharges && deleteCharges ? `, and its bank charges ${formatMoney(undoneCharges.amount)}` : ""}${deletingOther ? ", with its other side" : ""}`,
+          before: deleting
+            ? deletingOther
+              ? { entries: [deleting, deletingOther].map((t) => ({ id: t.id, ...recordOf(t) })) }
+              : undoing.length > 1 || (undoneCharges && deleteCharges)
+              ? { entries: [...undoing, ...(undoneCharges && deleteCharges ? [undoneCharges] : [])].map((t) => ({ id: t.id, ...recordOf(t) })) }
+              : recordOf(deleting)
+            : null,
         },
       );
       setIsDeleteConfirmOpen(false);
@@ -1600,6 +2069,11 @@ export default function TransactionsPage() {
     setSubmitting(true);
     setActionError("");
     try {
+      const returned = isChequeReceipt(cancelling) ? await returnedSince([cancelling]) : "";
+      if (returned) {
+        setActionError(returned);
+        return;
+      }
       const value = {
         at: Date.now(),
         reason: cancelReason.trim(),
@@ -1629,7 +2103,7 @@ export default function TransactionsPage() {
   };
 
   const restoreReceipt = async (t: Transaction) => {
-    if (!window.confirm(`Restore receipt ${t.receiptNumber}? It will count again in balances and the member's dues.`)) {
+    if (!window.confirm(`Restore ${paperOf(t)} ${t.receiptNumber}? It will count again in balances${t.transactionType === "income" ? " and the member's dues" : ""}.`)) {
       return;
     }
     try {
@@ -1652,8 +2126,10 @@ export default function TransactionsPage() {
     }
   };
 
+  /** Other receipts the returned cheque had paid for. */
+  const bouncedToo = bouncing ? onSameCheque(bouncing, transactions).filter((t) => !returnedElsewhere.has(t.id)) : [];
   const openBounce = (t: Transaction) => {
-    setBounceForm({ date: formatDate(Date.now() < (yearRange?.end || 0) ? Date.now() : t.date), charges: "" });
+    setBounceForm({ date: formatDate(Date.now() < (yearRange?.end || 0) ? Date.now() : t.date), charges: "", others: true });
     setActionError("");
     setBouncing(t);
   };
@@ -1666,12 +2142,17 @@ export default function TransactionsPage() {
       setActionError("Please enter the date the bank returned the cheque (dd/mm/yyyy).");
       return;
     }
-    if (date < bouncing.date) {
+    const returned = [bouncing, ...(bounceForm.others ? bouncedToo : [])];
+    if (date < Math.min(...returned.map((t) => t.date))) {
       setActionError("The cheque can't come back before the day it was received.");
       return;
     }
     if (yearRange && (date < yearRange.start || date >= yearRange.end)) {
-      setActionError(`The date must be in FY ${year?.year}. For a later year, record the reversal there.`);
+      setActionError(
+        date < yearRange.start
+          ? `The date must be in FY ${year?.year}.`
+          : `The date must be in FY ${year?.year}. If the bank returned the cheque after 31 March, open the next year: Cash & bank → Bank check, and press “Returned by the bank” beside the cheque, or “Enter the return” if it isn't in the list.`,
+      );
       return;
     }
     const charges = bounceForm.charges ? parseFloat(bounceForm.charges) : 0;
@@ -1682,32 +2163,44 @@ export default function TransactionsPage() {
     setSubmitting(true);
     setActionError("");
     try {
-      const reversalId = newKey("transactions");
+      const since = await returnedSince(returned);
+      if (since) {
+        setActionError(since);
+        return;
+      }
       const chargesId = charges > 0 ? newKey("transactions") : null;
       const note = `Cheque${bouncing.chequeNumber ? ` ${bouncing.chequeNumber}` : ""} returned unpaid`;
-      const reversal = {
-        date,
-        receiptNumber: bouncing.receiptNumber,
-        memberName: bouncing.memberName,
-        memberId: bouncing.memberId || "",
-        incomeType: bouncing.incomeType || "",
-        type: "debit",
-        paymentMethod: bouncing.paymentMethod,
-        bankId: bouncing.bankId || null,
-        chequeNumber: bouncing.chequeNumber || "",
-        amount: bouncing.amount,
-        transactionType: "income",
-        reason: note,
-        bounceOf: bouncing.id,
-        societyId,
-        yearId,
-        userId: ownerId || user.uid,
-        createdAt: Date.now(),
-      };
-      const paths: Record<string, unknown> = {
-        [`transactions/${reversalId}`]: reversal,
-        [`transactions/${bouncing.id}/bounced`]: { on: date, reversalId, chargesId },
-      };
+      const group = returned.length > 1 ? newKey("transactions") : null;
+      const paths: Record<string, unknown> = {};
+      const reversals = returned.map((t) => {
+        const reversalId = newKey("transactions");
+        const reversal = {
+          // A receipt dated later than the return is taken back on its own day.
+          date: Math.max(date, t.date),
+          receiptNumber: t.receiptNumber,
+          memberName: t.memberName,
+          memberId: t.memberId || "",
+          incomeType: t.incomeType || "",
+          ...(t.duesOf ? { duesOf: t.duesOf } : {}),
+          ...(t.interestOfFdId ? { interestOfFdId: t.interestOfFdId } : {}),
+          type: "debit",
+          paymentMethod: t.paymentMethod,
+          bankId: t.bankId || null,
+          chequeNumber: t.chequeNumber || "",
+          amount: t.amount,
+          transactionType: "income",
+          reason: note,
+          bounceOf: t.id,
+          ...(group ? { bounceGroup: group } : {}),
+          societyId,
+          yearId,
+          userId: ownerId || user.uid,
+          createdAt: Date.now(),
+        };
+        paths[`transactions/${reversalId}`] = reversal;
+        paths[`transactions/${t.id}/bounced`] = { on: date, reversalId, chargesId };
+        return reversal;
+      });
       if (chargesId) {
         paths[`transactions/${chargesId}`] = {
           date,
@@ -1733,11 +2226,13 @@ export default function TransactionsPage() {
         action: "bounce",
         entity: "transaction",
         entityId: bouncing.id,
-        summary: `${describe(bouncing)} – ${note} on ${formatDate(date)}${
+        summary: `${describe(bouncing)}${
+          returned.length > 1 ? `, with receipts ${returned.slice(1).map((t) => t.receiptNumber).join(", ")}` : ""
+        } – ${note} on ${formatDate(date)}${
           charges > 0 ? `, bank charges ${formatMoney(charges)}` : ""
         }`,
         before: recordOf(bouncing),
-        after: reversal,
+        after: reversals.length > 1 ? { reversals } : reversals[0],
       });
       setBouncing(null);
       fetchData();
@@ -1748,25 +2243,29 @@ export default function TransactionsPage() {
     }
   };
 
-  /** A numbered receipt is cancelled (not deleted) so the series stays whole. */
-  const isNumberedReceipt = (t: Transaction) =>
-    t.transactionType === "income" && !isReversal(t) && !!t.receiptNumber?.trim();
+  const paperOf = (t: Transaction) => (t.transactionType === "expense" ? "voucher" : "receipt");
+  const cancelledPaper = cancelling ? paperOf(cancelling) : "receipt";
 
-  const entryBadges = (t: Transaction) => (
-    <>
-      {isReversal(t) && <Badge tone="amber">{t.bounceOf ? "Cheque returned" : "Reversal"}</Badge>}
-      {t.cancelled && <Badge tone="slate">Cancelled</Badge>}
-      {t.bounced && <Badge tone="red">Cheque bounced {formatDate(t.bounced.on)}</Badge>}
-    </>
-  );
+  const entryBadges = (t: Transaction) => {
+    const later = returnedElsewhere.get(t.id);
+    return (
+      <>
+        {isReversal(t) && <Badge tone="amber">{t.bounceOf ? "Cheque returned" : "Reversal"}</Badge>}
+        {t.cancelled && <Badge tone="slate">Cancelled</Badge>}
+        {t.bounced && <Badge tone="red">Cheque bounced {formatDate(t.bounced.on)}</Badge>}
+        {later && <Badge tone="red">Cheque returned on {formatDate(later.on)}, FY {later.label}</Badge>}
+      </>
+    );
+  };
 
   /** Buttons for one entry: phones get text buttons, the table icons. */
   const entryActions = (t: Transaction, compact: boolean) => {
     const label = `${entryTitle(t)}, ${formatDate(t.date)}`;
+    const returned = !!t.bounced || returnedElsewhere.has(t.id);
     const cls = (danger = false) =>
       `btn ${danger ? "btn-danger-ghost" : "btn-ghost"} btn-sm${compact ? " btn-icon" : ""}`;
     const items: React.ReactNode[] = [];
-    if (t.transactionType === "income" && !isReversal(t)) {
+    if (t.transactionType === "income" && !isReversal(t) && (t.receiptNumber || givesReceipt(t.incomeType || "", chartNow))) {
       items.push(
         <Link
           key="receipt"
@@ -1780,17 +2279,25 @@ export default function TransactionsPage() {
         </Link>,
       );
     }
+    if (t.transactionType === "expense") {
+      items.push(
+        <Link key="voucher" href={`${voucherBase}/${t.id}`} className={cls()} aria-label={`Payment voucher for: ${label}`} title="Print payment voucher">
+          <Icon name="printer" />
+          {!compact && " Voucher"}
+        </Link>,
+      );
+    }
     if (canEdit && t.cancelled) {
       items.push(
-        <button key="restore" type="button" className={cls()} onClick={() => restoreReceipt(t)} title="Restore receipt">
+        <button key="restore" type="button" className={cls()} onClick={() => restoreReceipt(t)} title={`Restore ${paperOf(t)}`}>
           <Icon name="swap" />
           {!compact && " Restore"}
-          {compact && <span className="sr-only">Restore receipt {label}</span>}
+          {compact && <span className="sr-only">Restore {paperOf(t)} {label}</span>}
         </button>,
       );
     }
     if (canEdit && !t.cancelled) {
-      if (!t.bounced && !t.bounceOf) {
+      if (!returned && !t.bounceOf) {
         items.push(
           <button
             key="edit"
@@ -1805,7 +2312,7 @@ export default function TransactionsPage() {
           </button>,
         );
       }
-      if (isNumberedReceipt(t) && t.paymentMethod === "cheque" && !t.bounced) {
+      if (isNumberedReceipt(t) && t.paymentMethod === "cheque" && !returned) {
         items.push(
           <button
             key="bounce"
@@ -1820,21 +2327,21 @@ export default function TransactionsPage() {
           </button>,
         );
       }
-      if (isNumberedReceipt(t) && !t.bounced) {
+      if ((isNumberedReceipt(t) && !returned) || isNumberedVoucher(t)) {
         items.push(
           <button
             key="cancel"
             type="button"
             onClick={() => openCancel(t)}
             className={cls(true)}
-            aria-label={`Cancel receipt: ${label}`}
-            title="Cancel receipt"
+            aria-label={`Cancel ${paperOf(t)}: ${label}`}
+            title={`Cancel ${paperOf(t)}`}
           >
             <Icon name="x" />
             {!compact && " Cancel"}
           </button>,
         );
-      } else if (!isNumberedReceipt(t)) {
+      } else if (!isNumberedReceipt(t) && !returnedElsewhere.has(t.id)) {
         items.push(
           <button
             key="delete"
@@ -1861,22 +2368,47 @@ export default function TransactionsPage() {
     );
   }
 
+  /** Entries from before the payee was kept have only the vendor. */
+  const payeeOf = (t: Transaction) => (t.payee || vendors.find((v) => v.id === t.vendorId)?.name || "").trim();
   const periodLabel =
     selectedMonth === "all" ? "All months" : monthLabel(selectedMonth);
   const periodPhrase =
     selectedMonth === "all" ? "this year" : `in ${monthLabel(selectedMonth)}`;
 
-  // Totals for the chosen month (same formulas as the year totals above).
-  const monthIncome = filterByMonth(incomeTransactions).reduce(
-    (s, t) => s + (t.type === "credit" ? t.amount : -t.amount),
-    0,
-  );
-  const monthExpense = filterByMonth(expenseTransactions).reduce(
-    (s, t) => s + t.amount,
-    0,
-  );
+  const inMonth = filterByMonth(transactions);
+  const month = moneyInAndOut(inMonth);
+  const movedOnly = activeEntries(inMonth).some((t) => entryHead(t) === "Contra");
 
-  const monthEntries = filterByMonth(transactions);
+  const searchWords = search.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const searching = searchWords.length > 0;
+  /** What an entry can be found by; an amount as written and with commas. */
+  const searchText = (t: Transaction) =>
+    [
+      entryTitle(t),
+      t.memberName,
+      entryHead(t),
+      t.reason,
+      payeeOf(t),
+      entryLocation(t, members),
+      t.receiptNumber,
+      t.chequeNumber,
+      t.drawnOn,
+      t.paymentRef,
+      t.billNo,
+      formatDate(t.date),
+      String(t.amount),
+      formatMoney(t.amount),
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+  // Searching looks through the whole year, whatever month is chosen.
+  const monthEntries = searching
+    ? transactions.filter((t) => {
+        const text = searchText(t);
+        return searchWords.every((word) => text.includes(word));
+      })
+    : filterByMonth(transactions);
   const visibleEntries =
     view === "all"
       ? monthEntries
@@ -1890,22 +2422,66 @@ export default function TransactionsPage() {
   const deleteKind =
     deletingTransaction?.transactionType === "expense" ? "expense" : "income";
 
+  const memberOptions = members.map((member) => ({
+    value: member.id,
+    label: formatMemberLabel(member),
+  }));
   const renewingFd = incomeForm.incomeType === FD_RENEWAL_HEAD;
   const incomeHeadField = (
-    <Field label="Income head" required hint={incomeHeadHint()}>
+    <HeadField
+      kind="income"
+      label="Income head"
+      hint={incomeHeadHint()}
+      value={incomeForm.incomeType}
+      options={incomeHeadOptions}
+      chart={chartNow}
+      charges={charges}
+      place={incomePlace}
+      canPlace={canEditSociety}
+      onChange={(value, place) => {
+        setIncomePlace(place);
+        // Another head: who paid is asked again. Interest and a deposit that
+        // ended come into the bank by themselves.
+        const byBank = !isReceipted(value, place) && value !== "Contra" && incomeForm.paymentMethod === "cash";
+        const memberId = value === incomeForm.incomeType ? incomeForm.memberId : "";
+        setIncomeForm({ ...incomeForm, incomeType: value, memberId, ...(byBank ? { paymentMethod: "bank" } : {}) });
+      }}
+    />
+  );
+  /** "Reference no." of a UPI payment or transfer, beside the payment method. */
+  const referenceField = (id: string, method: string, value: string, onChange: (value: string) => void) =>
+    hasReference(method) && (
+      <Field label="Reference no. (optional)" htmlFor={id} hint="The UPI or UTR number in the bank message.">
+        <input id={id} type="text" className="input" value={value} maxLength={40} onChange={(e) => onChange(e.target.value)} />
+      </Field>
+    );
+  /** What a receipt for a cheque says besides its number. */
+  const drawnOnField = (id: string, value: string, onChange: (value: string) => void) => (
+    <Field label="Bank and date on the cheque (optional)" htmlFor={id} hint="Printed on the receipt.">
+      <input id={id} type="text" className="input" value={value} maxLength={80} placeholder="e.g. State Bank, 05/04/2026" onChange={(e) => onChange(e.target.value)} />
+    </Field>
+  );
+  /** Number and date of the bill that is paid. */
+  const billFields = (prefix: string, value: TypedDetails, onChange: (value: TypedDetails) => void) => (
+    <div className="grid gap-4 sm:grid-cols-2">
+      <Field label="Bill no. (optional)" htmlFor={`${prefix}-bill-no`}>
+        <input id={`${prefix}-bill-no`} type="text" className="input" value={value.billNo} maxLength={40} onChange={(e) => onChange({ ...value, billNo: e.target.value })} />
+      </Field>
+      <Field label="Bill date (optional)">
+        <DatePicker value={value.billDate} onChange={(billDate) => onChange({ ...value, billDate })} />
+      </Field>
+    </div>
+  );
+  /** The member an advance is paid back to. */
+  const refundField = (value: string, onChange: (memberId: string) => void) => (
+    <Field label="Paid back to (member)" required hint="It comes off the advance in the member's account.">
       <SearchableSelect
-        value={incomeForm.incomeType}
-        onChange={(value) =>
-          setIncomeForm({
-            ...incomeForm,
-            incomeType: value,
-            memberId: "", // Reset member when income type changes
-          })
-        }
-        options={incomeTypeOptions}
-        placeholder="Select income head"
-        searchPlaceholder="Search income heads..."
-        emptyText="No income heads found"
+        value={value}
+        onChange={onChange}
+        options={memberOptions}
+        placeholder="Select a member"
+        searchPlaceholder="Search members..."
+        emptyText="No members found"
       />
     </Field>
   );
@@ -1915,10 +2491,6 @@ export default function TransactionsPage() {
   const incomePayer = incomeForm.memberId ? members.find((m) => m.id === incomeForm.memberId) : undefined;
   const editMemberHint = memberDateHint(editForm.memberId, editForm.date);
 
-  const memberOptions = members.map((member) => ({
-    value: member.id,
-    label: formatMemberLabel(member),
-  }));
 
   const closeEdit = () => {
     setIsEditModalOpen(false);
@@ -1951,7 +2523,7 @@ export default function TransactionsPage() {
   return (
     <div className="page">
       <PageHeader
-        title="Transactions"
+        title="Money in & out"
         description={`Money received (income) and paid out (expenses) in ${
           year?.year ? `FY ${year.year}` : "this financial year"
         }.`}
@@ -2015,6 +2587,26 @@ export default function TransactionsPage() {
             {receiptMail.email}: press Send there. Didn&apos;t open? Use Open e-mail.
           </Alert>
         )}
+        {saved && (
+          <SavedNote
+            text={saved.text}
+            onClose={() => setSaved(null)}
+            action={
+              saved.again && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    saved.again?.();
+                    setSaved(null);
+                  }}
+                >
+                  <Icon name="plus" /> Add another like it
+                </button>
+              )
+            }
+          />
+        )}
         {/* Filters */}
         <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
           <div className="w-full sm:w-60">
@@ -2032,6 +2624,18 @@ export default function TransactionsPage() {
                 placeholder="All months"
                 searchPlaceholder="Search months..."
                 emptyText="No months found"
+              />
+            </Field>
+          </div>
+          <div className="w-full sm:w-72">
+            <Field label="Find an entry" htmlFor="entry-search">
+              <input
+                id="entry-search"
+                type="search"
+                className="input"
+                placeholder="Name, head, number or amount"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
               />
             </Field>
           </div>
@@ -2057,13 +2661,12 @@ export default function TransactionsPage() {
         {/* Totals for the chosen month: one compact card on phones */}
         <div className="card divide-y divide-slate-100 md:hidden">
           {[
-            { label: "Income", value: monthIncome, cls: "text-in" },
-            { label: "Expenses", value: monthExpense, cls: "text-out" },
+            { label: "Received", value: month.received, cls: "text-in" },
+            { label: "Paid out", value: month.paid, cls: "text-out" },
             {
               label: "Net",
-              value: monthIncome - monthExpense,
-              cls:
-                monthIncome - monthExpense >= 0 ? "text-blue-600" : "text-out",
+              value: month.received - month.paid,
+              cls: month.received - month.paid >= 0 ? "text-blue-600" : "text-out",
             },
           ].map((row) => (
             <div
@@ -2080,37 +2683,30 @@ export default function TransactionsPage() {
           ))}
           <p className="px-4 py-2 text-xs text-slate-500">
             {selectedMonth === "all" ? "Whole year" : periodLabel}
+            {movedOnly ? ". Money moved between cash and bank isn't counted." : ""}
           </p>
         </div>
         <div className="hidden gap-4 md:grid md:grid-cols-3">
           <StatCard
-            label="Income"
-            value={formatMoney(monthIncome)}
+            label="Received"
+            value={formatMoney(month.received)}
             tone="green"
             icon="arrowDownIn"
-            hint={
-              selectedMonth === "all"
-                ? "Whole year"
-                : `${periodLabel} · whole year ${formatMoney(totalIncome)}`
-            }
+            hint={selectedMonth === "all" ? "Whole year" : `${periodLabel} · whole year ${formatMoney(wholeYear.received)}`}
           />
           <StatCard
-            label="Expenses"
-            value={formatMoney(monthExpense)}
+            label="Paid out"
+            value={formatMoney(month.paid)}
             tone="red"
             icon="arrowUpOut"
-            hint={
-              selectedMonth === "all"
-                ? "Whole year"
-                : `${periodLabel} · whole year ${formatMoney(totalExpense)}`
-            }
+            hint={selectedMonth === "all" ? "Whole year" : `${periodLabel} · whole year ${formatMoney(wholeYear.paid)}`}
           />
           <StatCard
             label="Net"
-            value={formatMoney(monthIncome - monthExpense)}
-            tone={monthIncome - monthExpense >= 0 ? "blue" : "red"}
+            value={formatMoney(month.received - month.paid)}
+            tone={month.received - month.paid >= 0 ? "blue" : "red"}
             icon="wallet"
-            hint="Income minus expenses"
+            hint={movedOnly ? "Money moved between cash and bank isn't counted" : "Received minus paid out"}
           />
         </div>
 
@@ -2123,7 +2719,7 @@ export default function TransactionsPage() {
                 ? "Expenses"
                 : "All entries"
           }
-          description={`${periodLabel} · ${entryCount} · newest first`}
+          description={searching ? `Found in the whole year: ${entryCount}` : `${periodLabel} · ${entryCount} · newest first`}
           flush
         >
           {visibleEntries.length === 0 ? (
@@ -2132,7 +2728,9 @@ export default function TransactionsPage() {
               title={
                 transactions.length === 0
                   ? "No entries yet"
-                  : `No ${
+                  : searching
+                    ? `Nothing found for “${search.trim()}”`
+                    : `No ${
                       view === "income"
                         ? "income"
                         : view === "expense"
@@ -2143,7 +2741,9 @@ export default function TransactionsPage() {
               description={
                 transactions.length === 0
                   ? "Record money received from members and money the society pays out. Entries show up here."
-                  : "Choose another month, or add a new entry."
+                  : searching
+                    ? "Try a shorter word, or a receipt, voucher or cheque number."
+                    : "Choose another month, or add a new entry."
               }
               action={canEdit ? addButton : undefined}
             />
@@ -2174,12 +2774,13 @@ export default function TransactionsPage() {
                         <p className="text-xs text-slate-500">
                           {methodLabel(t.paymentMethod)}
                           {bankNameOf(t) ? ` · ${bankNameOf(t)}` : ""}
-                          {t.receiptNumber ? ` · Receipt ${t.receiptNumber}` : ""}
-                          {t.chequeNumber ? ` · Cheque ${t.chequeNumber}` : ""}
-                          {t.vendorId ? ` · ${vendors.find((v) => v.id === t.vendorId)?.name || "vendor"}` : ""}
+                          {t.receiptNumber ? ` · ${numberLabel(t)}` : ""}
+                          {t.chequeNumber ? ` · Cheque ${t.chequeNumber}${t.drawnOn ? `, ${t.drawnOn}` : ""}` : ""}
+                          {t.paymentRef ? ` · Ref. ${t.paymentRef}` : ""}
+                          {payeeOf(t) && !entryTitle(t).includes(payeeOf(t)) ? ` · ${payeeOf(t)}` : ""}
                           {t.tdsAmount ? ` · TDS ${formatMoney(Number(t.tdsAmount))}` : ""}
                         </p>
-                        {(isReversal(t) || t.cancelled || t.bounced) && (
+                        {(isReversal(t) || t.cancelled || t.bounced || returnedElsewhere.has(t.id)) && (
                           <div className="mt-1.5 flex flex-wrap gap-1.5">{entryBadges(t)}</div>
                         )}
                         {t.cancelled?.reason && (
@@ -2201,7 +2802,7 @@ export default function TransactionsPage() {
                       <th>Room no.</th>
                       <th>Details</th>
                       <th>Head</th>
-                      <th className="whitespace-normal">Receipt / Cheque no.</th>
+                      <th className="whitespace-normal">Receipt / Voucher / Cheque no.</th>
                       <th>Method</th>
                       <th className="num">Amount</th>
                       <th>
@@ -2212,7 +2813,7 @@ export default function TransactionsPage() {
                   <tbody>
                     {visibleEntries.map((t) => {
                       const income = t.transactionType === "income";
-                      const details = income ? t.memberName : t.reason;
+                      const shown = income ? t.memberName : paidFor({ payee: payeeOf(t), reason: t.reason });
                       const head = entryHead(t);
                       return (
                         <tr key={t.id}>
@@ -2226,8 +2827,11 @@ export default function TransactionsPage() {
                             <div className="flex items-start gap-2.5">
                               <EntryIcon income={income} size="sm" />
                               <span className="min-w-0 font-medium text-slate-900">
-                                {details || (
+                                {shown || (
                                   <span className="text-slate-400">—</span>
+                                )}
+                                {income && t.reason && !isReversal(t) && (
+                                  <span className="block text-xs font-normal text-slate-500">{t.reason}</span>
                                 )}
                               </span>
                             </div>
@@ -2239,14 +2843,16 @@ export default function TransactionsPage() {
                             </div>
                           </td>
                           <td className="text-slate-600">
-                            {t.receiptNumber || t.chequeNumber ? (
+                            {t.receiptNumber || t.chequeNumber || t.paymentRef ? (
                               <div className="space-y-0.5">
                                 {t.receiptNumber && <div>{t.receiptNumber}</div>}
                                 {t.chequeNumber && (
                                   <div className="text-xs text-slate-500">
                                     Cheque {t.chequeNumber}
+                                    {t.drawnOn ? `, ${t.drawnOn}` : ""}
                                   </div>
                                 )}
+                                {t.paymentRef && <div className="text-xs text-slate-500">Ref. {t.paymentRef}</div>}
                               </div>
                             ) : (
                               <span className="text-slate-400">—</span>
@@ -2280,6 +2886,7 @@ export default function TransactionsPage() {
       <Modal
         isOpen={isIncomeModalOpen}
         onClose={closeIncome}
+        unsaved={bulk.months || membersOn || typedIn(incomeForm, ["receiptNumber", "memberId", "payer", "chequeNumber", "paymentRef", "amount", "notes"])}
         size={bulkOn ? "lg" : "md"}
         title={confirmingBulk ? "Check before adding" : "Add income"}
         description={
@@ -2330,7 +2937,10 @@ export default function TransactionsPage() {
                           })()}
                         </td>
                       )}
-                      <td className="px-3 py-2 tabular">{r.date}</td>
+                      <td className="px-3 py-2 tabular">
+                        {r.date}
+                        {monthsOn && bulk.oneDate && <div className="text-xs text-slate-500">for {monthName(r.month)}</div>}
+                      </td>
                       <td className="px-3 py-2">{r.receiptNumber.trim()}</td>
                       {bulkCheque && <td className="px-3 py-2">{r.chequeNumber.trim()}</td>}
                       <td className="tabular px-3 py-2 text-right">{formatMoney(rowAmount(r))}</td>
@@ -2370,8 +2980,10 @@ export default function TransactionsPage() {
               yearLabel={year?.year || ""}
               range={yearRange}
               chart={chartOfYear(year, society?.accounts)}
-              fds={canEditSociety ? fixedDeposits(society?.fds).filter((f) => f.status === "active") : []}
+              fds={canEditSociety ? fdsHeldOn(fixedDeposits(society?.fds), Math.min(Date.now(), yearRange.end - 1)) : []}
               journals={year?.journals}
+              counted={interestCounted(yearRange)}
+              opening={year?.openingBalances}
               byEmail={user?.email || ""}
               onBack={() => setIncomeForm({ ...incomeForm, incomeType: "" })}
               onSaved={(interest) => {
@@ -2395,20 +3007,20 @@ export default function TransactionsPage() {
               />
             </Field>
             <Field
-              label={bulkOn ? "First receipt no." : "Receipt no."}
+              label={`${bulkOn ? "First receipt no." : "Receipt no."}${needsNumber ? "" : " (optional)"}`}
               htmlFor="income-receipt"
-              required
+              required={needsNumber}
               error={
                 incomeReceiptTaken
-                  ? `Receipt no. ${incomeForm.receiptNumber.trim()} is already used this year.`
+                  ? `Receipt no. ${incomeForm.receiptNumber.trim()} is already used ${incomeReceiptTaken}.`
                   : undefined
               }
               hint={
                 incomeForm.type === "debit" ? (
                   "Use the number of the receipt you are reversing."
-                ) : incomeNumbers.last ? (
+                ) : receiptHint?.last ? (
                   <LastNumberHint
-                    info={incomeNumbers}
+                    info={receiptHint}
                     value={incomeForm.receiptNumber}
                     onUse={(next) => setIncomeForm({ ...incomeForm, receiptNumber: next })}
                   />
@@ -2418,7 +3030,7 @@ export default function TransactionsPage() {
               <input
                 id="income-receipt"
                 type="text"
-                required
+                required={needsNumber}
                 value={incomeForm.receiptNumber}
                 onChange={(e) =>
                   setIncomeForm({
@@ -2434,95 +3046,112 @@ export default function TransactionsPage() {
 
           {incomeHeadField}
           {incomeAsksDuesOf && duesOfField(duesOf, setDuesOf)}
+          {interestNamesDeposit(incomeForm.incomeType) && interestOfField(interestOf, setInterestOf)}
 
-          <Field
-            label={membersOn ? "Paid by (members)" : "Paid by (member)"}
-            required={incomeMemberRequired || membersOn}
-            hint={
-              membersOn
-                ? "Everyone ticked gets an entry with the same details and their own receipt no."
-                : incomeMemberRequired
-                  ? undefined
-                  : "Optional for this head."
-            }
-          >
-            {incomeForm.type === "credit" && members.length > 1 && (
-              <div className="mb-2 flex flex-wrap gap-x-6 gap-y-1 text-sm">
-                <label className="flex cursor-pointer items-center gap-2">
-                  <input
-                    type="radio"
-                    name="income-members"
-                    checked={!bulk.members}
-                    onChange={() => setBulk((prev) => ({ ...prev, members: false, edits: {} }))}
-                  />
-                  One member
-                </label>
-                <label className="flex cursor-pointer items-center gap-2">
-                  <input type="radio" name="income-members" checked={bulk.members} onChange={startMembers} />
-                  Several members at once
-                </label>
-              </div>
-            )}
-            {membersOn ? (
-              <div className="rounded-lg border border-slate-200">
-                <div className="flex flex-wrap items-center gap-2 border-b border-slate-100 p-2">
-                  <input
-                    type="search"
-                    className="input h-9 min-w-0 flex-1"
-                    placeholder="Search by name, wing or flat no."
-                    aria-label="Search members"
-                    value={bulkSearch}
-                    onChange={(e) => setBulkSearch(e.target.value)}
-                  />
-                  <button
-                    type="button"
-                    className="link text-sm"
-                    onClick={() =>
-                      setBulk((prev) => ({ ...prev, memberIds: members.filter((m) => !m.exitDate).map((m) => m.id) }))
-                    }
-                  >
-                    Select all
-                  </button>
-                  {pickedIds.length > 0 && (
-                    <button type="button" className="link text-sm" onClick={() => setBulk((prev) => ({ ...prev, memberIds: [] }))}>
-                      Clear
+          {hasPayer(incomeForm.incomeType) && (
+            <Field
+              label={membersOn ? "Paid by (members)" : "Paid by (member)"}
+              required={incomeMemberRequired || membersOn}
+              hint={
+                membersOn
+                  ? "Everyone ticked gets an entry with the same details and their own receipt no."
+                  : incomeMemberRequired
+                    ? undefined
+                    : lastYearsDuesUnder(incomeForm.incomeType)
+                      ? `${lastYearsDuesUnder(incomeForm.incomeType)}: choose the member if it is for them.`
+                      : "Optional for this head."
+              }
+            >
+              {incomeForm.type === "credit" && members.length > 1 && (
+                <div className="mb-2 flex flex-wrap gap-x-6 gap-y-1 text-sm">
+                  <label className="flex cursor-pointer items-center gap-2">
+                    <input
+                      type="radio"
+                      name="income-members"
+                      checked={!bulk.members}
+                      onChange={() => setBulk((prev) => ({ ...prev, members: false, edits: {} }))}
+                    />
+                    One member
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-2">
+                    <input type="radio" name="income-members" checked={bulk.members} onChange={startMembers} />
+                    Several members at once
+                  </label>
+                </div>
+              )}
+              {membersOn ? (
+                <div className="rounded-lg border border-slate-200">
+                  <div className="flex flex-wrap items-center gap-2 border-b border-slate-100 p-2">
+                    <input
+                      type="search"
+                      className="input h-9 min-w-0 flex-1"
+                      placeholder="Search by name, wing or flat no."
+                      aria-label="Search members"
+                      value={bulkSearch}
+                      onChange={(e) => setBulkSearch(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="link text-sm"
+                      onClick={() =>
+                        setBulk((prev) => ({ ...prev, memberIds: members.filter((m) => !m.exitDate).map((m) => m.id) }))
+                      }
+                    >
+                      Select all
                     </button>
-                  )}
+                    {pickedIds.length > 0 && (
+                      <button type="button" className="link text-sm" onClick={() => setBulk((prev) => ({ ...prev, memberIds: [] }))}>
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                  <div className="max-h-56 overflow-y-auto p-1">
+                    {members
+                      .filter((m) => formatMemberLabel(m).toLowerCase().includes(bulkSearch.trim().toLowerCase()))
+                      .map((m) => (
+                        <label
+                          key={m.id}
+                          className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-sm hover:bg-slate-50"
+                        >
+                          <input type="checkbox" checked={bulk.memberIds.includes(m.id)} onChange={() => toggleMember(m.id)} />
+                          <span className="text-slate-900">{formatMemberLabel(m)}</span>
+                          {m.exitDate ? (
+                            <span className="text-xs text-slate-400">left {formatDate(m.exitDate)}</span>
+                          ) : null}
+                        </label>
+                      ))}
+                  </div>
+                  <div className="border-t border-slate-100 px-3 py-2 text-xs text-slate-600">
+                    {pickedIds.length} member{pickedIds.length === 1 ? "" : "s"} ticked
+                  </div>
                 </div>
-                <div className="max-h-56 overflow-y-auto p-1">
-                  {members
-                    .filter((m) => formatMemberLabel(m).toLowerCase().includes(bulkSearch.trim().toLowerCase()))
-                    .map((m) => (
-                      <label
-                        key={m.id}
-                        className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-sm hover:bg-slate-50"
-                      >
-                        <input type="checkbox" checked={bulk.memberIds.includes(m.id)} onChange={() => toggleMember(m.id)} />
-                        <span className="text-slate-900">{formatMemberLabel(m)}</span>
-                        {m.exitDate ? (
-                          <span className="text-xs text-slate-400">left {formatDate(m.exitDate)}</span>
-                        ) : null}
-                      </label>
-                    ))}
-                </div>
-                <div className="border-t border-slate-100 px-3 py-2 text-xs text-slate-600">
-                  {pickedIds.length} member{pickedIds.length === 1 ? "" : "s"} ticked
-                </div>
-              </div>
-            ) : (
-              <SearchableSelect
-                value={incomeForm.memberId}
-                onChange={(value) =>
-                  setIncomeForm({ ...incomeForm, memberId: value })
-                }
-                options={memberOptions}
-                placeholder="Select a member"
-                searchPlaceholder="Search members..."
-                emptyText="No members found"
-              />
-            )}
-          </Field>
+              ) : (
+                <SearchableSelect
+                  value={incomeForm.memberId}
+                  onChange={(value) =>
+                    setIncomeForm({ ...incomeForm, memberId: value })
+                  }
+                  options={memberOptions}
+                  placeholder="Select a member"
+                  searchPlaceholder="Search members..."
+                  emptyText="No members found"
+                />
+              )}
+            </Field>
+          )}
           {!membersOn && incomeMemberHint && <Alert tone="warning">{incomeMemberHint}</Alert>}
+          {asksPayer && (
+            <Field label="Received from, if not a member (optional)" htmlFor="income-payer" hint="The person or company the receipt is for.">
+              <input
+                id="income-payer"
+                type="text"
+                className="input"
+                maxLength={80}
+                value={incomeForm.payer}
+                onChange={(e) => setIncomeForm({ ...incomeForm, payer: e.target.value })}
+              />
+            </Field>
+          )}
 
           <div className="grid gap-4 sm:grid-cols-2">
             <Field label="Payment method" required>
@@ -2548,6 +3177,8 @@ export default function TransactionsPage() {
                 onChange={(bankId) => setIncomeForm({ ...incomeForm, bankId })}
               />
             )}
+            {!membersOn &&
+              referenceField("income-reference", incomeForm.paymentMethod, incomeForm.paymentRef, (paymentRef) => setIncomeForm({ ...incomeForm, paymentRef }))}
             {incomeForm.paymentMethod === "cheque" && !membersOn && (
               <Field label="Cheque no." htmlFor="income-cheque" required>
                 <input
@@ -2565,6 +3196,8 @@ export default function TransactionsPage() {
                 />
               </Field>
             )}
+            {incomeForm.paymentMethod === "cheque" && !membersOn && hasPayer(incomeForm.incomeType) &&
+              drawnOnField("income-drawn-on", incomeForm.drawnOn, (drawnOn) => setIncomeForm({ ...incomeForm, drawnOn }))}
           </div>
 
           <div className="grid gap-4 sm:grid-cols-2">
@@ -2595,26 +3228,39 @@ export default function TransactionsPage() {
                 placeholder="0.00"
               />
             </Field>
-            <Field
-              label="Entry type"
-              required
-              hint="Use Debit only to reverse an earlier receipt."
-            >
-              <SearchableSelect
-                value={incomeForm.type}
-                onChange={(value) =>
-                  setIncomeForm({
-                    ...incomeForm,
-                    type: value as "debit" | "credit",
-                  })
-                }
-                options={typeOptions}
-                placeholder="Select entry type"
-                searchPlaceholder="Search..."
-                emptyText="No types found"
-              />
-            </Field>
           </div>
+          {incomeForm.type === "debit" && (
+            <Alert
+              tone="warning"
+              title="This takes an earlier receipt back"
+              action={
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setIncomeForm({ ...incomeForm, type: "credit" })}>
+                  It is money received
+                </button>
+              }
+            >
+              The amount comes off the money received{headNeedsMember(incomeForm.incomeType) ? ", and the member owes it again" : ""}. For a cheque the bank
+              returned, close this form and press “Cheque bounced” beside its receipt.
+            </Alert>
+          )}
+
+          <Field label="Notes (optional)" htmlFor="income-notes" hint="Anything to remember about it. Shown in the cash book.">
+            <input
+              id="income-notes"
+              type="text"
+              className="input"
+              value={incomeForm.notes}
+              onChange={(e) => setIncomeForm({ ...incomeForm, notes: e.target.value })}
+            />
+          </Field>
+          {incomeForm.type === "credit" && !bulkOn && (
+            <p className="text-xs text-slate-500">
+              Money given back, or a receipt to be taken back?{" "}
+              <button type="button" className="link" onClick={() => setIncomeForm({ ...incomeForm, type: "debit" })}>
+                Take an earlier receipt back
+              </button>
+            </p>
+          )}
 
           {incomeForm.type === "credit" && fyMonths.length > 0 && (
             <fieldset className="rounded-lg border border-slate-200 p-3">
@@ -2673,6 +3319,16 @@ export default function TransactionsPage() {
                         ))}
                     </select>
                   </Field>
+                  <div className="col-span-2 flex flex-wrap gap-x-6 gap-y-2 text-sm">
+                    <label className="flex cursor-pointer items-center gap-2">
+                      <input type="radio" name="income-dates" checked={!bulk.oneDate} onChange={() => setBulk((prev) => ({ ...prev, oneDate: false }))} />
+                      Received every month (same day each month)
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-2">
+                      <input type="radio" name="income-dates" checked={bulk.oneDate} onChange={() => setBulk((prev) => ({ ...prev, oneDate: true }))} />
+                      Received together on the date above
+                    </label>
+                  </div>
                 </div>
               )}
             </fieldset>
@@ -2786,7 +3442,9 @@ export default function TransactionsPage() {
               )}
               <p className="text-xs text-slate-500">
                 {monthsOn
-                  ? "Each month gets its own entry, dated the same day of that month as the date above. "
+                  ? bulk.oneDate
+                    ? "Each month gets its own entry, all dated the date above, with the month each is for in its notes. "
+                    : "Each month gets its own entry, dated the same day of that month as the date above. "
                   : ""}
                 Receipt numbers follow on from the first; change any of them in the table.
                 {bulkCheque ? " Enter each member's cheque no." : ""}
@@ -2856,6 +3514,12 @@ export default function TransactionsPage() {
       <Modal
         isOpen={isExpenseModalOpen}
         onClose={closeExpense}
+        unsaved={
+          expenseBulk.months ||
+          typedIn(expenseForm, ["receiptNumber", "memberId", "reason", "amount", "chequeNumber"]) ||
+          typedIn({ ...details }, ["payee", "billNo", "billDate", "paymentRef"]) ||
+          typedIn({ ...deposit }, ["number", "bank"])
+        }
         size={expenseBulk.months ? "xl" : "md"}
         title={confirmingExpense ? "Check before adding" : "Add expense"}
         description={
@@ -2951,12 +3615,17 @@ export default function TransactionsPage() {
               />
             </Field>
             <Field
-              label={expenseBulk.months ? "First voucher no. (optional)" : "Receipt / voucher no. (optional)"}
+              label={expenseBulk.months ? "First voucher no. (optional)" : "Voucher no. (optional)"}
               htmlFor="expense-receipt"
+              error={
+                usedIn("expense", expenseForm.receiptNumber)
+                  ? `Voucher no. ${expenseForm.receiptNumber.trim()} is already used ${usedIn("expense", expenseForm.receiptNumber)}.`
+                  : undefined
+              }
               hint={
-                expenseNumbers.last ? (
+                voucherHint?.last ? (
                   <LastNumberHint
-                    info={expenseNumbers}
+                    info={voucherHint}
                     value={expenseForm.receiptNumber}
                     onUse={(next) => setExpenseForm({ ...expenseForm, receiptNumber: next })}
                   />
@@ -2971,7 +3640,7 @@ export default function TransactionsPage() {
                 value={expenseForm.receiptNumber}
                 onChange={(e) => setExpenseForm({ ...expenseForm, receiptNumber: e.target.value })}
                 className="input"
-                placeholder={expenseNumbers.next ? `e.g. ${expenseNumbers.next}` : "e.g. 001"}
+                placeholder={voucherHint?.next ? `e.g. ${voucherHint.next}` : "e.g. 001"}
               />
             </Field>
             <Field
@@ -2980,9 +3649,12 @@ export default function TransactionsPage() {
                   ? "Bill for each month, before TDS (₹)"
                   : expenseBulk.months
                     ? "Amount for each month (₹)"
-                    : "Amount (₹)"
+                    : Number(expenseTds.tdsAmount) > 0
+                      ? "Amount paid, after TDS (₹)"
+                      : "Amount paid (₹)"
               }
               htmlFor="expense-amount"
+              hint={expenseFromBill ? "Worked out from the bill: change “Bill amount” below." : undefined}
               required
             >
               <input
@@ -2991,55 +3663,60 @@ export default function TransactionsPage() {
                 inputMode="decimal"
                 required
                 step="0.01"
+                readOnly={expenseFromBill}
                 value={expenseForm.amount}
                 onChange={(e) =>
                   setExpenseForm({ ...expenseForm, amount: e.target.value })
                 }
-                className="input"
+                className={`input ${expenseFromBill ? "!bg-slate-100" : ""}`}
                 placeholder="0.00"
               />
             </Field>
           </div>
 
-          <Field
+          <HeadField
+            kind="expense"
             label="Expense head"
-            required
-            hint={expenseForm.expenseType === "Contra" ? contraHint : unpaidHint(expenseForm.expenseType)}
-          >
-            <SearchableSelect
-              value={expenseForm.expenseType}
-              onChange={(value) =>
-                setExpenseForm({
-                  ...expenseForm,
-                  expenseType: value,
-                })
-              }
-              options={expenseHeadOptions()}
-              placeholder="Select expense head"
-              searchPlaceholder="Search expense heads..."
-              emptyText="Not in the list. Bad debts and other provisions are entered in Adjustments."
-            />
-          </Field>
-          {asksDeposit && <DepositFields value={deposit} date={expenseForm.date} onChange={setDeposit} />}
+            hint={expenseForm.expenseType === "Contra" ? CONTRA_HINTS[expenseBulk.months ? "months" : "out"] : unpaidHint(expenseForm.expenseType)}
+            value={expenseForm.expenseType}
+            options={expenseHeadOptions()}
+            chart={chartNow}
+            place={expensePlace}
+            canPlace={canEditSociety}
+            onChange={(value, place) => {
+              setExpensePlace(place);
+              setExpenseForm({ ...expenseForm, expenseType: value });
+            }}
+          />
+          {refunding && refundField(expenseForm.memberId, (memberId) => setExpenseForm({ ...expenseForm, memberId }))}
+          {asksDeposit && <DepositFields value={deposit} date={expenseForm.date} funds={society?.accounts?.funds} onChange={setDeposit} />}
 
-          {expenseForm.expenseType !== "TDS Paid" && expenseForm.expenseType !== "Contra" && (
+          {expenseForm.expenseType !== "TDS Paid" && expenseForm.expenseType !== "Contra" && !refunding && (
             <TdsFields
               idPrefix="expense"
               vendors={vendors}
+              payees={payees}
+              payee={details.payee}
+              onPayee={(payee) => setDetails({ ...details, payee })}
               value={expenseTds}
               onChange={setExpenseTds}
+              amount={expenseForm.amount}
               onAmount={(amount) => setExpenseForm({ ...expenseForm, amount })}
               date={parseDDMMYYYY(expenseForm.date)}
               entries={transactions}
               yearStart={getFinancialYearRange(year?.year)?.start ?? 0}
               vendorsHref={`/society/${societyId}/year/${yearId}/vendors`}
               payeeOnly={expenseBulk.months}
+              gstOfEach={expenseBulk.sameAmount}
             />
           )}
+          {!expenseBulk.months && !NO_BILL.includes(expenseForm.expenseType) && billFields("expense", details, setDetails)}
           {expenseForm.expenseType === "TDS Paid" && (
             <Alert tone="info">
-              TDS paid to the government. Write the challan no. and the month it is for in Notes, e.g. “Challan
-              00123, BSR 0510308, TDS for May 2026”.
+              TDS paid to the government. Enter only the tax here. If the challan also has interest or a late fee, add
+              that part as a separate expense: type “Interest on TDS” as the expense head and choose Add. Write the
+              challan no., the bank&apos;s BSR code
+              and the month it is for in Notes, e.g. “Challan 00123, BSR 0510308, TDS for May 2026”.
             </Alert>
           )}
 
@@ -3048,8 +3725,8 @@ export default function TransactionsPage() {
             htmlFor="expense-notes"
             hint={
               expenseBulk.months
-                ? "Who was paid and what for. Each entry adds its month, e.g. “Watchman salary – May 2025”."
-                : "What it was for or who was paid. Shown in the cashbook."
+                ? "What it was for. Each entry adds its month, e.g. “Watchman salary – May 2025”."
+                : "What it was for. Shown in the cash book and on the voucher."
             }
           >
             <input
@@ -3065,7 +3742,7 @@ export default function TransactionsPage() {
           </Field>
 
           <div className="grid gap-4 sm:grid-cols-2">
-            <Field label="Payment method" required>
+            <Field label="Payment method" required hint={(!movesMoney && cashPaymentHint(expenseForm.paymentMethod, expenseForm.amount)) || undefined}>
               <SearchableSelect
                 value={expenseForm.paymentMethod}
                 onChange={(value) =>
@@ -3088,6 +3765,19 @@ export default function TransactionsPage() {
                 onChange={(bankId) => setExpenseForm({ ...expenseForm, bankId })}
               />
             )}
+            {movesMoney && (
+              <Field label="Put into" required hint="Both sides are saved together: out of the one, into the other.">
+                <SearchableSelect
+                  value={into}
+                  onChange={setMovedInto}
+                  options={intoOptions}
+                  placeholder="Where did it go?"
+                  searchPlaceholder="Search accounts..."
+                  emptyText="No other account"
+                />
+              </Field>
+            )}
+            {referenceField("expense-reference", expenseForm.paymentMethod, details.paymentRef, (paymentRef) => setDetails({ ...details, paymentRef }))}
             {expenseForm.paymentMethod === "cheque" && (
               <Field
                 label="Cheque no."
@@ -3387,6 +4077,7 @@ export default function TransactionsPage() {
       <Modal
         isOpen={isEditModalOpen}
         onClose={closeEdit}
+        unsaved={!!editStart && editNow !== editStart}
         title={
           editForm.transactionType === "income" ? "Edit income" : "Edit expense"
         }
@@ -3403,11 +4094,11 @@ export default function TransactionsPage() {
               />
             </Field>
             <Field
-              label="Receipt no."
+              label={editForm.transactionType === "income" ? "Receipt no." : "Voucher no. (optional)"}
               htmlFor="edit-receipt"
               error={
-                editReceiptTaken
-                  ? `Receipt no. ${editForm.receiptNumber.trim()} is already used this year.`
+                editNumberTaken
+                  ? `${editForm.transactionType === "income" ? "Receipt" : "Voucher"} no. ${editForm.receiptNumber.trim()} is already used ${editNumberTaken}.`
                   : undefined
               }
             >
@@ -3424,55 +4115,66 @@ export default function TransactionsPage() {
           </div>
 
           {editForm.transactionType === "income" && (
-            <Field
+            <HeadField
+              kind="income"
               label="Income head"
-              required
-              hint={editForm.incomeType === "Contra" ? contraHint : undefined}
-            >
-              <SearchableSelect
-                value={editForm.incomeType}
-                onChange={(value) =>
-                  setEditForm({
-                    ...editForm,
-                    incomeType: value,
-                  })
-                }
-                options={incomeTypeOptions.filter((o) => o.value !== FD_RENEWAL_HEAD || editForm.incomeType === FD_RENEWAL_HEAD)}
-                placeholder="Select income head"
-                searchPlaceholder="Search income heads..."
-                emptyText="No income heads found"
-              />
-            </Field>
+              hint={editForm.incomeType === "Contra" ? editContraHint : undefined}
+              value={editForm.incomeType}
+              options={incomeHeadOptions.filter((o) => o.value !== FD_RENEWAL_HEAD || editForm.incomeType === FD_RENEWAL_HEAD)}
+              chart={chartNow}
+              charges={charges}
+              place={editPlace}
+              canPlace={canEditSociety}
+              onChange={(value, place) => {
+                setEditPlace(place);
+                setEditForm({ ...editForm, incomeType: value });
+              }}
+            />
+          )}
+          {editingOther && (editForm.transactionType === "income" ? editForm.incomeType : editForm.expenseType) !== "Contra" && (
+            <label className="flex cursor-pointer items-start gap-2 rounded-lg bg-amber-50 p-3 text-sm text-amber-900">
+              <input type="checkbox" className="mt-0.5 h-4 w-4 shrink-0" checked={dropOther} onChange={(e) => setDropOther(e.target.checked)} />
+              <span>
+                Delete its other side too: {whereMoved(editingOther)} on {formatDate(editingOther.date)}. The money didn&apos;t move between cash and bank then.
+              </span>
+            </label>
           )}
           {editForm.transactionType === "income" && editAsksDuesOf && duesOfField(editDuesOf, setEditDuesOf)}
+          {editForm.transactionType === "income" && !editingTransaction?.endedFdId && interestNamesDeposit(editForm.incomeType) && interestOfField(editInterestOf, setEditInterestOf)}
 
           {editForm.transactionType === "expense" && (
-            <Field
+            <HeadField
+              kind="expense"
               label="Expense head"
-              required
-              hint={editForm.expenseType === "Contra" ? contraHint : undefined}
-            >
-              <SearchableSelect
-                value={editForm.expenseType}
-                onChange={(value) =>
-                  setEditForm({ ...editForm, expenseType: value })
-                }
-                options={expenseHeadOptions(true)}
-                placeholder="Select expense head"
-                searchPlaceholder="Search expense heads..."
-                emptyText="Not in the list. Bad debts and other provisions are entered in Adjustments."
-              />
-            </Field>
+              hint={editForm.expenseType === "Contra" ? editContraHint : undefined}
+              value={editForm.expenseType}
+              options={expenseHeadOptions(true)}
+              chart={chartNow}
+              place={editPlace}
+              canPlace={canEditSociety}
+              onChange={(value, place) => {
+                setEditPlace(place);
+                setEditForm({ ...editForm, expenseType: value });
+              }}
+            />
           )}
 
           {editForm.transactionType === "expense" &&
+            editForm.expenseType === ADVANCE_REFUND_EXPENSE_TYPE &&
+            refundField(editForm.memberId, (memberId) => setEditForm({ ...editForm, memberId }))}
+          {editForm.transactionType === "expense" &&
             editForm.expenseType !== "TDS Paid" &&
+            editForm.expenseType !== ADVANCE_REFUND_EXPENSE_TYPE &&
             editForm.expenseType !== "Contra" && (
               <TdsFields
                 idPrefix="edit"
                 vendors={vendors}
+                payees={payees}
+                payee={editDetails.payee}
+                onPayee={(payee) => setEditDetails({ ...editDetails, payee })}
                 value={editTds}
                 onChange={setEditTds}
+                amount={editForm.amount}
                 onAmount={(amount) => setEditForm({ ...editForm, amount })}
                 date={parseDDMMYYYY(editForm.date)}
                 entries={transactions}
@@ -3488,7 +4190,11 @@ export default function TransactionsPage() {
                 label="Paid by (member)"
                 required={editMemberRequired}
                 hint={
-                  editMemberRequired ? undefined : "Optional for this head."
+                  editMemberRequired
+                    ? undefined
+                    : lastYearsDuesUnder(editForm.incomeType)
+                      ? `${lastYearsDuesUnder(editForm.incomeType)}: choose the member if it is for them.`
+                      : "Optional for this head."
                 }
               >
                 <SearchableSelect
@@ -3500,10 +4206,11 @@ export default function TransactionsPage() {
                     setEditForm({
                       ...editForm,
                       memberId: value,
-                      memberName: selectedMember?.name || editForm.memberName,
+                      // Not from a member any more: their name goes too.
+                      memberName: selectedMember?.name || (memberById(editForm.memberId)?.name === editForm.memberName ? "" : editForm.memberName),
                     });
                   }}
-                  options={memberOptions}
+                  options={[...(editForm.memberId ? [{ value: "", label: "Not from a member" }] : []), ...memberOptions]}
                   placeholder="Select a member"
                   searchPlaceholder="Search members..."
                   emptyText="No members found"
@@ -3513,11 +4220,13 @@ export default function TransactionsPage() {
             </>
           )}
 
-          {editForm.transactionType === "income" ? (
+          {editForm.transactionType === "expense" && !NO_BILL.includes(editForm.expenseType) && billFields("edit", editDetails, setEditDetails)}
+
+          {editForm.transactionType === "income" && (
             <Field
               label="Name shown on the entry"
               htmlFor="edit-name"
-              hint="Filled in from the member you pick. Change it only if needed."
+              hint={editForm.memberId ? "Filled in from the member you pick. Change it only if needed." : "Who paid. The receipt has this name."}
             >
               <input
                 id="edit-name"
@@ -3529,19 +4238,18 @@ export default function TransactionsPage() {
                 className="input"
               />
             </Field>
-          ) : (
-            <Field label="Notes" htmlFor="edit-notes">
-              <input
-                id="edit-notes"
-                type="text"
-                value={editForm.reason}
-                onChange={(e) =>
-                  setEditForm({ ...editForm, reason: e.target.value })
-                }
-                className="input"
-              />
-            </Field>
           )}
+          <Field label={editForm.transactionType === "income" ? "Notes (optional)" : "Notes"} htmlFor="edit-notes">
+            <input
+              id="edit-notes"
+              type="text"
+              value={editForm.reason}
+              onChange={(e) =>
+                setEditForm({ ...editForm, reason: e.target.value })
+              }
+              className="input"
+            />
+          </Field>
 
           <div className="grid gap-4 sm:grid-cols-2">
             <Field label="Payment method" required>
@@ -3564,6 +4272,7 @@ export default function TransactionsPage() {
                 onChange={(bankId) => setEditForm({ ...editForm, bankId })}
               />
             )}
+            {referenceField("edit-reference", editForm.paymentMethod, editDetails.paymentRef, (paymentRef) => setEditDetails({ ...editDetails, paymentRef }))}
             {editForm.paymentMethod === "cheque" && (
               <Field label="Cheque no." htmlFor="edit-cheque" required>
                 <input
@@ -3581,21 +4290,29 @@ export default function TransactionsPage() {
                 />
               </Field>
             )}
+            {editForm.paymentMethod === "cheque" && editForm.transactionType === "income" && editForm.type !== "debit" && hasPayer(editForm.incomeType) &&
+              drawnOnField("edit-drawn-on", editDetails.drawnOn, (drawnOn) => setEditDetails({ ...editDetails, drawnOn }))}
           </div>
 
           <div className="grid gap-4 sm:grid-cols-2">
-            <Field label="Amount (₹)" htmlFor="edit-amount" required>
+            <Field
+              label={editForm.transactionType === "expense" ? (Number(editTds.tdsAmount) > 0 ? "Amount paid, after TDS (₹)" : "Amount paid (₹)") : "Amount (₹)"}
+              htmlFor="edit-amount"
+              hint={editFromBill ? "Worked out from the bill: change “Bill amount” above." : undefined}
+              required
+            >
               <input
                 id="edit-amount"
                 type="number"
                 inputMode="decimal"
                 required
                 step="0.01"
+                readOnly={editFromBill}
                 value={editForm.amount}
                 onChange={(e) =>
                   setEditForm({ ...editForm, amount: e.target.value })
                 }
-                className="input"
+                className={`input ${editFromBill ? "!bg-slate-100" : ""}`}
               />
             </Field>
           </div>
@@ -3624,8 +4341,10 @@ export default function TransactionsPage() {
       <Modal
         isOpen={cancelling !== null}
         onClose={() => setCancelling(null)}
-        title={`Cancel receipt ${cancelling?.receiptNumber || ""}?`}
-        description="The receipt keeps its number (so the series has no gap) but no longer counts in cash, the member's dues or reports. It shows as cancelled everywhere and can be restored."
+        title={`Cancel ${cancelledPaper} ${cancelling?.receiptNumber || ""}?`}
+        description={`The ${cancelledPaper} keeps its number (so the series has no gap) but no longer counts in ${
+          cancelledPaper === "voucher" ? "cash, the bank or the accounts" : "cash, the member's dues or reports"
+        }. It shows as cancelled everywhere and can be restored.`}
       >
         <form onSubmit={confirmCancel} className="space-y-4">
           {cancelling && (
@@ -3639,12 +4358,12 @@ export default function TransactionsPage() {
               className="input"
               value={cancelReason}
               onChange={(e) => setCancelReason(e.target.value)}
-              placeholder="e.g. Wrong amount written, re-issued as receipt 125"
+              placeholder={cancelledPaper === "voucher" ? "e.g. Cheque torn up, paid again with voucher 126" : "e.g. Wrong amount written, re-issued as receipt 125"}
               maxLength={200}
             />
           </Field>
           <p className="text-xs text-slate-500">
-            Entered by mistake (e.g. the same receipt entered twice)?{" "}
+            Entered by mistake (e.g. the same {cancelledPaper} entered twice)?{" "}
             <button
               type="button"
               className="link"
@@ -3660,10 +4379,10 @@ export default function TransactionsPage() {
           </p>
           <div className={footerClass}>
             <button type="button" className="btn btn-secondary" onClick={() => setCancelling(null)}>
-              Keep receipt
+              Keep {cancelledPaper}
             </button>
             <button type="submit" className="btn btn-danger" disabled={submitting}>
-              {submitting ? "Cancelling…" : "Cancel receipt"}
+              {submitting ? "Cancelling…" : `Cancel ${cancelledPaper}`}
             </button>
           </div>
         </form>
@@ -3674,7 +4393,11 @@ export default function TransactionsPage() {
         isOpen={bouncing !== null}
         onClose={() => setBouncing(null)}
         title="Cheque returned unpaid"
-        description="Adds a reversal on the date the bank returned the cheque, so the amount is due again from the member (and interest, if set, runs as if it was never paid). The receipt stays, marked bounced."
+        description={`Adds a reversal on the date the bank returned the cheque${
+          bouncing && !(bouncing.memberId && headNeedsMember(bouncing.incomeType || ""))
+            ? ": the money counts as not received."
+            : ", so the amount is due again from the member (and interest, if set, runs as if it was never paid)."
+        } The receipt stays, marked bounced.`}
       >
         <form onSubmit={confirmBounce} className="space-y-4">
           {bouncing && (
@@ -3683,6 +4406,20 @@ export default function TransactionsPage() {
               {bouncing.chequeNumber ? ` · Cheque ${bouncing.chequeNumber}` : ""} · received{" "}
               {formatDate(bouncing.date)}
             </p>
+          )}
+          {bouncedToo.length > 0 && (
+            <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+              <input
+                type="checkbox"
+                className="mt-1"
+                checked={bounceForm.others}
+                onChange={(e) => setBounceForm({ ...bounceForm, others: e.target.checked })}
+              />
+              <span>
+                The same cheque also paid {bouncedToo.length === 1 ? "receipt" : "receipts"} {bouncedToo.map((t) => t.receiptNumber || formatDate(t.date)).join(", ")} (
+                {formatMoney(bouncedToo.reduce((sum, t) => sum + t.amount, 0))}). Take {bouncedToo.length === 1 ? "it" : "them"} back too.
+              </span>
+            </label>
           )}
           <div className="grid gap-4 sm:grid-cols-2">
             <Field label="Returned on" required>
@@ -3756,6 +4493,23 @@ export default function TransactionsPage() {
             This {deleteKind} entry will be removed and will no longer count
             in the cashbook or ledger. This can&apos;t be undone.
           </p>
+          {undoing.length > 0 && (
+            <Alert tone="info">
+              The cheque counts as paid again
+              {undoing.length > 1 ? `, for all ${undoing.length} receipts it was for: ${undoing.map((t) => t.receiptNumber || formatDate(t.date)).join(", ")}` : ""}.
+            </Alert>
+          )}
+          {deletingOther && (
+            <Alert tone="info">
+              Its other side goes with it: {whereMoved(deletingOther)}.
+            </Alert>
+          )}
+          {undoneCharges && (
+            <label className="flex cursor-pointer items-start gap-2 text-sm text-slate-700">
+              <input type="checkbox" className="mt-1" checked={deleteCharges} onChange={(e) => setDeleteCharges(e.target.checked)} />
+              <span>Also delete the bank charges of {formatMoney(undoneCharges.amount)} entered with it</span>
+            </label>
+          )}
           {deletingDeposit && (
             <Alert tone="info">
               The fixed deposit entered with it

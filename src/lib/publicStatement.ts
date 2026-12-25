@@ -5,7 +5,7 @@
  * or last updated – never the society's other data – so it can be opened
  * without signing in. Stopping sharing deletes the copy.
  */
-import type { MemberStatement } from "@/lib/memberDues";
+import { type MemberStatement, getFinancialYearRange } from "@/lib/memberDues";
 
 export interface PublicStatementRow {
   /** Date (ms), null when unknown. */
@@ -115,6 +115,17 @@ export function buildPublicStatement(input: {
     updatedAt: input.now,
     updatedBy: input.by,
   };
+}
+
+/**
+ * The last day of the statement's year once it is over, else null. What was
+ * paid after it is in the next year's statement, so nothing is asked for here.
+ */
+export function finishedOn(yearLabel: string, now: number): number | null {
+  const range = getFinancialYearRange(yearLabel);
+  if (!range || now < range.end) return null;
+  const end = new Date(range.end);
+  return new Date(end.getFullYear(), end.getMonth(), 0).getTime();
 }
 
 export const statementUrl = (origin: string, token: string) => `${origin}/m/${token}`;

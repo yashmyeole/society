@@ -17,8 +17,8 @@ import {
   shownFigures,
   statementTable,
   tiedLines,
-  yearLabelBefore,
 } from "../../src/lib/finalStatements.ts";
+import { yearLabelBefore } from "../../src/lib/format.ts";
 
 const day = (s) => {
   const [d, m, y] = s.split("/").map(Number);
@@ -476,6 +476,11 @@ describe("balance sheet", () => {
       ["·Other deposits and interest added", null, 10000, 30000],
     ]);
     agrees(some);
+    // What the books added to a growing one is interest, and is called so.
+    const grown = fd("101", 10000, { startDate: day("01/01/2025"), payout: "cumulative" });
+    const interest = { j: { date: day("31/03/2026"), lines: [{ account: "investments", debit: 700, credit: 0 }, { account: "inc:F.D. Interest Received", debit: 0, credit: 700 }] } };
+    const withInterest = yearOf({ transactions: [...ENTRIES, ...placed], opening, fds: [grown, fds[0]], journals: interest }).bs;
+    assert.deepEqual(printed(withInterest, 4).at(-1), ["·Interest added to these deposits", null, 700, 30700]);
     // The register has more than the books: their one figure, with what changed it.
     const more = yearOf({ transactions: [...ENTRIES, ...placed], opening, fds: [...fds, fd("103", 45000)] }).bs;
     assert.deepEqual(printed(more, 2), [
@@ -484,6 +489,27 @@ describe("balance sheet", () => {
     ]);
     // None is listed: one figure too.
     assert.deepEqual(printed(yearOf({ opening, fds: [] }).bs, 1), [[name, 10000, null, 10000]]);
+  });
+
+  it("adds up, last year too, when the bank's interest differs from the register's by paise", () => {
+    const grown = { id: "g", bank: "First Bank", number: "77", principal: 10000, rate: 7, startDate: day("01/04/2024"), maturityDate: day("01/04/2027"), payout: "cumulative", status: "active" };
+    // The register works out 10,718.59; the bank's certificate said 10,719.
+    const opening = { ...OPENING, o9: { account: "investments", amount: 10719 } };
+    const { bs } = yearOf({ opening, fds: [grown], journals: { ...JOURNALS, j9: adjust("Interest", "investments", "inc:F.D. Interest", 770) } });
+    const line = bs.right.rows.find((r) => r.label.startsWith("Receipt no. 77"));
+    assert.deepEqual([line.previous, line.amount], [10719, 11489]);
+    assert.equal(bs.left.previousTotal, bs.right.previousTotal);
+    agrees(bs);
+    const locked = yearOf({ opening, fds: [grown], chart: { ...CHART, defaults: 3 } }).bs;
+    assert.ok(Math.abs(locked.left.previousTotal - locked.right.previousTotal) > 0.004, "locked before: as it was printed");
+  });
+
+  it("puts the number of shares beside the closing amount when some were added in the year", () => {
+    const members = [{ register: { shares: 10, shareValue: 500 } }, { register: { shares: 10, shareValue: 500 } }, { register: { shares: 10, shareValue: 500 } }];
+    const more = { members, transactions: [...ENTRIES, { ...expense("s1", "05/08/2025", 0, "x", "bank"), amount: 500, transactionType: "income", type: "credit", incomeType: "Shares Fee", expenseType: undefined }] };
+    const issued = (chart) => lines(yearOf({ ...more, chart }).bs.left).slice(1, 3);
+    assert.deepEqual(issued(CHART), [["·Issued and paid up", 1000, 1000, null], ["·Add: Current year (now 30 shares of ₹50 each)", null, 500, 1500]]);
+    assert.equal(issued({ ...CHART, defaults: 3 })[0][0], "·Issued and paid up: 30 shares of ₹50 each");
   });
 
   it("keeps last year's amount of a deposit that ended, and names the bank without a number", () => {
@@ -530,6 +556,10 @@ describe("balance sheet", () => {
       ["·Prepaid Insurance", null, 700, 1150],
     ]);
     agrees(bs);
+    // A head that says "Received" is still to be received here.
+    const received = { ...JOURNALS, j7: adjust("Interest on the deposit up to March", "accruedIncome", "inc:F.D. Interest Received", 450) };
+    const named = (more) => yearOf({ journals: received, ...more }).bs.right.rows.find((r) => / receivable$/.test(r.label)).label;
+    assert.equal(named(), "F.D. Interest receivable");
   });
 });
 
@@ -549,19 +579,20 @@ describe("a year still running", () => {
 describe("Word and Excel", () => {
   it("have the same columns, lines and totals as the page", () => {
     const { rp, ie, bs } = yearOf();
-    const table = statementTable(bs, "Sample Society");
+    const table = statementTable(bs, { name: "Sample Society" });
     assert.deepEqual(table.columns.map((c) => c.header), ["31/03/2025", "Liabilities", "", "31/03/2026", "31/03/2025", "Assets", "", "31/03/2026"]);
     assert.equal(table.rows.length, pairedRows(bs).length);
     assert.deepEqual(table.rows[1], [1000, "   Issued and paid up", null, 1000, 1500, "   Cash in hand", 2000, null]);
     assert.deepEqual(table.rows[2], [3000, "Reserve fund", null, 3000, 5000, "   First Bank", 4400, null]);
-    assert.match(table.notes.at(-1), /^Auditor\s+Chairman\s+Secretary\s+Treasurer$/, "a place for each signature");
+    assert.deepEqual(table.signatures.map((x) => x.name), ["Auditor", "Chairman", "Secretary", "Treasurer"], "a place for each signature");
+    assert.deepEqual(table.signatures.map((x) => x.above), [[], [], ["For Sample Society"], []]);
     assert.deepEqual(table.footer, [[549100, "Total", null, 550700, 549100, "Total", null, 550700]]);
-    assert.deepEqual(statementTable(rp, "S").columns.map((c) => c.header), ["Receipt", "Amount (₹)", "Payment", "Amount (₹)"]);
-    assert.deepEqual([rp, ie, bs].map((s) => !!statementTable(s, "S").landscape), [false, true, true]);
+    assert.deepEqual(statementTable(rp, { name: "S" }).columns.map((c) => c.header), ["Receipt", "Amount (₹)", "Payment", "Amount (₹)"]);
+    assert.deepEqual([rp, ie, bs].map((s) => !!statementTable(s, { name: "S" }).landscape), [false, true, true]);
     // In Word: the first upright, the other two sideways.
-    const xml = documentXml([rp, ie, bs].map((s) => statementTable(s, "Sample Society")));
+    const xml = documentXml([rp, ie, bs].map((s) => statementTable(s, { name: "Sample Society" })));
     assert.deepEqual([...xml.matchAll(/<w:pgSz[^>]*>/g)].map((m) => m[0].includes("landscape")), [false, true, true]);
-    [ie, rp].forEach((s) => assert.ok(statementTable(s, "S").rows.every((r) => r.length === statementTable(s, "S").columns.length)));
+    [ie, rp].forEach((s) => assert.ok(statementTable(s, { name: "S" }).rows.every((r) => r.length === statementTable(s, { name: "S" }).columns.length)));
   });
 });
 

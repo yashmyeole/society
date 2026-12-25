@@ -79,6 +79,21 @@ function putAt(base: unknown, keys: string[], value: unknown): unknown {
   return Object.keys(root).length ? root : null;
 }
 
+/**
+ * What was changed in a record, each field under its own path: the fields
+ * left alone aren't sent, so what someone else saved in them since the page
+ * was opened stays.
+ */
+export function changedPaths(path: string, before: object | null | undefined, after: object): Record<string, unknown> {
+  const [was, now] = [(before || {}) as Record<string, unknown>, after as Record<string, unknown>];
+  const text = (value: unknown) => JSON.stringify(cleanValue(value));
+  return Object.fromEntries(
+    [...new Set([...Object.keys(was), ...Object.keys(now)])]
+      .filter((key) => text(was[key]) !== text(now[key]))
+      .map((key) => [`${path}/${key}`, cleanValue(now[key])]),
+  );
+}
+
 /** The checked, merged updates to send to the database (see the top of the file). */
 export function prepareUpdates(updates: Record<string, unknown>): Record<string, unknown> {
   const entries = Object.entries(updates).map(([path, value]) => {

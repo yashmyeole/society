@@ -13,10 +13,25 @@
  * Income, expenditure, charges to members and the budget belong to their own
  * year and start afresh.
  */
-import { type AccountsResult, type ChartConfig, type OpeningBalanceItem, chartOfYear, closingAsOpening } from "@/lib/accounts";
+import {
+  type AccountsResult,
+  type ChartConfig,
+  type OpeningBalanceItem,
+  SYSTEM_ACCOUNTS,
+  accountInfo,
+  chartOfYear,
+  closingAsOpening,
+  closingGeneralFund,
+  isDebitNature,
+  notLinkedForward,
+  openingBookDifferences,
+  openingDifferences,
+} from "@/lib/accounts";
 import { type RatesOfYear, ratesOf } from "@/lib/assets";
-import { MAIN_BANK, bankBalances, bankOpenings } from "@/lib/banks";
+import { MAIN_BANK, bankBalances, bankOpenings, isBankLedger } from "@/lib/banks";
 import { cashBalances } from "@/lib/cash";
+import { formatDate } from "@/lib/dateFormat";
+import { formatMoney } from "@/lib/format";
 import {
   type DemandHead,
   type DuesMember,
@@ -25,6 +40,7 @@ import {
   hasAnyDemand,
   membersCarriedForward,
 } from "@/lib/memberDues";
+import { isMembersMoney } from "@/lib/openingDues";
 import type { YearData, YearTransaction } from "@/lib/useYearData";
 import { accountsOfYear, statementsOfYear } from "@/lib/yearBooks";
 
@@ -104,4 +120,156 @@ export function carriedFromRecords(
   const { statements, demands } = statementsOfYear(last, members, transactions, records.legacyOpening);
   const accounts = accountsOfYear(last, transactions, { statements, demands }, chart, now);
   return accounts && carriedForward({ last, accounts, transactions, statements, demands, members, chart, yearLabel });
+}
+
+// ---------------------------------------------------------------------------
+// Last year's closing beside this year's opening
+// ---------------------------------------------------------------------------
+
+const round2 = (n: number) => Math.round(n * 100) / 100 || 0;
+
+/** openingFrom of a year whose opening figures were typed from a printed balance sheet. */
+export const TYPED_OPENINGS = "typed";
+
+type YearWithOpenings = Partial<Pick<YearData, "createdAt" | "cashOpeningBalance" | "openingBalances" | "openingFrom" | "bankOpeningBalance" | "bankOpenings" | "memberDues">>;
+
+/**
+ * It is known that this year's opening figures were typed from a printed
+ * (audited) balance sheet, not brought forward. They then outrank the books
+ * of the year before: when the two differ, those aren't entered in full yet,
+ * or not right.
+ */
+export function openingsTyped(year: YearWithOpenings): boolean {
+  // Bringing forward leaves the Income & Expenditure A/c to be worked out.
+  if (Object.values(year.openingBalances || {}).some((o) => o?.account === "generalFund")) return true;
+  return year.openingFrom === TYPED_OPENINGS;
+}
+
+/**
+ * It can't be known: the older year was added after this one had its figures,
+ * and those of years from before openingFrom was kept may have been brought
+ * forward since, or typed. Then only the treasurer can say (OpeningsQuestion).
+ */
+export function openingsUnsure(year: YearWithOpenings, last: Pick<YearData, "id" | "createdAt">): boolean {
+  if (openingsTyped(year) || year.openingFrom === last.id) return false;
+  const any =
+    Object.keys(year.openingBalances || {}).length > 0 ||
+    [year.cashOpeningBalance, ...Object.values(bankOpenings(year as YearData)), ...Object.values(year.memberDues || {}).map((d) => d?.openingDue)].some(
+      (n) => Number(n),
+    );
+  // A year added after the one before it was filled in from it.
+  return any && (last.createdAt ?? 0) > (year.createdAt ?? 0);
+}
+
+export interface ClosingAndOpening {
+  account: string;
+  name: string;
+  side: "liabilities" | "assets";
+  /** What last year closed with, and what this year starts with: in the direction of its side. */
+  closing: number;
+  opening: number;
+  /** Opening less closing. */
+  difference: number;
+}
+
+/**
+ * Every balance last year closed with, or this year starts with, side by
+ * side: liabilities, assets, then the Income & Expenditure A/c.
+ */
+export function openingAgainstClosing(previous: AccountsResult, current: AccountsResult, chart?: ChartConfig): ClosingAndOpening[] {
+  const lines = new Map<string, { closing: number; opening: number }>();
+  // Debits are positive here. Members' dues or advances as one amount and in the members' list are the same money.
+  const add = (id: string, part: "closing" | "opening", amount: number) => {
+    const account = isMembersMoney(accountInfo(id, chart)) ? "members" : id;
+    const line = lines.get(account) || { closing: 0, opening: 0 };
+    lines.set(account, { ...line, [part]: round2(line[part] + amount) });
+  };
+  const counts = (id: string) => id !== "generalFund" && !/^(inc|exp):/.test(id);
+  previous.balances.forEach((r, id) => counts(id) && add(id, "closing", id === "members" ? r.closing - previous.members.unlinked : r.closing));
+  const notLinked = notLinkedForward(previous);
+  if (notLinked) add(notLinked.account, "closing", notLinked.account === "notLinked" ? -notLinked.amount : notLinked.amount);
+  current.balances.forEach((r, id) => counts(id) && add(id, "opening", r.opening));
+
+  // Last year kept as one bank account, shared between several since: compared together.
+  const banks = [...lines.keys()].filter(isBankLedger);
+  const apart = (id: string) => Math.abs((lines.get(id)?.opening || 0) - (lines.get(id)?.closing || 0)) > 0.004;
+  if (banks.some(apart) && !openingBookDifferences(previous, current, chart).some((d) => isBankLedger(d.account))) {
+    banks.forEach((id) => {
+      const line = lines.get(id);
+      lines.delete(id);
+      add("bank", "closing", line?.closing || 0);
+      add("bank", "opening", line?.opening || 0);
+    });
+  }
+
+  const order = Object.keys(SYSTEM_ACCOUNTS);
+  const rows = [...lines].flatMap(([account, line]): ClosingAndOpening[] => {
+    if (Math.abs(line.closing) < 0.005 && Math.abs(line.opening) < 0.005) return [];
+    const info = accountInfo(account, chart);
+    const asset = isDebitNature(info.type);
+    const [closing, opening] = [line.closing, line.opening].map((n) => round2(asset ? n : -n));
+    const name = account === "members" ? "Members' dues less advances" : info.name;
+    return [{ account, name, side: asset ? "assets" : "liabilities", closing, opening, difference: round2(opening - closing) }];
+  });
+  const place = (r: ClosingAndOpening) => {
+    const at = order.indexOf(isBankLedger(r.account) ? "bank" : r.account);
+    // The society's own: funds after the reserve fund, other items before what is unpaid, or owed by members.
+    const own = /^(fund|reserve):/.test(r.account) ? order.indexOf("reserveFund") + 0.5 : order.indexOf(r.side === "assets" ? "members" : "payables") - 0.5;
+    return (r.side === "assets" ? 1000 : 0) + (at < 0 ? own : at);
+  };
+  rows.sort((a, b) => place(a) - place(b));
+  const closing = closingGeneralFund(previous);
+  const opening = current.openingGeneralFund;
+  return [
+    ...rows,
+    { account: "generalFund", name: "Income & Expenditure A/c", side: "liabilities", closing, opening, difference: round2(opening - closing) },
+  ];
+}
+
+/**
+ * What differs, as Final accounts lists it: opening balances, and what comes
+ * from the cash book and the members' accounts. A part of last year's dues in
+ * one amount that was entered for a member makes the one less and the other
+ * more: that is no difference while the two together are what it closed with.
+ */
+export function openingsApart(previous: AccountsResult, current: AccountsResult, opening: Record<string, OpeningBalanceItem> | null | undefined, chart?: ChartConfig) {
+  const items = openingDifferences(previous, opening, chart);
+  const books = openingBookDifferences(previous, current, chart);
+  const dues = openingAgainstClosing(previous, current, chart).find((r) => r.account === "members");
+  if (!books.some((d) => d.account === "members") || Math.abs(dues?.difference || 0) > 0.004) return { items, books };
+  return { items: items.filter((d) => !isMembersMoney(accountInfo(d.account, chart))), books: books.filter((d) => d.account !== "members") };
+}
+
+/** They agree. Paise don't count: a printed balance sheet is often in whole rupees. */
+export const closesWithOpenings = (rows: ClosingAndOpening[]): boolean => rows.every((r) => Math.abs(r.difference) < 1);
+
+// ---------------------------------------------------------------------------
+// Receipts linked to no member
+// ---------------------------------------------------------------------------
+
+/** The entries that went to the members' account and are in no member's ledger. */
+export function notLinkedEntries<T extends { id: string }>(
+  accounts: AccountsResult,
+  statements: Map<string, MemberStatement>,
+  entries: T[],
+): T[] {
+  if (Math.abs(accounts.members.unlinked) < 0.005) return [];
+  const listed = new Set(Array.from(statements.values()).flatMap((s) => s.rows.map((r) => r.key)));
+  const ids = new Set(
+    accounts.postings
+      .filter((p) => p.source === "entry" && !listed.has(p.ref) && p.lines.some((l) => l.account === "members"))
+      .map((p) => p.ref),
+  );
+  return entries.filter((t) => ids.has(t.id));
+}
+
+/** "receipt no. 12 of 03/05/2025, Old Owner, ₹700.00; …" */
+export function notLinkedText(
+  entries: Array<{ date: number; amount: number; receiptNumber?: string; memberName?: string; type?: string; transactionType?: string }>,
+): string {
+  const shown = entries.slice(0, 5).map((t) => {
+    const what = t.transactionType === "expense" ? "payment" : t.type === "debit" ? "reversal" : "receipt";
+    return `${what}${t.receiptNumber ? ` no. ${t.receiptNumber}` : ""} of ${formatDate(t.date)}, ${t.memberName?.trim() || "no name"}, ${formatMoney(Number(t.amount) || 0)}`;
+  });
+  return `${shown.join("; ")}${entries.length > 5 ? `; and ${entries.length - 5} more` : ""}`;
 }

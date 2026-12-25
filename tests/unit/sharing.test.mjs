@@ -31,3 +31,10 @@ test("UPI links, QR codes and member statement links", () => {
   eq([snap.memberId, snap.dueNow, snap.rows[0].u, snap.rows[0].r, snap.payee], ["m1", 100, true, undefined, "S"], "snapshot");
   eq(JSON.stringify(snap).includes("undefined"), false, "no undefined (Firebase refuses it)");
 });
+
+test("a year that is over is shared as it stood on its last day", () => {
+  const at = (d, m, y) => new Date(y, m - 1, d).getTime();
+  assert.strictEqual(ps.finishedOn("2021-2022", at(31, 3, 2022)), null);
+  assert.strictEqual(ps.finishedOn("2021-2022", at(1, 4, 2022)), at(31, 3, 2022));
+  assert.strictEqual(ps.finishedOn("not a year", at(1, 4, 2022)), null);
+});

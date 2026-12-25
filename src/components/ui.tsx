@@ -1,6 +1,6 @@
 "use client";
 
-import type { ReactNode } from "react";
+import { type ReactNode, createContext, useId } from "react";
 import Link from "next/link";
 import { Icon, type IconName } from "@/components/Icon";
 
@@ -223,16 +223,20 @@ export function Alert({
   const icon: IconName =
     tone === "success" ? "check" : tone === "info" ? "info" : "alert";
   return (
-    <div className={`alert alert-${tone}`} role="status">
+    <div className={`alert alert-${tone} flex-wrap sm:flex-nowrap`} role="status">
       <Icon name={icon} className="mt-0.5 h-5 w-5" />
       <div className="min-w-0 flex-1">
         {title && <p className="font-semibold">{title}</p>}
         {children && <div className={title ? "mt-0.5" : ""}>{children}</div>}
       </div>
-      {action && <div className="shrink-0 self-center">{action}</div>}
+      {/* On a phone the buttons go below, so that the text keeps its width. */}
+      {action && <div className="w-full pl-8 sm:w-auto sm:shrink-0 sm:self-center sm:pl-0">{action}</div>}
     </div>
   );
 }
+
+/** The id a control of ours takes when its Field names none, so that a click on the label opens it and a screen reader says it. */
+export const FieldId = createContext<string | undefined>(undefined);
 
 /** Label + control + optional hint/error, for forms. */
 export function Field({
@@ -250,13 +254,14 @@ export function Field({
   required?: boolean;
   children: ReactNode;
 }) {
+  const own = useId();
   return (
     <div>
-      <label className="label" htmlFor={htmlFor}>
+      <label className="label" htmlFor={htmlFor ?? own}>
         {label}
         {required && <span className="ml-0.5 text-red-600">*</span>}
       </label>
-      {children}
+      <FieldId.Provider value={htmlFor ?? own}>{children}</FieldId.Provider>
       {error ? (
         <p className="mt-1.5 text-xs font-medium text-red-600">{error}</p>
       ) : (

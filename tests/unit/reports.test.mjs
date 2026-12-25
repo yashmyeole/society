@@ -60,8 +60,8 @@ test("bills, ageing, receipts & payments, dues control, demand register", () => 
   check('fully paid -> null', r.ageDues(stPaid, '2025-2026', asOf) === null);
   const stMid = d.buildYearStatements({ members: [a], yearLabel: '2025-2026', demands: heads, transactions: [], now: dt('20/06/2025') }).get('a');
   const ageMid = r.ageDues(stMid, '2025-2026', dt('20/06/2025'));
-  check('mid-year: future bills not counted', ageMid.total === 4200, ageMid.total);
-  check('mid-year buckets: Jun upTo1, May+Apr(+SF) 1-3', ageMid.buckets.upTo1 === 1000 && ageMid.buckets.upTo3 === 3200, JSON.stringify(ageMid.buckets));
+  check('mid-year: neither future bills nor future months of the yearly fund', ageMid.total === 3300 && ageMid.later === 900, ageMid.total);
+  check('mid-year buckets: Jun upTo1, May+Apr 1-3', ageMid.buckets.upTo1 === 1100 && ageMid.buckets.upTo3 === 2200, JSON.stringify(ageMid.buckets));
 
   const entries = [
     { date: dt('05/04/2025'), amount: 2200, transactionType: 'income', type: 'credit', paymentMethod: 'upi', incomeType: 'Member Contribution A/C' },
@@ -96,6 +96,9 @@ test("bills, ageing, receipts & payments, dues control, demand register", () => 
   check('April row: mnt 2000, sf 2400, received 2700', reg.rows[0].byHead.mnt === 2000 && reg.rows[0].byHead.sf === 2400 && reg.rows[0].received === 2700, JSON.stringify(reg.rows[0]));
   check('register total = demand + interest', Math.abs(reg.rows.reduce((s, x) => s + x.total, 0) - (26400 + dc.interest)) < 0.01);
 
+  const mid = r.buildDemandRegister(stList, '2025-2026', dt('20/06/2025'));
+  check('up to today: April to June and the yearly fund', mid.soFar.byHead.mnt === 6000 && mid.soFar.byHead.sf === 2400 && mid.soFar.received === 2700, JSON.stringify(mid.soFar));
+
   const rc = r.checkReceiptNumbers([
     pay('t1', 'a', '01/04/2025', 1, { receiptNumber: 'R-001' }),
     pay('t2', 'a', '02/04/2025', 1, { receiptNumber: 'R-002' }),
@@ -112,7 +115,7 @@ test("bills, ageing, receipts & payments, dues control, demand register", () => 
   check('used check', r.isReceiptNumberUsed([pay('t1', 'a', '01/04/2025', 1, { receiptNumber: '41' })], ' 41') && !r.isReceiptNumberUsed([pay('t1', 'a', '01/04/2025', 1, { receiptNumber: '41' })], '41', 't1'));
 
   const society = { name: 'S', state: 'Maharashtra', registrationNo: '', bankAccountNumber: '', upiId: '', gstin: '' };
-  const checks = r.buildChecks({ society, interest: d.normaliseInterest({ rate: 18 }), statements: stList, ageing: [ageA, ageB], duesControl: dc, receiptCheck: rc, lowestCash: low, openingMismatch: { bank: 10, cash: 0 }, formatMoney: f.formatMoney, formatDate: (n) => String(n) });
+  const checks = r.buildChecks({ society, interest: d.normaliseInterest({ rate: 18 }), statements: stList, ageing: [ageA, ageB], duesControl: dc, receiptCheck: rc, lowestCash: low, openingMismatch: [{ name: 'Bank', opening: 30, closing: 20 }], formatMoney: f.formatMoney, formatDate: (n) => String(n) });
   const ids = (tone) => checks.filter((x) => x.tone === tone).map((x) => x.id).sort().join();
   check('warnings', ids('warning') === 'cash,defaulters,interest,opening,receipts,unallocated', ids('warning'));
   check('gst ok under 7500', checks.find((x) => x.id === 'gst').tone === 'ok');

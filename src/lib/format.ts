@@ -5,14 +5,18 @@ const inr = new Intl.NumberFormat("en-IN", {
 
 /** 123456.5 -> "1,23,456.50" (Indian digit grouping). */
 export function formatAmount(value: number): string {
-  return inr.format(Number.isFinite(value) ? value : 0);
+  // Never "-0.00".
+  return inr.format(Number.isFinite(value) && Math.abs(value) >= 0.005 ? value : 0);
 }
 
 /** 123456.5 -> "₹1,23,456.50"; -500 -> "-₹500.00". */
 export function formatMoney(value: number): string {
-  const n = Number.isFinite(value) ? value : 0;
+  const n = Number.isFinite(value) && Math.abs(value) >= 0.005 ? value : 0;
   return `${n < 0 ? "-" : ""}₹${inr.format(Math.abs(n))}`;
 }
+
+/** The words alone, small, to compare names: "Sample Bank, Main Rd." and "sample bank main rd" are the same. In every script. */
+export const plainWords = (text: string | null | undefined): string => (text || "").toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, " ").trim();
 
 /** The oldest financial year that can be added starts in this year. */
 export const FIRST_FINANCIAL_YEAR = 1990;
@@ -95,4 +99,12 @@ export function formatMoneyShort(value: number): string {
 /** "April 2025" for a timestamp. */
 export function monthName(ms: number): string {
   return new Date(ms).toLocaleDateString("en-IN", { month: "long", year: "numeric" });
+}
+
+/** "2025-2026" → "2024-2025", "2025-26" → "2024-25". */
+export function yearLabelBefore(label: string): string {
+  const [, first, between, second] = label.match(/(\d{4})(\D+)(\d{2,4})/) || [];
+  if (first) return `${Number(first) - 1}${between}${String(Number(second) - 1).padStart(second.length, "0")}`;
+  const start = Number(label.match(/\d{4}/)?.[0]);
+  return start ? `${start - 1}-${start}` : "Last year";
 }

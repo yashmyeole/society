@@ -5,6 +5,7 @@ import { Icon } from "@/components/Icon";
 import { Modal } from "@/components/Modal";
 import { Alert } from "@/components/ui";
 import { saveChanges, saveErrorMessage } from "@/lib/audit";
+import { changedPaths } from "@/lib/updatePaths";
 import { type LastYearFigures, type LastYearHeads, lastYearFigures, typedLastYear } from "@/lib/finalStatements";
 import { formatMoney } from "@/lib/format";
 
@@ -54,22 +55,37 @@ export function LastYearDialog({
       heads[side].map((name) => ({ name, amount: String(typed[side].find((l) => l.label === name)?.amount ?? "") }));
     return { expenditure: start("expenditure"), income: start("income") };
   });
+  const [touched, setTouched] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
-  const change = (side: Side, index: number, value: Partial<Line>) =>
+  const change = (side: Side, index: number, value: Partial<Line>) => {
+    setTouched(true);
     setLines((all) => ({ ...all, [side]: all[side].map((l, i) => (i === index ? { ...l, ...value } : l)) }));
+  };
   const addLine = (side: Side) => setLines((all) => ({ ...all, [side]: [...all[side], { name: "", amount: "", own: true }] }));
 
   const total = (side: Side) => lines[side].reduce((s, l) => s + (Number(l.amount) || 0), 0);
   const excess = total("income") - total("expenditure");
 
+  // About forty lines of typing: Cancel asks too.
+  const cancel = () => {
+    if (!touched || window.confirm("Close without saving what you typed?")) onClose();
+  };
+
   const write = async (after: LastYearFigures | null) => {
+    const path = `financialYears/${yearId}/lastYearFigures`;
+    // Only the lines that changed: another one can have been saved on another computer meanwhile.
+    const updates = after ? changedPaths(path, figures, after) : figures ? { [path]: null } : {};
+    if (!Object.keys(updates).length) {
+      onSaved();
+      return;
+    }
     setBusy(true);
     setError("");
     try {
       await saveChanges(
-        { [`financialYears/${yearId}/lastYearFigures`]: after },
+        updates,
         {
           societyId,
           yearId,
@@ -111,8 +127,9 @@ export function LastYearDialog({
     <Modal
       isOpen
       onClose={onClose}
+      unsaved={touched}
       size="lg"
-      title={`Figures of ${label}`}
+      title={`Income & expenditure of ${label}`}
       description={`Copy them from the printed Income & Expenditure account of ${label}. Leave a head empty if it isn't there.`}
     >
       <form onSubmit={save} className="space-y-5">
@@ -174,7 +191,7 @@ export function LastYearDialog({
               Remove these figures
             </button>
           )}
-          <button type="button" className="btn btn-secondary" onClick={onClose}>
+          <button type="button" className="btn btn-secondary" onClick={cancel}>
             Cancel
           </button>
           <button type="submit" className="btn btn-primary" disabled={busy}>

@@ -8,7 +8,7 @@ import { READY_ASSETS } from "../../src/lib/assetNames.ts";
 import { assetRegister, fixedAssets, maybeAssets, proposedRate, ratesOf, usualRateFor } from "../../src/lib/assets.ts";
 import { bankAccounts, bankOpenings } from "../../src/lib/banks.ts";
 import { buildFinalStatements } from "../../src/lib/finalStatements.ts";
-import { SECTIONS, depositsTotal, isSurplusName, lastYearSheet, newItemProblem, rateProblem, receiptsProblem, savedSurplus, sheetTotals, sheetUpdates, surplusBalance } from "../../src/lib/lastYearSheet.ts";
+import { SECTIONS, depositsTotal, isSurplusName, lastYearSheet, newItemProblem, listedDues, rateProblem, receiptsProblem, resultsApart, savedSurplus, sheetTotals, sheetUpdates, surplusAmount, surplusBalance, surplusTyped } from "../../src/lib/lastYearSheet.ts";
 import { buildYearStatements, membersCarriedForward, membersOnFirstDay } from "../../src/lib/memberDues.ts";
 import { buildTallyBooks } from "../../src/lib/tally.ts";
 import { ledgerOf } from "../../src/components/LedgerTable.tsx";
@@ -524,6 +524,14 @@ describe("members' dues, one amount for each kind", () => {
     assert.equal(bs.right.previousTotal, bs.left.previousTotal);
     assert.deepEqual(fixedAssets(chart, accounts).map((a) => a.name), ["Motor pump"], "no fixed assets");
   });
+  it("keep what was entered for members out of them when the amount is typed again", () => {
+    const chart = { custom: { d: { name: "Member dues", side: "asset", group: "Members' dues" } } };
+    const saved = { account: "custom:d", amount: 4000, head: null, note: "", was: 7000, toMembers: 3000 };
+    const typed = (amount) => save(sheetOf({ ...YEAR, openingBalances: { o9: saved } }, chart), { "item:o9": { amount } }).updates;
+    assert.deepEqual(typed(4500), { "financialYears/y/openingBalances/o9": { ...saved, amount: 4500, was: 7500 } });
+    assert.deepEqual(typed(0), { "financialYears/y/openingBalances/o9": { ...saved, amount: 0, was: 3000 } }, "nothing is left of it");
+  });
+
   it("can't be entered twice, whatever words are around the name", () => {
     const { updates } = save(sheetOf(), {}, [add("Maintenance", 640)]);
     const { year, chart } = apply(YEAR, CHART, updates);
@@ -570,5 +578,83 @@ describe("fixed deposits by their receipts", () => {
     assert.match(problem(receipt("r-1", 7400)), /already in the F\.D\. register/);
     assert.match(problem(receipt("R-2", 7400), receipt("R-2", 5300)), /already in the F\.D\. register/);
     assert.match(problem(receipt("R-2", 7400, { start: "01/04/2020", maturity: "01/04/2021" })), /begins after 31\/03\/2020.*“Add expense”/);
+  });
+});
+
+describe("a deficit, typed without a sign", () => {
+  it("is chosen beside the amount, and a minus typed all the same means a deficit", () => {
+    assert.deepEqual(surplusTyped("500", false), { amount: "500", deficit: false });
+    assert.deepEqual(surplusTyped("500", true), { amount: "500", deficit: true });
+    assert.deepEqual(surplusTyped("-500", false), { amount: "500", deficit: true });
+    assert.deepEqual(surplusTyped("-500.50", true), { amount: "500.50", deficit: true });
+    assert.deepEqual(surplusTyped("", true), { amount: "", deficit: true });
+  });
+  it("is saved below zero; an empty box is not typed", () => {
+    assert.equal(surplusAmount({ amount: "500", deficit: true }), -500);
+    assert.equal(surplusAmount({ amount: "500", deficit: false }), 500);
+    assert.equal(surplusAmount({ amount: " ", deficit: true }), null);
+    assert.equal(surplusAmount({ amount: "0", deficit: true }), 0);
+    assert.equal(surplusBalance({ last: surplusAmount(surplusTyped("10700", false)), year: surplusAmount(surplusTyped("-500", false)) }), 10200);
+  });
+});
+
+describe("the same name on both sides", () => {
+  const land = (kind) => ({ kind, name: "Land & Building", head: "", amount: 100 });
+  it("is two items: the asset, and what the members gave for it", () => {
+    assert.equal(newItemProblem([land("asset"), land("owed")], sheetOf()), "");
+    const { updates } = save(sheetOf(), {}, [land("asset"), land("owed")]);
+    const now = apply(YEAR, CHART, updates);
+    const printed = booksOf(now.year, now.chart);
+    const rows = [printed.bs.left, printed.bs.right].map((side) => side.rows.filter((r) => r.label.includes("Land & Building")).length);
+    assert.deepEqual(rows, [1, 1]);
+    const lines = sheetOf(now.year, now.chart);
+    assert.equal(newItemProblem([land("asset")], lines).includes("already in the list"), true);
+  });
+  it("is still refused twice on one side", () => {
+    assert.match(newItemProblem([land("asset"), land("owned")], sheetOf()), /Land & Building is already in the list/);
+    assert.match(newItemProblem([land("owed"), land("unpaid")], sheetOf()), /Land & Building is already in the list/);
+  });
+});
+
+describe("members' dues the members' list has already", () => {
+  const list = listedDues([
+    { opening: 4000, parts: [{ name: "Maintenance", amount: 4000 }] },
+    { opening: 2500, parts: [{ name: "Maintenance dues", amount: 2000 }, { name: "Shed", amount: 500 }] },
+    { opening: -100, parts: [] },
+  ]);
+  const dues = (name, amount = 6000) => ({ kind: "dues", name, head: "", amount });
+  it("are known by kind", () => {
+    assert.deepEqual(list.map((l) => [l.kind, l.name, l.amount]), [["maintenance", "Maintenance", 6000], ["shed", "Shed", 500]]);
+    assert.deepEqual(listedDues([{ opening: 900, parts: [] }]), [{ kind: "", name: "", amount: 900 }]);
+  });
+  it("aren't added on top: the same kind, or a general amount beside any list", () => {
+    assert.match(newItemProblem([dues("Maintenance")], sheetOf(), list), /members' list already has Maintenance dues: ₹6,000\.00/);
+    assert.match(newItemProblem([dues("Members' dues")], sheetOf(), list), /members' list already has members' dues: ₹6,500\.00/);
+    assert.equal(newItemProblem([dues("Water")], sheetOf(), list), "");
+    assert.equal(newItemProblem([dues("Maintenance")], sheetOf()), "");
+    assert.equal(newItemProblem([dues("Maintenance", 0)], sheetOf(), list), "", "nothing typed");
+  });
+  it("nor typed on a line that is there from before", () => {
+    const chart = { ...CHART, custom: { ...CHART.custom, md: { name: "Member dues", side: "asset", createdAt: 9 } } };
+    const lines = sheetOf(YEAR, chart);
+    const line = lines.find((l) => l.dues);
+    const typed = (amount) => ({ [line.id]: { amount, head: "" } });
+    assert.match(newItemProblem([], lines, list, typed(6000)), /members' list already has members' dues: ₹6,500\.00/);
+    assert.equal(newItemProblem([], lines, list, typed(0)), "");
+    assert.equal(newItemProblem([], lines, [], typed(6000)), "");
+  });
+});
+
+describe("last year's two typed statements", () => {
+  const figures = { income: [{ amount: 60000 }], expenditure: [{ amount: 40000 }] };
+  it("are compared: the result of the year against “Current year”", () => {
+    assert.equal(resultsApart(figures, { last: 10000, year: 6200 }), 13800);
+    assert.equal(resultsApart(figures, { last: 10000, year: 20000 }), 0);
+    assert.equal(resultsApart(figures, { last: 10000, year: 20000.4 }), 0, "paise aside");
+    assert.equal(resultsApart(figures, { last: null, year: -20000 }), 40000);
+  });
+  it("only when both are typed", () => {
+    assert.equal(resultsApart(figures, { last: 10000, year: null }), null);
+    assert.equal(resultsApart({ income: [], expenditure: [] }, { last: 1, year: 2 }), null);
   });
 });

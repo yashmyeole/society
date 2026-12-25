@@ -221,7 +221,7 @@ describe("last year's dues member by member", () => {
 it("the Word, Excel and Tally files have the same figures", () => {
   const entries = [receipt("1", at(6, 4, 2021), 8400, DUES, "p"), receipt("3", at(10, 5, 2021), 9800, PREVIOUS_DUES_HEAD)];
   const y = yearOf({ entries, chart: LUMP, opening: LUMP_OPENING });
-  const table = statementTable(y.ie, "Test society");
+  const table = statementTable(y.ie, { name: "Test society" });
   table.rows.forEach((r) => assert.equal(r.length, table.columns.length));
   const cells = (label) => table.rows.find((r) => r.some((c) => typeof c === "string" && c.trim() === label));
   assert.ok(cells("Previous year's dues received").includes(9100), "what last year's balance sheet has");

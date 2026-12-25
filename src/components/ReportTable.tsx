@@ -44,7 +44,7 @@ export function ReportTable({
         </thead>
         <tbody>
           {table.rows.map((row, r) => (
-            <tr key={r}>{row.map((value, i) => cell(value, i, i))}</tr>
+            <tr key={r} className={table.headings?.includes(r) ? "keep-next" : undefined}>{row.map((value, i) => cell(value, i, i))}</tr>
           ))}
           {/*
            * The totals and the remarks are lines of the same body, not a

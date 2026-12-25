@@ -3,7 +3,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { buildAccounts, fdsHeldOn, fixedDeposits, headKey } from "../../src/lib/accounts.ts";
-import { FD_RENEWAL_PRESET, renewalProblem, renewalUpdates } from "../../src/lib/fdRenewal.ts";
+import { FD_RENEWAL_PRESET, addedToRenewal, renewalProblem, renewalUpdates } from "../../src/lib/fdRenewal.ts";
 import { FD_INTEREST_HEAD, FD_RENEWAL_HEAD, incomeTypeOptions } from "../../src/lib/transactionHeads.ts";
 
 const at = (d, m, y) => new Date(y, m - 1, d).getTime();
@@ -27,6 +27,15 @@ const books = (updates, chart = {}, transactions = []) =>
   });
 
 describe("renewing a fixed deposit", () => {
+  it("tells what was put in from the bank beside the old deposit and its interest", () => {
+    assert.equal(addedToRenewal(form()), 0);
+    assert.equal(addedToRenewal(form({ amount: 84740 })), 20000);
+    // The tax was taken off the interest before it was added; a part of the interest is in the books already.
+    assert.equal(addedToRenewal(form({ amount: 84366, tds: 374 })), 20000);
+    assert.equal(addedToRenewal(form({ amount: 84740, interest: 1740, counted: 2000 })), 20000);
+    assert.equal(addedToRenewal(form({ fd: null })), 0, "not in the register");
+    assert.equal(renewalProblem(form({ amount: 84740 }), RANGE), "");
+  });
   it("counts the interest as income and adds it to the deposits, with no money in the bank", () => {
     const { updates, summary } = save(form());
     const a = books(updates);
@@ -78,6 +87,29 @@ describe("renewing a fixed deposit", () => {
     assert.match(wrong({ maturityDate: at(4, 9, 2021) }), /new maturity date/);
     assert.match(wrong({ rate: NaN }), /interest rate/);
     assert.match(wrong({ fd: null, interest: 0 }), /Enter the interest/);
+  });
+
+  it("leaves out the interest the books have already", () => {
+    assert.equal(renewalProblem(form({ counted: 2100, interest: 1640 }), RANGE), "");
+    assert.match(renewalProblem(form({ counted: 2100, interest: 3740 }), RANGE), /2,100\.00 .* already, so only ₹1,640\.00/);
+  });
+
+  it("says where to correct that, and keeps it with the deposit's end", () => {
+    assert.match(renewalProblem(form({ counted: 3800, interest: 1640 }), RANGE), /correct “Interest already in the books”/);
+    assert.match(renewalProblem(form({ counted: -5 }), RANGE), /can't be less than zero/);
+    assert.equal(save(form({ counted: 2100, interest: 1640 })).updates["societies/s/fds/f1/closedWith"].counted, 2100);
+  });
+
+  it("counts the interest before the tax the bank took off", () => {
+    assert.equal(renewalProblem(form({ amount: 64366, interest: 3740, tds: 374 }), RANGE), "");
+    const a = books(save(form({ amount: 64366, interest: 3740, tds: 374 })).updates);
+    assert.deepEqual([a.surplus, a.balances.get("investments").closing, a.balances.get("tdsReceivable").closing], [3740, 64366, 374]);
+  });
+
+  it("refuses another deposit's number, a rate that can't be, and a day to come", () => {
+    assert.match(renewalProblem(form(), RANGE, ["t-2"]), /another F\.D\./);
+    assert.match(renewalProblem(form({ rate: 725 }), RANGE), /percentage/);
+    assert.match(renewalProblem(form(), RANGE, [], at(1, 8, 2021)), /still to come/);
   });
 
   it("interest the bank paid out is an ordinary receipt", () => {

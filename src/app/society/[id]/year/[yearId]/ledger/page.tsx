@@ -6,12 +6,16 @@ import { useParams } from "next/navigation";
 import { ref, get } from "firebase/database";
 import ExcelJS from "exceljs";
 import { db } from "@/lib/firebase";
+import { membersOfYear } from "@/lib/lockedMembers";
 import { useYearAccess } from "@/context/SocietyAccess";
 import { loadSocietyRecords, loadYearTransactions } from "@/lib/access";
+import { type ChartConfig, type OpeningBalanceItem, chartOfYear } from "@/lib/accounts";
 import { saveChanges, saveErrorMessage } from "@/lib/audit";
 import { activeEntries } from "@/lib/entries";
+import { DocumentHeader } from "@/components/DocumentHeader";
 import { SearchableSelect } from "@/components/SearchableSelect";
 import { StatementShare } from "@/components/StatementShare";
+import { InterestOffDialog } from "@/components/InterestOffDialog";
 import { WriteOffDialog } from "@/components/WriteOffDialog";
 import type { StatementLink } from "@/lib/publicStatement";
 import {
@@ -25,10 +29,16 @@ import {
   StatCard,
 } from "@/components/ui";
 import { Icon } from "@/components/Icon";
+import { societyOfBooks } from "@/lib/lockedYear";
+import { type OneAmount, duesAsOneAmount, forwardUpdates, interestPart, keptOut, moveFromOneAmount, oneAmountsForward, oneAmountsForwardText, openingChanged, openingMoved } from "@/lib/openingDues";
+import { normaliseSociety } from "@/lib/society";
 import { PREVIOUS_DUES_HEAD } from "@/lib/transactionHeads";
+import type { YearData, YearTransaction } from "@/lib/useYearData";
+import { accountsOfYear } from "@/lib/yearBooks";
 import { formatMoney } from "@/lib/format";
 import { formatDate } from "@/lib/dateFormat";
 import {
+  type DemandHead,
   type DuesMember,
   type DuesTransaction,
   type FlatStatement,
@@ -55,13 +65,18 @@ import {
   frequencyPer,
   hasAnyDemand,
   isFormerMember,
+  isInterestOn,
   isStatementRelevant,
+  lastDayToCome,
+  letOffWords,
   membersCarriedForward,
   membershipLabel,
   normaliseDemands,
   normaliseInterest,
   orderMembersByFlat,
+  otherEntry,
   paidUpToLabel,
+  keepsOldDues,
 } from "@/lib/memberDues";
 import {
   addDuesSummarySheet,
@@ -74,7 +89,8 @@ import {
 } from "@/lib/ledgerExcel";
 import { downloadWord } from "@/lib/docx";
 import { duesSummaryTable, flatStatementTable, flatSummaryTable, memberStatementTable } from "@/lib/ledgerWord";
-import { writeOffPath } from "@/lib/writeOffs";
+import { whenCharged } from "@/lib/charges";
+import { mostInterestOff, writeOffPath } from "@/lib/writeOffs";
 import { AutoDownload } from "@/components/AutoDownload";
 
 interface LedgerTransaction extends DuesTransaction {
@@ -98,6 +114,10 @@ interface FinancialYearRecord {
   personOpeningBalances?: Record<string, number>;
   /** Members' statements shared by link, by member id. */
   statementLinks?: Record<string, StatementLink>;
+  /** Last year's balance sheet: it can have the members' dues as one amount. */
+  openingBalances?: Record<string, OpeningBalanceItem>;
+  lock?: { lockedAt?: number } | null;
+  chartSnapshot?: ChartConfig | null;
 }
 
 interface FinancialYearEntry extends FinancialYearRecord {
@@ -107,6 +127,7 @@ interface FinancialYearEntry extends FinancialYearRecord {
 interface Society {
   name: string;
   address: string;
+  accounts?: ChartConfig;
 }
 
 interface MemberRecord {
@@ -185,6 +206,39 @@ const signedAmount = (t: DuesTransaction) =>
       : t.amount
     : -t.amount;
 
+/** "Maintenance ₹3,700.00, Interest on arrears ₹293.00" */
+const partsText = (parts: Array<{ name: string; amount: number }>) =>
+  parts.map((p) => `${p.name || "not said for what"} ${formatMoney(p.amount)}`).join(", ");
+
+/** A record with changes of saveChanges() made in it (paths below `base`), so that the page needn't be read again. */
+function withChanges<T extends object>(record: T, base: string, updates: Record<string, unknown>): T {
+  const next = structuredClone(record);
+  Object.entries(updates).forEach(([path, value]) => {
+    if (!path.startsWith(`${base}/`)) return;
+    const keys = path.slice(base.length + 1).split("/");
+    let at = next as Record<string, unknown>;
+    keys.slice(0, -1).forEach((key) => {
+      if (!at[key] || typeof at[key] !== "object") at[key] = {};
+      at = at[key] as Record<string, unknown>;
+    });
+    const last = keys[keys.length - 1];
+    if (value === null || value === undefined) delete at[last];
+    else at[last] = value;
+  });
+  return next;
+}
+
+/** On paper: closer together, so that a member's year fits on fewer pages. */
+const ledgerTable =
+  "table min-w-175 print:min-w-0 print:[&_td]:px-2! print:[&_td]:py-[0.2rem]! print:[&_td]:text-xs! print:[&_th]:px-2!";
+
+/** On a phone the amounts are off to the right. */
+const SlideHint = () => (
+  <p className="no-print sticky left-0 border-b border-slate-100 px-4 py-2 text-xs text-slate-600 md:hidden">
+    Slide the table to the left to see the amounts.
+  </p>
+);
+
 /** "Maintenance ₹500.00 per month" for a member's charge. */
 const describeCharge = (c: MemberCharge) =>
   `${c.name} ${formatMoney(c.amount)} ${frequencyPer(c.frequency)}${
@@ -193,13 +247,17 @@ const describeCharge = (c: MemberCharge) =>
       : c.source === "inherited"
         ? " (as seller)"
         : ""
-  }`;
+  }${whenCharged(c.amount, c)}`;
+
+/** From when a charge that is the same for every flat has its amount. */
+const when = (d: DemandHead) =>
+  whenCharged(d.amount, { ...d, earlier: Object.entries(d.earlier || {}).map(([until, e]) => ({ until, amount: e.amount })) });
 
 const transactionHeadOptions = (
   heads: Array<{ head: string; type: "income" | "expense" }>,
 ) =>
   heads.map((headData) => ({
-    value: headData.head,
+    value: `${headData.type}:${headData.head}`,
     label: `${headData.head} (${headData.type === "income" ? "Income" : "Expense"})`,
   }));
 
@@ -235,14 +293,18 @@ export default function LedgerPage() {
   const [duesForm, setDuesForm] = useState({
     openingAmount: "",
     openingType: "arrears" as "arrears" | "advance",
+    /** The part of it that is interest. */
+    interest: "",
+    /** The one amount it comes out of, when the balance sheet has several. */
+    from: "",
+    /** What the member's own account closed last year with; 0 until that is brought forward. */
+    closing: 0,
   });
 
   /** The member whose dues are being written off. */
   const [writingOff, setWritingOff] = useState("");
-
-  // Non-member opening balance editor
-  const [editingOpeningBalance, setEditingOpeningBalance] = useState(false);
-  const [tempOpeningBalance, setTempOpeningBalance] = useState<string>("");
+  /** The member whose interest is being taken off. */
+  const [interestOff, setInterestOff] = useState("");
 
   const resultsRef = useRef<HTMLDivElement>(null);
   const { ownerId, canEdit, canEditSociety } = useYearAccess();
@@ -251,11 +313,12 @@ export default function LedgerPage() {
     fetchData();
   }, [ownerId, societyId, yearId]);
 
-  const fetchData = async () => {
+  /** `quiet`: read again after a save, with the page (and an open window) staying as it is. */
+  const fetchData = async (quiet = false) => {
     if (!ownerId || !societyId || !yearId) return;
 
     try {
-      setLoading(true);
+      if (!quiet) setLoading(true);
 
       const societySnapshot = await get(ref(db, `societies/${societyId}`));
       if (societySnapshot.exists()) {
@@ -269,7 +332,7 @@ export default function LedgerPage() {
 
       // Members (including former members of transferred flats)
       const memberRecords = await loadSocietyRecords<MemberRecord>("members", societyId, ownerId);
-      const membersData: LedgerMember[] = memberRecords.map((value) => ({
+      const membersData: LedgerMember[] = membersOfYear(yearSnapshot.val() as FinancialYearRecord | null, memberRecords).map((value) => ({
         id: value.id,
         name: value.name || "",
         wing: value.wing || "",
@@ -345,6 +408,8 @@ export default function LedgerPage() {
   // ---------------------------------------------------------------------
 
   const yearLabel = year?.year || "";
+  /** A locked year keeps the name and address it was printed with. */
+  const profile = societyOfBooks(chartOfYear(year, society?.accounts), normaliseSociety(society));
   const demands = useMemo(() => normaliseDemands(year), [year]);
   const memberDues = useMemo(() => year?.memberDues || {}, [year]);
 
@@ -365,9 +430,15 @@ export default function LedgerPage() {
         legacyOpeningByName: legacyBalances[yearId],
         transactions: yearTransactions,
         interest,
+        asLocked: keepsOldDues(year),
       }),
-    [members, yearLabel, demands, memberDues, legacyBalances, yearId, yearTransactions, interest],
+    [members, yearLabel, demands, memberDues, legacyBalances, yearId, yearTransactions, interest, year],
   );
+  /** Members' dues and advances that last year's balance sheet has as one amount. */
+  const oneAmounts = useMemo(() => duesAsOneAmount(year?.openingBalances, chartOfYear(year, society?.accounts)), [year, society]);
+  /** The year isn't over: its closing balances have bills still to come. */
+  const lastDay = lastDayToCome(yearLabel);
+  const closingHeading = lastDay === null ? "Closing" : `On ${formatDate(lastDay)}, with bills to come`;
 
   const summaryStatements = useMemo(
     () =>
@@ -385,14 +456,18 @@ export default function LedgerPage() {
     let writtenOff = 0;
     let due = 0;
     let advance = 0;
+    let dueToday = 0;
+    let advanceToday = 0;
     summaryStatements.forEach((s) => {
       demand += s.demandTotal;
       paid += s.netPaid;
       writtenOff += s.writtenOff;
       if (s.closingDue > 0) due += s.closingDue;
       else advance += -s.closingDue;
+      dueToday += Math.max(s.dueAsOfToday, 0);
+      advanceToday += Math.max(-s.dueAsOfToday, 0);
     });
-    return { demand, paid, writtenOff, due, advance };
+    return { demand, paid, writtenOff, due, advance, dueToday, advanceToday };
   }, [summaryStatements]);
 
   // Year total of each demand head over all members.
@@ -422,11 +497,15 @@ export default function LedgerPage() {
   const flatTotals = useMemo(() => {
     let due = 0;
     let advance = 0;
+    let dueToday = 0;
+    let advanceToday = 0;
     flatStatements.forEach((f) => {
       if (f.closingDue > 0) due += f.closingDue;
       else advance += -f.closingDue;
+      dueToday += Math.max(f.dueAsOfToday, 0);
+      advanceToday += Math.max(-f.dueAsOfToday, 0);
     });
-    return { due, advance };
+    return { due, advance, dueToday, advanceToday };
   }, [flatStatements]);
 
   const memberNameSet = useMemo(
@@ -493,13 +572,15 @@ export default function LedgerPage() {
   // Plain income/expense ledger for a transaction head or non-member person
   const simpleLedger = useMemo(() => {
     if (selectedTransactionHead) {
+      // Donations received and a donation given have the same name.
+      const side = selectedTransactionHead.startsWith("income:") ? "income" : "expense";
+      const head = selectedTransactionHead.slice(side.length + 1);
+      const both = transactionHeads.filter((h) => h.head === head).length > 1;
       return {
-        title: selectedTransactionHead,
+        title: both ? `${head} (${side === "income" ? "Income" : "Expense"})` : head,
         opening: 0,
-        transactions: yearTransactions.filter((t) =>
-          t.transactionType === "income"
-            ? t.incomeType === selectedTransactionHead
-            : t.expenseType === selectedTransactionHead,
+        transactions: yearTransactions.filter(
+          (t) => t.transactionType === side && (side === "income" ? t.incomeType : t.expenseType) === head,
         ),
       };
     }
@@ -515,7 +596,7 @@ export default function LedgerPage() {
       };
     }
     return null;
-  }, [selectedTransactionHead, selectedOtherName, yearTransactions, otherOpeningBalance]);
+  }, [selectedTransactionHead, selectedOtherName, yearTransactions, transactionHeads, otherOpeningBalance]);
 
   const previousYear = useMemo(
     () =>
@@ -536,7 +617,6 @@ export default function LedgerPage() {
     setSelectedTransactionHead("");
     setFetched(false);
     setEditingDues(false);
-    setEditingOpeningBalance(false);
   };
 
   const selectHead = (value: string) => {
@@ -544,7 +624,6 @@ export default function LedgerPage() {
     setSelectedPerson("");
     setFetched(false);
     setEditingDues(false);
-    setEditingOpeningBalance(false);
   };
 
   const handleFetchLedger = () => {
@@ -611,18 +690,71 @@ export default function LedgerPage() {
     scrollToResults();
   };
 
+  /** What the members' accounts closed last year with; null without charges there: every payment would look like an advance. */
+  const closingOfLastYear = () => {
+    const prevDemands = normaliseDemands(previousYear);
+    if (!previousYear || !hasAnyDemand(prevDemands)) return null;
+    const prevStatements = buildYearStatements({
+      members: membersOfYear(previousYear, members),
+      yearLabel: previousYear.year,
+      demands: prevDemands,
+      memberDues: previousYear.memberDues || {},
+      legacyOpeningByName: legacyBalances[previousYear.id],
+      transactions: societyTransactions.filter(
+        (t) => t.yearId === previousYear.id,
+      ),
+      interest: normaliseInterest(previousYear.interest),
+      asLocked: keepsOldDues(previousYear),
+    });
+    return { prevDemands, prevStatements, ...membersCarriedForward(members, yearLabel, prevStatements, prevDemands) };
+  };
+
   const startEditDues = () => {
     if (!selectedMember || !selectedStatement) return;
     const opening = selectedStatement.openingDue;
     setDuesForm({
       openingAmount: opening ? String(Math.abs(opening)) : "",
       openingType: opening < 0 ? "advance" : "arrears",
+      interest: selectedStatement.openingInterest ? String(selectedStatement.openingInterest) : "",
+      from: oneAmounts.dues[0]?.name || "",
+      closing: memberDues[selectedMember.id]?.openingDue === undefined ? 0 : closingOfLastYear()?.dues[selectedMember.id]?.openingDue || 0,
     });
     setEditingDues(true);
   };
 
+  /**
+   * What the form for the opening balance would save. What a member owed comes
+   * out of the one amount last year's balance sheet has for all members, so
+   * that the total stays what the audited balance sheet says.
+   */
+  const openingPlan = (statement: MemberStatement) => {
+    const amount = Math.round((Number(duesForm.openingAmount) || 0) * 100) / 100;
+    const opening = duesForm.openingType === "advance" ? -amount : amount;
+    const change = openingMoved(statement.openingDue, opening, duesForm.closing, oneAmounts);
+    const one = { dues: oneAmounts.dues.find((d) => d.name === duesForm.from) || oneAmounts.dues[0], advances: oneAmounts.advances[0] };
+    const { parts } = openingChanged(
+      statement.openingParts || [],
+      opening,
+      Number(duesForm.interest) || 0,
+      change.dues > 0 ? one.dues?.name : undefined,
+    );
+    const moved = (["dues", "advances"] as const).flatMap((kind) =>
+      one[kind] ? [{ one: one[kind], change: change[kind], ...moveFromOneAmount(yearId, year?.openingBalances, one[kind], change[kind]) }] : [],
+    );
+    const shown = moved.filter((m) => Math.abs(m.change) > 0.004 || (m.one === one.advances) === (duesForm.openingType === "advance"));
+    return { opening, parts, moved, shown };
+  };
+  const oneAmountText = ({ one, change, left, beyond }: { one: OneAmount; change: number; left: number; beyond: number }) => {
+    const where = `“${one.name}”, which last year's balance sheet has as one amount`;
+    const more = beyond > 0 ? ` The members are then entered with ${formatMoney(beyond)} more than it held, so last year's total becomes ${formatMoney(beyond)} more. Check the amounts.` : "";
+    if (Math.abs(change) < 0.005) return `What you enter comes out of ${where} (${formatMoney(one.amount)} is left of it), so that it isn't counted twice.`;
+    const moved = Math.abs(left - one.amount);
+    if (change < 0) return `${moved > 0.004 ? formatMoney(moved) : "Nothing"} goes back to ${where}: ${left > 0 ? formatMoney(left) : "nothing"} is then left as one amount.${more}`;
+    return `${moved > 0.004 ? formatMoney(moved) : "Nothing"} comes out of ${where}. ${left > 0 ? formatMoney(left) : "Nothing"} is left as one amount.${more}`;
+  };
+
   const handleSaveDues = async () => {
-    if (!selectedMember) return;
+    if (!selectedMember || !selectedStatement) return;
     const amount = duesForm.openingAmount
       ? parseFloat(duesForm.openingAmount)
       : 0;
@@ -630,50 +762,43 @@ export default function LedgerPage() {
       alert("Please enter the opening balance as a positive amount");
       return;
     }
-    const openingDue = duesForm.openingType === "advance" ? -amount : amount;
+    if (duesForm.openingType === "arrears" && Number(duesForm.interest) > amount) {
+      alert("The interest can't be more than the whole amount.");
+      return;
+    }
+    const { opening: openingDue, parts, moved } = openingPlan(selectedStatement);
     const current = year?.memberDues?.[selectedMember.id];
-    // The interest part of a carried-forward balance only stays valid while
-    // the balance itself is unchanged.
-    const openingInterest =
-      current?.openingDue === openingDue ? (current?.openingInterest ?? null) : null;
-    // What it was for, kind by kind, was said of the old amount.
-    const openingParts = current?.openingDue === openingDue ? (current?.openingParts ?? null) : null;
+    const openingInterest = interestPart(parts) || null;
+    const openingParts = parts.length ? parts : null;
+    const taken = moved.filter((m) => Object.keys(m.updates).length);
     setSaving(true);
     try {
-      // Only these two fields change: other fields of the record (e.g. an
-      // old per-member maintenance rate the legacy setting uses) stay.
+      // Only these fields change: others of the record (e.g. an old
+      // per-member maintenance rate the legacy setting uses) stay.
       const base = `financialYears/${yearId}/memberDues/${selectedMember.id}`;
-      await saveChanges(
-        { [`${base}/openingDue`]: openingDue, [`${base}/openingInterest`]: openingInterest, [`${base}/openingParts`]: openingParts },
-        {
-          societyId,
-          yearId,
-          action: "update",
-          entity: "opening",
-          entityId: selectedMember.id,
-          summary: `Opening balance of ${selectedMember.name}: ${
-            openingDue < 0 ? `advance ${formatMoney(-openingDue)}` : `arrears ${formatMoney(openingDue)}`
-          }`,
-          before: { openingDue: current?.openingDue ?? null, openingInterest: current?.openingInterest ?? null },
-          after: { openingDue, openingInterest },
+      const updates: Record<string, unknown> = {
+        [`${base}/openingDue`]: openingDue,
+        [`${base}/openingInterest`]: openingInterest,
+        [`${base}/openingParts`]: openingParts,
+      };
+      taken.forEach((m) => Object.assign(updates, m.updates));
+      await saveChanges(updates, {
+        societyId,
+        yearId,
+        action: "update",
+        entity: "opening",
+        entityId: selectedMember.id,
+        summary: `Opening balance of ${selectedMember.name}: ${
+          openingDue < 0 ? `advance ${formatMoney(-openingDue)}` : `arrears ${formatMoney(openingDue)}`
+        }${taken.map((m) => `; “${m.one.name}” as one amount ${formatMoney(m.one.amount)} → ${formatMoney(m.left)}`).join("")}`,
+        before: {
+          openingDue: current?.openingDue ?? null,
+          openingInterest: current?.openingInterest ?? null,
+          ...Object.fromEntries(taken.map((m) => [m.one.name, m.one.amount])),
         },
-      );
-      setYear((prev) =>
-        prev
-          ? {
-              ...prev,
-              memberDues: {
-                ...(prev.memberDues || {}),
-                [selectedMember.id]: {
-                  ...(prev.memberDues?.[selectedMember.id] || {}),
-                  openingDue,
-                  openingInterest,
-                  openingParts,
-                },
-              },
-            }
-          : prev,
-      );
+        after: { openingDue, openingInterest, ...Object.fromEntries(taken.map((m) => [m.one.name, m.left])) },
+      });
+      setYear((prev) => (prev ? withChanges(prev, `financialYears/${yearId}`, updates) : prev));
       setEditingDues(false);
     } catch (error) {
       console.error("Error saving member dues:", error);
@@ -697,8 +822,11 @@ export default function LedgerPage() {
     });
 
   const undoWriteOff = async (member: DuesMember, writeOff: WriteOff, amount: number) => {
-    const { id, ...record } = writeOff;
-    if (!window.confirm(`Undo this write-off? ${member.name} will owe the ${formatMoney(amount)} again from ${formatDate(writeOff.date)}.`)) return;
+    const { id, ...shown } = writeOff;
+    // As it was entered: the ledger can show less of it.
+    const record = year?.memberDues?.[member.id]?.writeOffs?.[id] || shown;
+    const what = writeOff.interestOnly ? "Interest put back" : "Write-off undone";
+    if (!window.confirm(`${writeOff.interestOnly ? "Put this interest back" : "Undo this write-off"}? ${member.name} will owe the ${formatMoney(amount)} again from ${formatDate(writeOff.date)}.`)) return;
     setSaving(true);
     try {
       await saveChanges(
@@ -709,7 +837,7 @@ export default function LedgerPage() {
           action: "delete",
           entity: "write-off",
           entityId: id,
-          summary: `Write-off undone: ${member.name} owes ${formatMoney(amount)} of ${formatDate(writeOff.date)} again`,
+          summary: `${what}: ${member.name} owes ${formatMoney(amount)} of ${formatDate(writeOff.date)} again`,
           before: record,
         },
       );
@@ -722,109 +850,55 @@ export default function LedgerPage() {
     }
   };
 
-  const handleSaveOtherOpening = async () => {
-    if (!selectedOtherName) return;
-    const value = parseFloat(tempOpeningBalance);
-    if (isNaN(value)) {
-      alert("Please enter a valid number");
-      return;
-    }
-    const key = encodeDbKey(selectedOtherName);
-    setSaving(true);
-    try {
-      await saveChanges(
-        { [`financialYears/${yearId}/personOpeningBalances/${key}`]: value },
-        {
-          societyId,
-          yearId,
-          action: "update",
-          entity: "opening",
-          summary: `Opening balance of ${selectedOtherName}: ${formatMoney(value)}`,
-          after: { [selectedOtherName]: value },
-        },
-      );
-      setYear((prev) =>
-        prev
-          ? {
-              ...prev,
-              personOpeningBalances: {
-                ...(prev.personOpeningBalances || {}),
-                [key]: value,
-              },
-            }
-          : prev,
-      );
-      setEditingOpeningBalance(false);
-    } catch (error) {
-      console.error("Error saving opening balance:", error);
-      alert(saveErrorMessage(error));
-    } finally {
-      setSaving(false);
-    }
-  };
-
   const handleCarryForward = async () => {
     if (!previousYear) return;
-    const prevDemands = normaliseDemands(previousYear);
-    const prevDues = previousYear.memberDues || {};
-    if (!hasAnyDemand(prevDemands)) {
+    const closing = closingOfLastYear();
+    if (!closing) {
       alert(
-        `No demands are set for FY ${previousYear.year}. Open that year's Demands tab and add them first, otherwise every payment would look like an advance.`,
+        `No charges are set for FY ${previousYear.year}. Open Bills → Charges & interest of that year and add them first, otherwise every payment would look like an advance.`,
       );
       return;
     }
 
-    const prevStatements = buildYearStatements({
-      members,
-      yearLabel: previousYear.year,
-      demands: prevDemands,
-      memberDues: prevDues,
-      legacyOpeningByName: legacyBalances[previousYear.id],
-      transactions: societyTransactions.filter(
-        (t) => t.yearId === previousYear.id,
-      ),
-      interest: normaliseInterest(previousYear.interest),
-    });
-
-    const { dues, count, arrears, advance, interest: interestCarried } = membersCarriedForward(members, yearLabel, prevStatements, prevDemands);
-
+    const { prevDemands, prevStatements, dues, count, arrears, advance, interest: interestCarried } = closing;
     if (count === 0) {
       alert("No members to update.");
       return;
     }
+    // All members at once: their list takes the place of the one amount, unless last year's books have that too.
+    const lastBooks = accountsOfYear(
+      previousYear as unknown as YearData,
+      societyTransactions.filter((t) => t.yearId === previousYear.id) as unknown as YearTransaction[],
+      { statements: prevStatements, demands: prevDemands },
+      chartOfYear(previousYear, society?.accounts),
+      Date.now(),
+    );
+    const ones = oneAmountsForward(oneAmounts, (account) => lastBooks?.balances.get(account)?.closing || 0, { arrears, advance }, keptOut(statements, dues));
+    const onesText = oneAmountsForwardText(ones, formatMoney);
+    const changedOnes = [...ones.replaced, ...ones.back];
     const ok = window.confirm(
-      `Set opening balances of FY ${yearLabel} from the closing balances of FY ${previousYear.year}?\n\n` +
-        `${count} members\nArrears brought forward: ${formatMoney(arrears)}${
+      `Bring forward what each member owed or had paid ahead at the end of FY ${previousYear.year}?\n\n` +
+        `${count} members\nOwed: ${formatMoney(arrears)}${
           interestCarried > 0 ? ` (of which interest ${formatMoney(interestCarried)})` : ""
-        }\nAdvance brought forward: ${formatMoney(advance)}\n\n` +
-        "This replaces opening balances already entered for these members.",
+        }\nPaid in advance: ${formatMoney(advance)}\n\n` +
+        "This replaces what is entered for these members now." +
+        (onesText ? `\n\n${onesText}` : ""),
     );
     if (!ok) return;
 
     setSaving(true);
     try {
-      const paths: Record<string, unknown> = {};
-      Object.entries(dues).forEach(([memberId, d]) => {
-        paths[`financialYears/${yearId}/memberDues/${memberId}/openingDue`] = d.openingDue;
-        paths[`financialYears/${yearId}/memberDues/${memberId}/openingInterest`] = d.openingInterest;
-        paths[`financialYears/${yearId}/memberDues/${memberId}/openingParts`] = d.openingParts || null;
-      });
+      const paths = forwardUpdates(yearId, dues, ones, year?.openingBalances);
       await saveChanges(paths, {
         societyId,
         yearId,
         action: "update",
         entity: "opening",
-        summary: `Opening balances of ${count} members brought forward from FY ${previousYear.year}: arrears ${formatMoney(arrears)}, advance ${formatMoney(advance)}`,
+        summary: `Opening balances of ${count} members brought forward from FY ${previousYear.year}: arrears ${formatMoney(arrears)}, advance ${formatMoney(advance)}${onesText ? `. ${onesText}` : ""}`,
+        ...(changedOnes.length ? { before: Object.fromEntries(changedOnes.map((r) => [r.name, r.amount])) } : {}),
       });
-      setYear((prev) => {
-        if (!prev) return prev;
-        const nextDues = { ...(prev.memberDues || {}) };
-        Object.entries(dues).forEach(([memberId, d]) => {
-          nextDues[memberId] = { ...(nextDues[memberId] || {}), openingParts: null, ...d };
-        });
-        return { ...prev, memberDues: nextDues };
-      });
-      alert("Opening balances brought forward.");
+      setYear((prev) => (prev ? withChanges(prev, `financialYears/${yearId}`, paths) : prev));
+      alert(`Members' dues brought forward from FY ${previousYear.year}.`);
     } catch (error) {
       console.error("Error carrying balances forward:", error);
       alert(saveErrorMessage(error));
@@ -842,21 +916,21 @@ export default function LedgerPage() {
       const workbook = new ExcelJS.Workbook();
       const used = new Set<string>(["flat summary"]);
       addFlatSummarySheet(workbook, {
-        societyName: society?.name || "",
+        societyName: profile.name,
         yearLabel,
         flats: flatStatements,
       });
       flatStatements.forEach((flat) => {
         addFlatStatementSheet(workbook, {
           sheetName: uniqueSheetName(`Flat ${flat.location}`, used),
-          societyName: society?.name || "",
+          societyName: profile.name,
           yearLabel,
           flat,
         });
       });
       await downloadWorkbook(
         workbook,
-        `${society?.name}-All-Flats-Ledger-${yearLabel}.xlsx`,
+        `${profile.name}-All-Flats-Ledger-${yearLabel}.xlsx`,
       );
     } catch (error) {
       console.error("Download Error:", error);
@@ -873,7 +947,7 @@ export default function LedgerPage() {
       const workbook = new ExcelJS.Workbook();
       const used = new Set<string>(["dues summary"]);
       addDuesSummarySheet(workbook, {
-        societyName: society?.name || "",
+        societyName: profile.name,
         yearLabel,
         statements: summaryStatements,
       });
@@ -884,14 +958,14 @@ export default function LedgerPage() {
             `${location ? `${location} ` : ""}${statement.member.name}`,
             used,
           ),
-          societyName: society?.name || "",
+          societyName: profile.name,
           yearLabel,
           statement,
         });
       });
       await downloadWorkbook(
         workbook,
-        `${society?.name}-All-Members-Ledger-${yearLabel}.xlsx`,
+        `${profile.name}-All-Members-Ledger-${yearLabel}.xlsx`,
       );
     } catch (error) {
       console.error("Download Error:", error);
@@ -903,7 +977,7 @@ export default function LedgerPage() {
 
   /** Every member's (or flat's) account for the year in one Word file, a summary first. */
   const downloadAllWord = () => {
-    const name = society?.name || "Society";
+    const name = profile.name || "Society";
     if (view === "flat") {
       if (flatStatements.length === 0) {
         alert("No flats to download");
@@ -927,7 +1001,7 @@ export default function LedgerPage() {
 
   /** The account on screen as a Word file. */
   const downloadOneWord = () => {
-    const name = society?.name || "Society";
+    const name = profile.name || "Society";
     if (selectedFlat) {
       downloadWord([flatStatementTable(selectedFlat, name, yearLabel)], wordName(name, `Flat ${selectedFlat.location}`, yearLabel));
     } else if (selectedStatement) {
@@ -941,26 +1015,26 @@ export default function LedgerPage() {
       if (selectedFlat) {
         addFlatStatementSheet(workbook, {
           sheetName: "Flat Ledger",
-          societyName: society?.name || "",
+          societyName: profile.name,
           yearLabel,
           flat: selectedFlat,
         });
         await downloadWorkbook(
           workbook,
-          `${society?.name}-Flat-${selectedFlat.location}-Ledger-${yearLabel}.xlsx`,
+          `${profile.name}-Flat-${selectedFlat.location}-Ledger-${yearLabel}.xlsx`,
         );
         return;
       }
       if (selectedStatement) {
         addMemberStatementSheet(workbook, {
           sheetName: "Ledger",
-          societyName: society?.name || "",
+          societyName: profile.name,
           yearLabel,
           statement: selectedStatement,
         });
         await downloadWorkbook(
           workbook,
-          `${society?.name}-${selectedStatement.member.name}-Ledger-${yearLabel}.xlsx`,
+          `${profile.name}-${selectedStatement.member.name}-Ledger-${yearLabel}.xlsx`,
         );
         return;
       }
@@ -970,7 +1044,7 @@ export default function LedgerPage() {
       }
       addSimpleLedgerSheet(workbook, {
         sheetName: "Ledger",
-        societyName: society?.name || "",
+        societyName: profile.name,
         yearLabel,
         title: simpleLedger.title,
         openingBalance: simpleLedger.opening,
@@ -978,7 +1052,7 @@ export default function LedgerPage() {
       });
       await downloadWorkbook(
         workbook,
-        `${society?.name}-${simpleLedger.title}-Ledger-${yearLabel}.xlsx`,
+        `${profile.name}-${simpleLedger.title}-Ledger-${yearLabel}.xlsx`,
       );
     } catch (error) {
       console.error("Download Error:", error);
@@ -1030,6 +1104,10 @@ export default function LedgerPage() {
 
   const downloadButton = (
     <>
+      <button type="button" onClick={() => window.print()} className="btn btn-secondary btn-sm">
+        <Icon name="printer" />
+        Print
+      </button>
       {(selectedFlat || selectedStatement) && (
         <button type="button" onClick={downloadOneWord} className="btn btn-secondary btn-sm">
           <Icon name="file" />
@@ -1047,7 +1125,58 @@ export default function LedgerPage() {
     </>
   );
 
-  /** Per-head lines under the "Demand" stat card. */
+  /** Letterhead, on paper only. */
+  const printHeader = (title: string) => (
+    <div className="print-only pb-4">
+      <DocumentHeader society={profile} title={title} subtitle={`FY ${yearLabel}${lastDay === null ? "" : ` · as on ${formatDate(Date.now())}`}`} />
+    </div>
+  );
+
+  const transferNote = (net: number) =>
+    net !== 0 && (
+      <p className="mt-1 text-xs text-slate-500">
+        Includes {formatMoney(Math.abs(net))} {net > 0 ? "taken over" : "handed over"} on transfer
+      </p>
+    );
+
+  /** What is due so far, in a year that isn't over; and apart from it the bills still to come. */
+  const balanceCard = (s: MemberStatement | FlatStatement, all: string) => {
+    const status = balanceStatus(s.dueAsOfToday);
+    return (
+      <StatCard
+        label="Balance today"
+        value={s.todayPaidUpTo === undefined ? formatDueBalance(s.dueAsOfToday) : formatMoney(s.dueAsOfToday)}
+        tone={balanceTone(s.dueAsOfToday, s.todayPaidUpTo)}
+        hint={
+          s.todayPaidUpTo !== undefined
+            ? `${paidUpToLabel(s.todayPaidUpTo)} – this is for the months to come`
+            : all || (status === "due" ? "Owed to the society" : status === "advance" ? "Paid ahead" : "Everything due so far is paid")
+        }
+      >
+        <p className="mt-1 text-xs text-slate-600">
+          {closingHeading}: {formatDueBalance(s.closingDue)}
+        </p>
+        {writtenOffNote(s.writtenOff, [s])}
+        {!all && transferNote(s.transferNet)}
+      </StatCard>
+    );
+  };
+
+  /** Money that isn't dues: received, paid, or taken back again. */
+  const otherEntryCells = (t: DuesTransaction) => {
+    const { text, amount } = otherEntry(t);
+    return (
+      <>
+        <td>{text}</td>
+        <td>{t.receiptNumber || "—"}</td>
+        <td className={`num font-medium ${amount >= 0 ? "text-in" : "text-out"}`}>
+          {formatMoney(t.transactionType === "income" ? amount : -amount)}
+        </td>
+      </>
+    );
+  };
+
+  /** Per-head lines under "Charged this year". */
   const demandLines = (
     charges: ReadonlyArray<{ headId: string; name: string; demand: number }>,
   ) => {
@@ -1065,12 +1194,12 @@ export default function LedgerPage() {
     );
   };
 
-  /** Why opening + demand − paid isn't the closing balance. */
-  const writtenOffNote = (amount: number) =>
-    amount > 0 && <span className="mt-1 block text-xs font-normal text-slate-500">After {formatMoney(amount)} written off</span>;
+  /** Why opening + charged − paid isn't the closing balance. */
+  const writtenOffNote = (amount: number, accounts: Array<MemberStatement | FlatStatement>) =>
+    amount > 0 && <span className="mt-1 block text-xs font-normal text-slate-500 print:whitespace-normal">After {formatMoney(amount)} {letOffWords(accounts)}</span>;
 
   /** The column of what reduces the balance. */
-  const paidHeading = (writtenOff: number) => (writtenOff > 0 ? "Paid / written off" : "Paid");
+  const paidHeading = (s: MemberStatement | FlatStatement) => (s.writtenOff > 0 ? `Paid / ${letOffWords([s])}` : "Paid");
 
   const renderMemberLedger = (statement: MemberStatement) => {
     const { member } = statement;
@@ -1158,21 +1287,21 @@ export default function LedgerPage() {
           </Alert>
         )}
 
-        {!statement.charges.some((c) => c.amount > 0) && (
+        {!statement.charges.some((c) => c.demand > 0 || c.amount > 0) && (
           <Alert
             tone="warning"
             action={
               <Link href={demandsPath} className="btn btn-secondary btn-sm">
-                Add demands
+                Add charges
               </Link>
             }
           >
-            No demand is set for this member, so the ledger only shows
-            payments. Add demands to see dues and advances.
+            No charge is set for this member, so the ledger only shows
+            payments. Add charges to see dues and advances.
           </Alert>
         )}
 
-        <div className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
+        <div className="no-print grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
           <StatCard
             label="Opening balance"
             value={formatDueBalance(statement.openingDue)}
@@ -1186,7 +1315,7 @@ export default function LedgerPage() {
             }
           />
           <StatCard
-            label="Demand this year"
+            label="Charged this year"
             value={formatMoney(statement.demandTotal)}
           >
             {demandLines(statement.charges)}
@@ -1201,56 +1330,46 @@ export default function LedgerPage() {
                 : "Receipts towards dues"
             }
           />
-          <StatCard
-            label="Closing balance"
-            value={
-              statement.closingPaidUpTo === undefined
-                ? formatDueBalance(statement.closingDue)
-                : formatMoney(statement.closingDue)
-            }
-            tone={balanceTone(statement.closingDue, statement.closingPaidUpTo)}
-            hint={
-              statement.closingPaidUpTo !== undefined
-                ? `${paidUpToLabel(statement.closingPaidUpTo)} – this is for the months to come`
-                : closingStatus === "due"
-                  ? "Member owes the society"
-                  : closingStatus === "advance"
-                    ? "Paid more than demand – adjusted next year"
-                    : statement.writtenOff > 0
-                      ? "Nothing more is owed"
-                      : "Fully settled"
-            }
-          >
-            {statement.hasUpcomingDemand && (
-              <p className="mt-1 text-xs text-slate-600">
-                As of today:{" "}
-                <span
-                  className={`font-semibold ${balanceClass(statement.dueAsOfToday, statement.todayPaidUpTo)}`}
-                >
-                  {formatDueBalance(statement.dueAsOfToday, statement.todayPaidUpTo)}
-                </span>
-              </p>
-            )}
-            {writtenOffNote(statement.writtenOff)}
-            {statement.transferNet !== 0 && (
-              <p className="mt-1 text-xs text-slate-500">
-                Includes {formatMoney(Math.abs(statement.transferNet))}{" "}
-                {statement.transferNet > 0 ? "taken over" : "handed over"} on
-                transfer
-              </p>
-            )}
-          </StatCard>
+          {statement.hasUpcomingDemand ? (
+            balanceCard(statement, "")
+          ) : (
+            <StatCard
+              label="Closing balance"
+              value={
+                statement.closingPaidUpTo === undefined
+                  ? formatDueBalance(statement.closingDue)
+                  : formatMoney(statement.closingDue)
+              }
+              tone={balanceTone(statement.closingDue, statement.closingPaidUpTo)}
+              hint={
+                statement.closingPaidUpTo !== undefined
+                  ? `${paidUpToLabel(statement.closingPaidUpTo)} – this is for the months to come`
+                  : closingStatus === "due"
+                    ? "Member owes the society"
+                    : closingStatus === "advance"
+                      ? "Paid more than was charged – adjusted next year"
+                      : statement.writtenOff > 0
+                        ? "Nothing more is owed"
+                        : "Fully settled"
+              }
+            >
+              {writtenOffNote(statement.writtenOff, [statement])}
+              {transferNote(statement.transferNet)}
+            </StatCard>
+          )}
         </div>
 
-        <div id="ledger-content">
+        <div id="ledger-content" className="print-part">
+          {printHeader("Member's account")}
           <Section
             flush
+            className="print:border-0!"
             title={`Dues ledger – ${member.name}`}
             description={[formatMemberLocation(member), `FY ${yearLabel}`]
               .filter(Boolean)
               .join(" · ")}
             actions={
-              <div className="flex flex-wrap gap-2">
+              <div className="no-print flex flex-wrap gap-2">
                 <StatementShare
                   societyId={societyId}
                   yearId={yearId}
@@ -1262,7 +1381,7 @@ export default function LedgerPage() {
                   contactNumber={(member as LedgerMember).contactNumber}
                   email={(member as LedgerMember).email}
                   canShare={canEditSociety}
-                  onChanged={fetchData}
+                  onChanged={() => fetchData(true)}
                 />
                 {downloadButton}
                 {canEdit && balanceStatus(statement.dueAsOfToday) === "due" && statement.todayPaidUpTo === undefined && (
@@ -1270,18 +1389,24 @@ export default function LedgerPage() {
                     Write off dues
                   </button>
                 )}
+                {canEdit && mostInterestOff(statement, Date.now()) > 0 && (
+                  <button type="button" className="btn btn-ghost btn-sm" onClick={() => setInterestOff(member.id)}>
+                    Take off interest
+                  </button>
+                )}
               </div>
             }
           >
             <div className="overflow-x-auto">
-              <table className="table min-w-175">
+              <SlideHint />
+              <table className={ledgerTable}>
                 <thead>
                   <tr>
                     <th>Date</th>
                     <th>Particulars</th>
                     <th>Receipt</th>
-                    <th className="num">Demand</th>
-                    <th className="num">{paidHeading(statement.writtenOff)}</th>
+                    <th className="num">Charged</th>
+                    <th className="num">{paidHeading(statement)}</th>
                     <th className="num">Balance</th>
                   </tr>
                 </thead>
@@ -1318,7 +1443,7 @@ export default function LedgerPage() {
                         {row.writeOff && canEdit && (
                           <button
                             type="button"
-                            className="link ml-2"
+                            className="no-print link ml-2"
                             disabled={saving}
                             onClick={() => row.writeOff && undoWriteOff(member, row.writeOff, row.credit)}
                           >
@@ -1362,9 +1487,9 @@ export default function LedgerPage() {
                     </tr>
                   ))}
                 </tbody>
-                <tfoot>
+                <tfoot className="print:table-row-group">
                   <tr>
-                    <td colSpan={3}>Total / closing balance</td>
+                    <td colSpan={3}>{statement.hasUpcomingDemand ? "Total, with bills to come" : "Total / closing balance"}</td>
                     <td className="num text-slate-900">
                       {formatMoney(statement.debitTotal)}
                     </td>
@@ -1372,7 +1497,7 @@ export default function LedgerPage() {
                       {formatMoney(statement.creditTotal)}
                     </td>
                     <td
-                      className={`num ${balanceClass(statement.closingDue, statement.closingPaidUpTo)}`}
+                      className={`num ${statement.hasUpcomingDemand ? "" : balanceClass(statement.closingDue, statement.closingPaidUpTo)}`}
                     >
                       <Balance amount={statement.closingDue} paidUpTo={statement.closingPaidUpTo} />
                     </td>
@@ -1405,21 +1530,7 @@ export default function LedgerPage() {
                       <td className="whitespace-nowrap">
                         {formatDate(t.date)}
                       </td>
-                      <td>
-                        {t.transactionType === "income"
-                          ? `Received – ${t.incomeType || "Income"}`
-                          : `Paid – ${t.expenseType || "Expense"}`}
-                      </td>
-                      <td>{t.receiptNumber || "—"}</td>
-                      <td
-                        className={`num font-medium ${
-                          t.transactionType === "income"
-                            ? "text-in"
-                            : "text-out"
-                        }`}
-                      >
-                        {formatMoney(t.amount)}
-                      </td>
+                      {otherEntryCells(t)}
                     </tr>
                   ))}
                 </tbody>
@@ -1488,16 +1599,16 @@ export default function LedgerPage() {
             tone="warning"
             action={
               <Link href={demandsPath} className="btn btn-secondary btn-sm">
-                Add demands
+                Add charges
               </Link>
             }
           >
-            No demand is set for this flat, so the ledger only shows payments.
-            Add demands to see dues and advances.
+            No charge is set for this flat, so the ledger only shows payments.
+            Add charges to see dues and advances.
           </Alert>
         )}
 
-        <div className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
+        <div className="no-print grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
           <StatCard
             label="Opening balance"
             value={formatDueBalance(flat.openingDue)}
@@ -1505,7 +1616,7 @@ export default function LedgerPage() {
             hint={multi ? "All owners together" : "Brought forward"}
           />
           <StatCard
-            label="Demand this year"
+            label="Charged this year"
             value={formatMoney(flat.demandTotal)}
           >
             {demandLines(chargedHeads)}
@@ -1520,55 +1631,51 @@ export default function LedgerPage() {
                 : "Receipts towards dues"
             }
           />
-          <StatCard
-            label="Closing balance"
-            value={
-              flat.closingPaidUpTo === undefined
-                ? formatDueBalance(flat.closingDue)
-                : formatMoney(flat.closingDue)
-            }
-            tone={balanceTone(flat.closingDue, flat.closingPaidUpTo)}
-            hint={
-              flat.closingPaidUpTo !== undefined
-                ? `${paidUpToLabel(flat.closingPaidUpTo)} – this is for the months to come`
-                : multi
-                  ? "All owners together"
-                  : closingStatus === "due"
-                    ? "Owed to the society"
-                    : closingStatus === "advance"
-                      ? "Paid more than demand"
-                      : flat.writtenOff > 0
-                        ? "Nothing more is owed"
-                        : "Fully settled"
-            }
-          >
-            {flat.hasUpcomingDemand && (
-              <p className="mt-1 text-xs text-slate-600">
-                As of today:{" "}
-                <span
-                  className={`font-semibold ${balanceClass(flat.dueAsOfToday, flat.todayPaidUpTo)}`}
-                >
-                  {formatDueBalance(flat.dueAsOfToday, flat.todayPaidUpTo)}
-                </span>
-              </p>
-            )}
-            {writtenOffNote(flat.writtenOff)}
-          </StatCard>
+          {flat.hasUpcomingDemand ? (
+            balanceCard(flat, multi ? "All owners together" : "")
+          ) : (
+            <StatCard
+              label="Closing balance"
+              value={
+                flat.closingPaidUpTo === undefined
+                  ? formatDueBalance(flat.closingDue)
+                  : formatMoney(flat.closingDue)
+              }
+              tone={balanceTone(flat.closingDue, flat.closingPaidUpTo)}
+              hint={
+                flat.closingPaidUpTo !== undefined
+                  ? `${paidUpToLabel(flat.closingPaidUpTo)} – this is for the months to come`
+                  : multi
+                    ? "All owners together"
+                    : closingStatus === "due"
+                      ? "Owed to the society"
+                      : closingStatus === "advance"
+                        ? "Paid more than was charged"
+                        : flat.writtenOff > 0
+                          ? "Nothing more is owed"
+                          : "Fully settled"
+              }
+            >
+              {writtenOffNote(flat.writtenOff, [flat])}
+            </StatCard>
+          )}
         </div>
 
         {multi && (
           <Section
             flush
+            className="no-print"
             title="Owners"
             description="Each owner's own account. Click one to open their member ledger."
           >
             <div className="overflow-x-auto">
-              <table className="table min-w-175">
+              <SlideHint />
+              <table className={ledgerTable}>
                 <thead>
                   <tr>
                     <th>Member</th>
                     <th className="num">Opening</th>
-                    <th className="num">Demand</th>
+                    <th className="num">Charged</th>
                     <th className="num">Paid</th>
                     <th className="num">Closing</th>
                   </tr>
@@ -1613,7 +1720,7 @@ export default function LedgerPage() {
                           className={`num font-semibold ${balanceClass(o.closingDue, o.closingPaidUpTo)}`}
                         >
                           <Balance amount={o.closingDue} paidUpTo={o.closingPaidUpTo} />
-                          {writtenOffNote(o.writtenOff)}
+                          {writtenOffNote(o.writtenOff, [o])}
                           {settle && (
                             <span className="block text-xs font-normal text-slate-500">
                               to settle with this member
@@ -1629,23 +1736,26 @@ export default function LedgerPage() {
           </Section>
         )}
 
-        <div id="ledger-content">
+        <div id="ledger-content" className="print-part">
+          {printHeader("Flat account")}
           <Section
             flush
+            className="print:border-0!"
             title={`Flat ledger – ${flat.location}`}
             description={`${flatOwnersLabel(flat)} · FY ${yearLabel}`}
-            actions={downloadButton}
+            actions={<div className="no-print flex flex-wrap gap-2">{downloadButton}</div>}
           >
             <div className="overflow-x-auto">
-              <table className="table min-w-175">
+              <SlideHint />
+              <table className={ledgerTable}>
                 <thead>
                   <tr>
                     <th>Date</th>
                     {multi && <th>Member</th>}
                     <th>Particulars</th>
                     <th>Receipt</th>
-                    <th className="num">Demand</th>
-                    <th className="num">{paidHeading(flat.writtenOff)}</th>
+                    <th className="num">Charged</th>
+                    <th className="num">{paidHeading(flat)}</th>
                     <th className="num">Balance</th>
                   </tr>
                 </thead>
@@ -1719,16 +1829,16 @@ export default function LedgerPage() {
                     </tr>
                   ))}
                 </tbody>
-                <tfoot>
+                <tfoot className="print:table-row-group">
                   <tr>
-                    <td colSpan={multi ? 4 : 3}>Total / closing balance</td>
+                    <td colSpan={multi ? 4 : 3}>{flat.hasUpcomingDemand ? "Total, with bills to come" : "Total / closing balance"}</td>
                     <td className="num text-slate-900">
                       {formatMoney(flat.debitTotal)}
                     </td>
                     <td className="num text-in">
                       {formatMoney(flat.creditTotal)}
                     </td>
-                    <td className={`num ${balanceClass(flat.closingDue, flat.closingPaidUpTo)}`}>
+                    <td className={`num ${flat.hasUpcomingDemand ? "" : balanceClass(flat.closingDue, flat.closingPaidUpTo)}`}>
                       <Balance amount={flat.closingDue} paidUpTo={flat.closingPaidUpTo} />
                     </td>
                   </tr>
@@ -1762,21 +1872,7 @@ export default function LedgerPage() {
                         {formatDate(t.date)}
                       </td>
                       {multi && <td>{memberName}</td>}
-                      <td>
-                        {t.transactionType === "income"
-                          ? `Received – ${t.incomeType || "Income"}`
-                          : `Paid – ${t.expenseType || "Expense"}`}
-                      </td>
-                      <td>{t.receiptNumber || "—"}</td>
-                      <td
-                        className={`num font-medium ${
-                          t.transactionType === "income"
-                            ? "text-in"
-                            : "text-out"
-                        }`}
-                      >
-                        {formatMoney(t.amount)}
-                      </td>
+                      {otherEntryCells(t)}
                     </tr>
                   ))}
                 </tbody>
@@ -1800,7 +1896,7 @@ export default function LedgerPage() {
 
     return (
       <>
-        <div className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
+        <div className="no-print grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
           <StatCard label="Opening balance" value={formatMoney(ledger.opening)} />
           <StatCard
             label="Total income"
@@ -1819,15 +1915,18 @@ export default function LedgerPage() {
           />
         </div>
 
-        <div id="ledger-content">
+        <div id="ledger-content" className="print-part">
+          {printHeader("Ledger")}
           <Section
             flush
+            className="print:border-0!"
             title={`Ledger – ${ledger.title}`}
             description={`FY ${yearLabel}`}
-            actions={downloadButton}
+            actions={<div className="no-print flex flex-wrap gap-2">{downloadButton}</div>}
           >
             <div className="overflow-x-auto">
-              <table className="table min-w-175">
+              <SlideHint />
+              <table className={ledgerTable}>
                 <thead>
                   <tr>
                     <th>Date</th>
@@ -1842,7 +1941,7 @@ export default function LedgerPage() {
                     <tr className="bg-slate-50">
                       <td className="text-slate-400">—</td>
                       <td className="font-medium text-slate-900">
-                        Opening balance
+                        Opening balance (not part of the accounts)
                       </td>
                       <td className="num">{dash}</td>
                       <td className="num">{dash}</td>
@@ -1888,7 +1987,7 @@ export default function LedgerPage() {
                     );
                   })}
                 </tbody>
-                <tfoot>
+                <tfoot className="print:table-row-group">
                   <tr>
                     <td colSpan={2}>Total</td>
                     <td className="num text-in">{formatMoney(totalIncome)}</td>
@@ -1913,57 +2012,63 @@ export default function LedgerPage() {
     !!selectedStatement ||
     (!!simpleLedger && simpleLedger.transactions.length > 0);
 
+  /** Printed alone, without the other members' dues. */
+  const ledgerOpen = fetched && hasResults;
+
   return (
     <div className="page">
-      <PageHeader
-        title="Ledger"
-        description="Each member's dues – what was demanded vs what was paid – or the ledger of any income/expense head."
-        actions={
-          <>
-            <div className="segmented" role="group" aria-label="Ledger view">
-              {(["member", "flat"] as const).map((v) => (
-                <button
-                  key={v}
-                  type="button"
-                  onClick={() => changeView(v)}
-                  aria-pressed={view === v}
-                >
-                  {v === "member" ? "Member-wise" : "Flat-wise"}
-                </button>
-              ))}
-            </div>
-            <button
-              type="button"
-              onClick={downloadAllWord}
-              className="btn btn-secondary"
-              title={view === "flat" ? "Word file with a summary and every flat's account" : "Word file with a summary and every member's account"}
-            >
-              <Icon name="file" />
-              {view === "flat" ? "All flats (Word)" : "All members (Word)"}
-            </button>
-            <AutoDownload run={downloadAllWord} />
-            <button
-              type="button"
-              onClick={
-                view === "flat" ? downloadAllFlatsExcel : downloadAllMembersExcel
-              }
-              className="btn btn-secondary"
-              title={
-                view === "flat"
-                  ? "Excel file with a summary and every flat's ledger"
-                  : "Excel file with a summary and every member's ledger"
-              }
-            >
-              <Icon name="download" />
-              {view === "flat" ? "All flats (Excel)" : "All members (Excel)"}
-            </button>
-          </>
-        }
-      />
+      <div className="no-print">
+        <PageHeader
+          title="Ledger"
+          description="Each member's dues – what was charged and what was paid – or the ledger of any income or expense head."
+          actions={
+            <>
+              <div className="segmented" role="group" aria-label="Ledger view">
+                {(["member", "flat"] as const).map((v) => (
+                  <button
+                    key={v}
+                    type="button"
+                    onClick={() => changeView(v)}
+                    aria-pressed={view === v}
+                  >
+                    {v === "member" ? "Member-wise" : "Flat-wise"}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={downloadAllWord}
+                className="btn btn-secondary"
+                title={view === "flat" ? "Word file with a summary and every flat's account" : "Word file with a summary and every member's account"}
+              >
+                <Icon name="file" />
+                {view === "flat" ? "All flats (Word)" : "All members (Word)"}
+              </button>
+              <AutoDownload run={downloadAllWord} />
+              <button
+                type="button"
+                onClick={
+                  view === "flat" ? downloadAllFlatsExcel : downloadAllMembersExcel
+                }
+                className="btn btn-secondary"
+                title={
+                  view === "flat"
+                    ? "Excel file with a summary and every flat's ledger"
+                    : "Excel file with a summary and every member's ledger"
+                }
+              >
+                <Icon name="download" />
+                {view === "flat" ? "All flats (Excel)" : "All members (Excel)"}
+              </button>
+            </>
+          }
+        />
+      </div>
 
       <div className="space-y-6">
         {/* 1. Find a ledger */}
         <Section
+          className="no-print"
           title="Find a ledger"
           description={
             view === "flat"
@@ -2075,7 +2180,51 @@ export default function LedgerPage() {
                         </option>
                       </select>
                     </Field>
+                    {duesForm.openingType === "arrears" && (isInterestOn(interest) || !!selectedStatement.openingInterest) && (
+                      <Field label="Of which interest" htmlFor="ledger-opening-interest" hint="Interest earns no interest itself.">
+                        <input
+                          id="ledger-opening-interest"
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          inputMode="decimal"
+                          value={duesForm.interest}
+                          onChange={(e) => setDuesForm({ ...duesForm, interest: e.target.value })}
+                          className="input"
+                          placeholder="0.00"
+                        />
+                      </Field>
+                    )}
+                    {duesForm.openingType === "arrears" && oneAmounts.dues.length > 1 && (
+                      <Field label="Which dues are they?" htmlFor="ledger-opening-from">
+                        <select
+                          id="ledger-opening-from"
+                          value={duesForm.from}
+                          onChange={(e) => setDuesForm({ ...duesForm, from: e.target.value })}
+                          className="input"
+                        >
+                          {oneAmounts.dues.map((d) => (
+                            <option key={d.name} value={d.name}>
+                              {d.name} ({formatMoney(d.amount)})
+                            </option>
+                          ))}
+                        </select>
+                      </Field>
+                    )}
                   </div>
+                  {(() => {
+                    const plan = openingPlan(selectedStatement);
+                    const now = selectedStatement.openingParts || [];
+                    return (
+                      <div className="space-y-1 text-sm text-slate-700">
+                        {now.length > 0 && <p>Saved now: {partsText(now)}.</p>}
+                        {plan.parts.length > 0 && plan.opening !== selectedStatement.openingDue && <p>It becomes: {partsText(plan.parts)}.</p>}
+                        {plan.shown.map((m) => (
+                          <p key={m.one.name}>{oneAmountText(m)}</p>
+                        ))}
+                      </div>
+                    );
+                  })()}
                   <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
                     <button
                       type="button"
@@ -2122,10 +2271,10 @@ export default function LedgerPage() {
                             .filter((c) => c.amount > 0)
                             .map(describeCharge)
                             .join(" · ")}`
-                        : "No demand set for this member"}
+                        : "No charge set for this member"}
                       {" · "}
                       <Link href={demandsPath} className="link">
-                        Change in Demands
+                        {canEdit ? "Change the charges" : "See the charges"}
                       </Link>
                     </p>
                   </div>
@@ -2144,72 +2293,23 @@ export default function LedgerPage() {
             </div>
           )}
 
-          {/* Non-member opening balance */}
+          {/* Someone who isn't a member: an amount typed here before is only shown. */}
           {selectedOtherName && (
-            <div className="card-muted mt-4 p-4">
-              {editingOpeningBalance ? (
-                <div className="space-y-3">
-                  <Field
-                    label={`Opening balance for ${selectedOtherName}`}
-                    htmlFor="ledger-other-opening"
-                  >
-                    <input
-                      id="ledger-other-opening"
-                      type="number"
-                      step="0.01"
-                      inputMode="decimal"
-                      value={tempOpeningBalance}
-                      onChange={(e) => setTempOpeningBalance(e.target.value)}
-                      className="input sm:max-w-xs"
-                      placeholder="0.00"
-                      autoFocus
-                    />
-                  </Field>
-                  <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
-                    <button
-                      type="button"
-                      onClick={() => setEditingOpeningBalance(false)}
-                      className="btn btn-secondary btn-sm"
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleSaveOtherOpening}
-                      disabled={saving}
-                      className="btn btn-primary btn-sm"
-                    >
-                      {saving ? "Saving…" : "Save"}
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                  <div className="min-w-0">
-                    <p className="text-sm font-semibold text-slate-700">
-                      Opening balance for {selectedOtherName}
-                    </p>
-                    <p className="tabular mt-0.5 text-lg font-bold text-slate-900">
-                      {formatMoney(otherOpeningBalance(selectedOtherName))}
-                    </p>
-                  </div>
-                  {canEdit && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setTempOpeningBalance(
-                          String(otherOpeningBalance(selectedOtherName)),
-                        );
-                        setEditingOpeningBalance(true);
-                      }}
-                      className="btn btn-secondary btn-sm self-start"
-                    >
-                      <Icon name="edit" />
-                      Edit
-                    </button>
-                  )}
-                </div>
+            <div className="card-muted mt-4 space-y-1 p-4 text-sm text-slate-700">
+              {otherOpeningBalance(selectedOtherName) !== 0 && (
+                <p>
+                  Opening balance typed here before:{" "}
+                  <span className="tabular font-semibold text-slate-900">{formatMoney(otherOpeningBalance(selectedOtherName))}</span>. It is not part of
+                  the accounts.
+                </p>
               )}
+              <p>
+                Did the society still owe {selectedOtherName} something at the start of the year? Enter it in{" "}
+                <Link href={`/society/${societyId}/year/${yearId}/last-year`} className="link">
+                  Last year&apos;s figures
+                </Link>
+                , as an unpaid expense. Then it is in the accounts.
+              </p>
             </div>
           )}
 
@@ -2234,8 +2334,7 @@ export default function LedgerPage() {
                   icon="search"
                   title="Nothing to show"
                   description={`No transactions found for ${
-                    selectedTransactionHead ||
-                    selectedOtherName ||
+                    simpleLedger?.title ||
                     `this selection in FY ${yearLabel}`
                   }.`}
                 />
@@ -2253,7 +2352,8 @@ export default function LedgerPage() {
         {view === "flat" ? (
           <Section
             flush
-            title="Flat-wise demand vs collection"
+            className={ledgerOpen ? "no-print" : "print-wide"}
+            title="All flats: charged and paid"
             description={`FY ${yearLabel}. One line per flat; when a flat changed hands, all its owners of the year are added together. Click a flat to open its ledger.`}
           >
             {flatStatements.length === 0 ? (
@@ -2264,15 +2364,17 @@ export default function LedgerPage() {
               />
             ) : (
               <div className="overflow-x-auto">
-                <table className="table min-w-175">
+                <SlideHint />
+                <table className={ledgerTable}>
                   <thead>
                     <tr>
                       <th>Flat</th>
                       <th>Owner(s)</th>
                       <th className="num">Opening</th>
-                      <th className="num">Demand</th>
+                      <th className="num">Charged</th>
                       <th className="num">Paid</th>
-                      <th className="num">Closing</th>
+                      {lastDay !== null && <th className="num">Due today</th>}
+                      <th className="num print:whitespace-normal!">{closingHeading}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -2336,11 +2438,16 @@ export default function LedgerPage() {
                           <td className="num text-in">
                             {formatMoney(f.netPaid)}
                           </td>
+                          {lastDay !== null && (
+                            <td className={`num font-semibold ${balanceClass(f.dueAsOfToday, f.todayPaidUpTo)}`}>
+                              <Balance amount={f.dueAsOfToday} paidUpTo={f.todayPaidUpTo} />
+                            </td>
+                          )}
                           <td
-                            className={`num font-semibold ${balanceClass(f.closingDue, f.closingPaidUpTo)}`}
+                            className={`num ${lastDay === null ? `font-semibold ${balanceClass(f.closingDue, f.closingPaidUpTo)}` : "text-slate-600"}`}
                           >
                             <Balance amount={f.closingDue} paidUpTo={f.closingPaidUpTo} />
-                            {writtenOffNote(f.writtenOff)}
+                            {writtenOffNote(f.writtenOff, [f])}
                             {multi &&
                               f.owners
                                 .filter(
@@ -2369,14 +2476,20 @@ export default function LedgerPage() {
                       <td className="num text-in">
                         {formatMoney(summaryTotals.paid)}
                       </td>
-                      <td className="num">
-                        <span className="block text-out">
+                      {lastDay !== null && (
+                        <td className="num">
+                          <span className="block text-out">{formatMoney(flatTotals.dueToday)} Due</span>
+                          <span className="block text-in">{formatMoney(flatTotals.advanceToday)} Advance</span>
+                        </td>
+                      )}
+                      <td className={lastDay === null ? "num" : "num font-normal"}>
+                        <span className={lastDay === null ? "block text-out" : "block"}>
                           {formatMoney(flatTotals.due)} Due
                         </span>
-                        <span className="block text-in">
+                        <span className={lastDay === null ? "block text-in" : "block"}>
                           {formatMoney(flatTotals.advance)} Advance
                         </span>
-                        {writtenOffNote(summaryTotals.writtenOff)}
+                        {writtenOffNote(summaryTotals.writtenOff, summaryStatements)}
                       </td>
                     </tr>
                   </tfoot>
@@ -2387,7 +2500,8 @@ export default function LedgerPage() {
         ) : (
           <Section
             flush
-            title="Member-wise demand vs collection"
+            className={ledgerOpen ? "no-print" : "print-wide"}
+            title="All members: charged and paid"
             description={`FY ${yearLabel}. Click a member to open their ledger. When a flat changed hands, each owner is listed for their own months.`}
           >
             {summaryStatements.length === 0 ? (
@@ -2398,15 +2512,17 @@ export default function LedgerPage() {
               />
             ) : (
               <div className="overflow-x-auto">
-                <table className="table min-w-175">
+                <SlideHint />
+                <table className={ledgerTable}>
                   <thead>
                     <tr>
                       <th>Flat</th>
                       <th>Member</th>
                       <th className="num">Opening</th>
-                      <th className="num">Demand</th>
+                      <th className="num">Charged</th>
                       <th className="num">Paid</th>
-                      <th className="num">Closing</th>
+                      {lastDay !== null && <th className="num">Due today</th>}
+                      <th className="num print:whitespace-normal!">{closingHeading}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -2456,11 +2572,16 @@ export default function LedgerPage() {
                           <td className="num text-in">
                             {formatMoney(s.netPaid)}
                           </td>
+                          {lastDay !== null && (
+                            <td className={`num font-semibold ${balanceClass(s.dueAsOfToday, s.todayPaidUpTo)}`}>
+                              <Balance amount={s.dueAsOfToday} paidUpTo={s.todayPaidUpTo} />
+                            </td>
+                          )}
                           <td
-                            className={`num font-semibold ${balanceClass(s.closingDue, s.closingPaidUpTo)}`}
+                            className={`num ${lastDay === null ? `font-semibold ${balanceClass(s.closingDue, s.closingPaidUpTo)}` : "text-slate-600"}`}
                           >
                             <Balance amount={s.closingDue} paidUpTo={s.closingPaidUpTo} />
-                            {writtenOffNote(s.writtenOff)}
+                            {writtenOffNote(s.writtenOff, [s])}
                           </td>
                         </tr>
                       );
@@ -2475,14 +2596,20 @@ export default function LedgerPage() {
                       <td className="num text-in">
                         {formatMoney(summaryTotals.paid)}
                       </td>
-                      <td className="num">
-                        <span className="block text-out">
+                      {lastDay !== null && (
+                        <td className="num">
+                          <span className="block text-out">{formatMoney(summaryTotals.dueToday)} Due</span>
+                          <span className="block text-in">{formatMoney(summaryTotals.advanceToday)} Advance</span>
+                        </td>
+                      )}
+                      <td className={lastDay === null ? "num" : "num font-normal"}>
+                        <span className={lastDay === null ? "block text-out" : "block"}>
                           {formatMoney(summaryTotals.due)} Due
                         </span>
-                        <span className="block text-in">
+                        <span className={lastDay === null ? "block text-in" : "block"}>
                           {formatMoney(summaryTotals.advance)} Advance
                         </span>
-                        {writtenOffNote(summaryTotals.writtenOff)}
+                        {writtenOffNote(summaryTotals.writtenOff, summaryStatements)}
                       </td>
                     </tr>
                   </tfoot>
@@ -2495,21 +2622,22 @@ export default function LedgerPage() {
         {/* 4. Demands of the year (setup) */}
         <Section
           flush
-          title="Demands"
-          description={`What members are charged in FY ${yearLabel}. Dues and advances are worked out against the total of all demands.`}
+          className="no-print"
+          title="Charges"
+          description={`What members are charged in FY ${yearLabel}. Dues and advances are worked out against the total of all charges.`}
           actions={
             <Link href={demandsPath} className="btn btn-secondary btn-sm">
               <Icon name="receipt" />
-              {demands.length ? "Manage demands" : "Add demands"}
+              {!canEdit ? "See the charges" : demands.length ? "Change the charges" : "Add charges"}
             </Link>
           }
         >
           {notSavedYet && (
             <div className="px-4 pt-4 sm:px-5">
               <Alert tone="info">
-                Your maintenance setting is now the &quot;Maintenance&quot;
-                demand. Add more demands (sinking fund, parking, one-time
-                contributions, …) from Manage demands.
+                Your maintenance setting is now the charge
+                &quot;Maintenance&quot;. Add more (sinking fund, parking,
+                one-time contributions, …) in Bills → Charges &amp; interest.
               </Alert>
             </div>
           )}
@@ -2536,11 +2664,11 @@ export default function LedgerPage() {
                         <td className="text-slate-600">
                           {d.mode === "same"
                             ? `${formatMoney(d.amount)} ${frequencyPer(d.frequency)} per flat${
-                                d.frequency !== "one-time"
+                                d.frequency !== "one-time" && !when(d)
                                   ? ` (${formatMoney(annualAmount(d.amount, d.frequency))} a year)`
                                   : ""
-                              }${differs ? ` · ${differs} flat${differs === 1 ? "" : "s"} different` : ""}`
-                            : `${frequencyLabel(d.frequency)} · own amount per flat`}
+                              }${differs ? ` · ${differs} flat${differs === 1 ? "" : "s"} different` : ""}${when(d)}`
+                            : `${frequencyLabel(d.frequency)} · own amount per flat${whenCharged(0, { ...d, earlier: undefined })}`}
                         </td>
                         <td className="num font-semibold text-slate-900">
                           {formatMoney(totals?.total || 0)}
@@ -2555,7 +2683,7 @@ export default function LedgerPage() {
                 </tbody>
                 <tfoot>
                   <tr>
-                    <td colSpan={2}>Total demand</td>
+                    <td colSpan={2}>Total charged</td>
                     <td className="num">{formatMoney(yearDemandTotal)}</td>
                   </tr>
                 </tfoot>
@@ -2564,7 +2692,7 @@ export default function LedgerPage() {
           ) : (
             <div className="px-4 pt-4 sm:px-5">
               <Alert tone="warning">
-                No demands yet. Until they are added, member ledgers only show
+                No charges yet. Until they are added, member ledgers only show
                 what was paid, not what is due or paid in advance.
               </Alert>
             </div>
@@ -2579,17 +2707,17 @@ export default function LedgerPage() {
               Counted as paid towards dues:{" "}
               {countedIncomeHeads(demands).join(", ")}, and {PREVIOUS_DUES_HEAD}{" "}
               for a member who owed something on the first day. An &quot;
-              {ADVANCE_REFUND_EXPENSE_TYPE}&quot; expense with the
-              member&apos;s name in its notes is treated as a refund of their
-              advance.
+              {ADVANCE_REFUND_EXPENSE_TYPE}&quot; expense for a member gives
+              back what they had paid ahead (older entries name the member in
+              the notes).
             </p>
 
             {previousYear && canEdit && (
               <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                 <p className="text-sm text-slate-600">
-                  Bring each member&apos;s closing balance of FY{" "}
-                  {previousYear.year} in as this year&apos;s opening balance
-                  (arrears or advance).
+                  Start this year with what each member owed or had paid ahead
+                  at the end of FY {previousYear.year}. Press it again when that
+                  year was corrected.
                 </p>
                 <button
                   type="button"
@@ -2598,7 +2726,7 @@ export default function LedgerPage() {
                   className="btn btn-secondary btn-sm shrink-0"
                 >
                   <Icon name="arrowRight" />
-                  Carry forward from FY {previousYear.year}
+                  Bring forward from last year
                 </button>
               </div>
             )}
@@ -2606,6 +2734,21 @@ export default function LedgerPage() {
         </Section>
       </div>
 
+      {interestOff && statements.get(interestOff) && (
+        <InterestOffDialog
+          societyId={societyId}
+          yearId={yearId}
+          yearLabel={yearLabel}
+          statement={statements.get(interestOff) as MemberStatement}
+          demands={demands}
+          chart={chartOfYear(year, society?.accounts)}
+          onClose={() => setInterestOff("")}
+          onSaved={(id, record) => {
+            keepWriteOff(interestOff, id, record);
+            setInterestOff("");
+          }}
+        />
+      )}
       {writingOff && (
         <WriteOffDialog
           societyId={societyId}

@@ -1,5 +1,6 @@
 /** A year's books from its records: the members' accounts, then the final accounts. */
 import { type AccountsResult, type ChartConfig, buildAccounts } from "@/lib/accounts";
+import { membersOfYear } from "@/lib/lockedMembers";
 import {
   type DemandHead,
   type DuesMember,
@@ -8,6 +9,7 @@ import {
   getFinancialYearRange,
   normaliseDemands,
   normaliseInterest,
+  keepsOldDues,
 } from "@/lib/memberDues";
 import type { YearData, YearTransaction } from "@/lib/useYearData";
 
@@ -22,13 +24,14 @@ export function statementsOfYear(
   return {
     demands,
     statements: buildYearStatements({
-      members,
+      members: membersOfYear(year, members),
       yearLabel: year.year,
       demands,
       memberDues: year.memberDues || {},
       legacyOpeningByName: legacyOpening,
       transactions,
       interest: normaliseInterest(year.interest),
+      asLocked: keepsOldDues(year),
     }),
   };
 }

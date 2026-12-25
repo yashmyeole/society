@@ -186,6 +186,17 @@ export function AppShell({
   subheader?: ReactNode;
   children: ReactNode;
 }) {
+  // Scrolling with the pointer over a number box would change the number that
+  // was typed: leave the box, so that the page scrolls instead.
+  useEffect(() => {
+    const onWheel = (e: WheelEvent) => {
+      const box = document.activeElement;
+      if (box instanceof HTMLInputElement && box.type === "number" && box === e.target) box.blur();
+    };
+    document.addEventListener("wheel", onWheel, { capture: true, passive: true });
+    return () => document.removeEventListener("wheel", onWheel, { capture: true });
+  }, []);
+
   return (
     <div className="app-shell">
       <header className="app-header no-print sticky top-0 z-30">

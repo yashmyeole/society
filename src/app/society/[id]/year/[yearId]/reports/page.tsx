@@ -12,17 +12,44 @@ interface ReportLink {
   title: string;
   description: string;
   icon: IconName;
-  /** Page of the year ("/cashbook"), or of the society ("society:/activity"). */
+  /** Page of the year ("/cashbook", "/statements?tab=given"), or of the society ("society:/activity"). */
   path: string;
   /** The page makes a Word file (opening it with ?download=word starts it). */
   word: boolean;
 }
 
-/** Every report, grouped by when it's needed, in plain words. */
+/** Every report once, in the order an auditor asks for them, in plain words. */
 const GROUPS: Array<{ title: string; description: string; reports: ReportLink[] }> = [
   {
-    title: "Every month",
-    description: "To keep track of money and dues.",
+    title: "The year's accounts",
+    description: "What the auditor and the general body meeting ask for first.",
+    reports: [
+      {
+        title: "Final accounts",
+        description: "Receipt and payment, income and expenditure, and balance sheet. “Print all” adds the trial balance, schedules, members' dues, every ledger and the monthly books.",
+        icon: "file",
+        path: "/accounts",
+        word: true,
+      },
+      {
+        title: "Assets and depreciation",
+        description: "What the society owns, and how much its value went down in the year.",
+        icon: "building",
+        path: "/assets",
+        word: false,
+      },
+      {
+        title: "Funds and fixed deposits",
+        description: "What each fund received and spent, and the society's fixed deposits.",
+        icon: "bank",
+        path: "/funds",
+        word: true,
+      },
+    ],
+  },
+  {
+    title: "Cash, bank and papers",
+    description: "To compare the books with the bank, the receipt books and the bills.",
     reports: [
       {
         title: "Cash book and bank book",
@@ -31,6 +58,40 @@ const GROUPS: Array<{ title: string; description: string; reports: ReportLink[] 
         path: "/cashbook",
         word: true,
       },
+      {
+        title: "Bank reconciliation (Bank check)",
+        description: "The bank book compared with the bank statement: cheques still on the way, and the difference.",
+        icon: "bank",
+        path: "/bank",
+        word: true,
+      },
+      {
+        title: "Receipts given",
+        description: "Every receipt in the order of its number, to compare with the receipt books.",
+        icon: "receipt",
+        path: "/statements?tab=given",
+        word: true,
+      },
+      {
+        title: "List of payment vouchers",
+        description: "Every payment in the order of its voucher number, to compare with the vouchers and bills.",
+        icon: "ledger",
+        path: "/statements?tab=vouchers",
+        word: true,
+      },
+      {
+        title: "Payment vouchers to sign",
+        description: "A voucher for each payment, to print, sign and file with its bill.",
+        icon: "printer",
+        path: "/transactions/vouchers",
+        word: false,
+      },
+    ],
+  },
+  {
+    title: "Members",
+    description: "What the members were charged, paid and still owe, and the registers about them.",
+    reports: [
       {
         title: "Each member's account",
         description: "What each flat was charged and paid this year, with a summary on top.",
@@ -46,28 +107,35 @@ const GROUPS: Array<{ title: string; description: string; reports: ReportLink[] 
         word: true,
       },
       {
-        title: "Bank check",
-        description: "The society's bank book matched with the bank statement.",
-        icon: "bank",
-        path: "/bank",
+        title: "Maintenance bills",
+        description: "Bills for every flat, to print, save as PDF or send on WhatsApp.",
+        icon: "printer",
+        path: "/bills",
+        word: false,
+      },
+      {
+        title: "Registers and members' shares",
+        description: "The registers the society must keep: members (I and J), shares and nominations.",
+        icon: "users",
+        path: "/registers",
         word: true,
       },
       {
-        title: "Maintenance bills",
-        description: "Bills for every flat – print, save as PDF or send on WhatsApp.",
-        icon: "printer",
-        path: "/bills",
+        title: "No dues letter",
+        description: "A letter that a member owes the society nothing on a date, e.g. before a flat is sold.",
+        icon: "file",
+        path: "/no-dues",
         word: false,
       },
     ],
   },
   {
     title: "For committee meetings",
-    description: "To show where the money came from and where it went.",
+    description: "To show where the money came from, where it went, and what is still open.",
     reports: [
       {
         title: "Statements and checks",
-        description: "Receipts and payments account, member dues, demand register, receipt numbers, and checks for common mistakes.",
+        description: "Receipts and payments of a month or the year, dues of all members together, demand register, receipt numbers, and checks for common mistakes.",
         icon: "chart",
         path: "/statements",
         word: true,
@@ -79,40 +147,12 @@ const GROUPS: Array<{ title: string; description: string; reports: ReportLink[] 
         path: "/budget",
         word: true,
       },
-      {
-        title: "Funds and fixed deposits",
-        description: "What each fund received and spent, and the society's fixed deposits.",
-        icon: "bank",
-        path: "/funds",
-        word: true,
-      },
     ],
   },
   {
-    title: "At the year-end and for the audit",
-    description: "What the auditor and the general body meeting ask for.",
+    title: "Tax, and changes to the books",
+    description: "For the TDS return, and to see who changed what.",
     reports: [
-      {
-        title: "Final accounts",
-        description: "Receipt & payment, income & expenditure and balance sheet. “Print all” there prints them with the schedules, the members' dues, every ledger and the monthly bank and cash books.",
-        icon: "file",
-        path: "/accounts",
-        word: true,
-      },
-      {
-        title: "Assets and depreciation",
-        description: "Each fixed asset with its rate, what was bought, and the depreciation of the year. Its schedule is part of the final accounts.",
-        icon: "building",
-        path: "/assets",
-        word: false,
-      },
-      {
-        title: "Registers",
-        description: "The registers the society must keep: members (I and J), shares and nominations.",
-        icon: "users",
-        path: "/registers",
-        word: true,
-      },
       {
         title: "Vendors and TDS",
         description: "Payments to vendors and the tax deducted from them.",
@@ -163,7 +203,7 @@ export default function AllReportsPage() {
                   </span>
                   <span className="flex shrink-0 gap-2">
                     {r.word && (
-                      <Link href={`${hrefOf(r.path)}?download=word`} className="btn btn-primary btn-sm" title={`Open ${r.title.toLowerCase()} and download it as a Word file`}>
+                      <Link href={`${hrefOf(r.path)}${r.path.includes("?") ? "&" : "?"}download=word`} className="btn btn-primary btn-sm" title={`Open ${r.title.toLowerCase()} and download it as a Word file`}>
                         <Icon name="file" /> Word file
                       </Link>
                     )}

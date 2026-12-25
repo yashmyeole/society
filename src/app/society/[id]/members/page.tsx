@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, type ReactNode } from "react";
+import Link from "next/link";
 import { useParams } from "next/navigation";
 import { ref, get } from "firebase/database";
 import { db } from "@/lib/firebase";
@@ -11,6 +12,7 @@ import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
 import { removeCopiesForOldEmail, removePublicCopies } from "@/lib/publicCopies";
 import { Modal } from "@/components/Modal";
 import { DatePicker } from "@/components/DatePicker";
+import { SavedNote } from "@/components/SavedNote";
 import { Icon } from "@/components/Icon";
 import {
   Alert,
@@ -34,6 +36,7 @@ import {
 } from "@/lib/posts";
 import { type AccountInviteMark, InviteButton } from "@/components/InviteButton";
 import {
+  type DuesTransaction,
   type TransferBalanceMode,
   firstChargeableMonth,
   isFormerMember,
@@ -42,6 +45,22 @@ import {
   monthYear,
   orderMembersByFlat,
 } from "@/lib/memberDues";
+import { formatMoney } from "@/lib/format";
+import {
+  type MembersYear,
+  type NamedEntries,
+  type NamedOpenings,
+  entriesOf,
+  lockedYearsChanged,
+  namedEntries,
+  openingsToKeep,
+  otherOwner,
+  saleInLockedYears,
+  duesBackToSeller,
+  whyKept,
+  yearsText,
+} from "@/lib/memberChanges";
+import { type MemberRegister, nextMemberNo, sharesOfFlat, sharesPassedOn, sharesText } from "@/lib/registers";
 
 interface Member {
   id: string;
@@ -57,6 +76,7 @@ interface Member {
   previousMemberId?: string | null;
   nextMemberId?: string | null;
   transferBalance?: TransferBalanceMode | null;
+  register?: MemberRegister | null;
 }
 
 interface Society {
@@ -80,12 +100,7 @@ interface MemberRecord {
   previousMemberId?: string | null;
   nextMemberId?: string | null;
   transferBalance?: TransferBalanceMode | null;
-}
-
-interface TransactionRecord {
-  societyId?: string;
-  userId?: string;
-  memberId?: string;
+  register?: MemberRegister | null;
 }
 
 const emptyForm = {
@@ -105,6 +120,8 @@ const emptyTransferForm = {
   contactNumber: "",
   email: "",
   balanceMode: "settle" as TransferBalanceMode,
+  /** The shares go to the new owner with the flat. */
+  passShares: true,
 };
 
 const dateOrEmpty = (value?: number | null) =>
@@ -119,10 +136,8 @@ export default function MembersPage() {
   // Members belong to the society, the same in every financial year.
   const [society, setSociety] = useState<Society | null>(null);
   const [members, setMembers] = useState<Member[]>([]);
-  const [receiptCounts, setReceiptCounts] = useState<Record<
-    string,
-    number
-  > | null>(null);
+  /** The society's years with their entries; null when they couldn't be read. */
+  const [books, setBooks] = useState<{ years: MembersYear[]; entries: DuesTransaction[]; openings: NamedOpenings } | null>(null);
   const [loading, setLoading] = useState(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -132,6 +147,14 @@ export default function MembersPage() {
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
   const [memberToEdit, setMemberToEdit] = useState<Member | null>(null);
   const [formData, setFormData] = useState(emptyForm);
+  /** The form as it was opened. */
+  const [openedForm, setOpenedForm] = useState(emptyForm);
+  /** Older entries with a name that several members have, and whose the treasurer says they are. */
+  const [toAsk, setToAsk] = useState<NamedEntries<DuesTransaction>["ask"]>([]);
+  const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [saved, setSaved] = useState("");
+  /** The seller's account in the year whose opening balances are to be changed by hand after a sale. */
+  const [toChange, setToChange] = useState<{ href: string; label: string } | null>(null);
   const [memberToTransfer, setMemberToTransfer] = useState<Member | null>(
     null,
   );
@@ -174,21 +197,23 @@ export default function MembersPage() {
       }));
       setMembers(orderMembersByFlat(membersData));
 
-      // Count receipts per member in every year (protects members with history)
+      // The years and their entries: what a change of a member would do to them
       try {
-        const years = await loadSocietyRecords<{ year?: string }>("financialYears", societyId, ownerId);
-        const entries = await loadYearTransactions<TransactionRecord>(
-          years.map((y) => y.id),
-          ownerId,
-        );
-        const counts: Record<string, number> = {};
-        entries.forEach((t) => {
-          if (t.memberId) counts[t.memberId] = (counts[t.memberId] || 0) + 1;
-        });
-        setReceiptCounts(counts);
+        const years = await loadSocietyRecords<Omit<MembersYear, "id">>("financialYears", societyId, ownerId);
+        const [entries, openings] = await Promise.all([
+          loadYearTransactions<Omit<DuesTransaction, "id">>(
+            years.map((y) => y.id),
+            ownerId,
+          ),
+          // Not readable with older rules: nothing to use.
+          get(ref(db, `personOpeningBalances/${societyId}`))
+            .then((snap) => (snap.val() || {}) as NamedOpenings)
+            .catch(() => ({})),
+        ]);
+        setBooks({ years: years.map((y) => ({ ...y, year: y.year || "" })), entries, openings });
       } catch (error) {
-        console.error("Error counting member receipts:", error);
-        setReceiptCounts(null);
+        console.error("Error reading the years:", error);
+        setBooks(null);
       }
     } catch (error) {
       console.error("Error fetching data:", error);
@@ -202,7 +227,26 @@ export default function MembersPage() {
     id ? members.find((m) => m.id === id) : undefined;
 
   const receiptCountFor = (member: Member): number | null =>
-    receiptCounts ? receiptCounts[member.id] || 0 : null;
+    books ? entriesOf(member, members, books.years, books.entries).length : null;
+
+  /** Asks before a change that alters an audited year. `advice`: how to avoid it. */
+  const agreesToLocked = (labels: string[], advice = "") => {
+    const list = Array.from(new Set(labels)).sort();
+    return (
+      !list.length ||
+      window.confirm(`This changes the audited ${list.length === 1 ? "year" : "years"} ${yearsText(list)}.${advice ? ` ${advice}` : ""}\n\nSave it all the same?`)
+    );
+  };
+
+  /** Two owners of one flat at the same time would both be billed. */
+  const flatTakenMessage = (member: Pick<Member, "id" | "name" | "wing" | "flatNumber" | "joinDate" | "exitDate">) => {
+    const other = otherOwner(members, member);
+    if (!other) return "";
+    const flat = formatMemberLabel(other);
+    return other.exitDate
+      ? `Flat ${flat} was ${other.name}'s until ${formatDate(other.exitDate)}. Fill in "Member since" with the day this member took it over, so that the flat isn't charged twice.`
+      : `Flat ${flat} is already ${other.name}'s.\n\nSold? Use "Transfer flat" beside ${other.name}.\nJoint owner? Write both names in ${other.name}'s record. A second member would be billed as another flat.`;
+  };
 
   const confirmDeleteMember = (member: Member) => {
     setMemberToDelete(member);
@@ -259,7 +303,7 @@ export default function MembersPage() {
 
   const handleEditMember = (member: Member) => {
     setMemberToEdit(member);
-    setFormData({
+    const form = {
       wing: member.wing || "",
       flatNumber: member.flatNumber || "",
       name: member.name || "",
@@ -268,28 +312,22 @@ export default function MembersPage() {
       post: isPost(member.post) ? member.post : "",
       joinDate: dateOrEmpty(member.joinDate),
       exitDate: dateOrEmpty(member.exitDate),
-    });
+    };
+    setFormData(form);
+    setOpenedForm(form);
+    setToAsk([]);
+    setAnswers({});
     setIsEditModalOpen(true);
   };
 
   const handleDeleteConfirm = async () => {
-    if (!memberToDelete) return;
+    // Members with entries and both sides of a sale stay (whyKept).
+    if (!memberToDelete || keptBecause) return;
     setDeleting(true);
     try {
-      // Remove the member and unlink the other side of a flat transfer so no
-      // record points at a member that no longer exists.
       const updates: Record<string, unknown> = {
         [`members/${memberToDelete.id}`]: null,
       };
-      const seller = memberById(memberToDelete.previousMemberId);
-      if (seller && seller.nextMemberId === memberToDelete.id) {
-        updates[`members/${seller.id}/nextMemberId`] = null;
-      }
-      const buyer = memberById(memberToDelete.nextMemberId);
-      if (buyer && buyer.previousMemberId === memberToDelete.id) {
-        updates[`members/${buyer.id}/previousMemberId`] = null;
-        updates[`members/${buyer.id}/transferBalance`] = null;
-      }
       // The member's statement links and member-portal copies go too.
       Object.assign(updates, await removePublicCopies({ kind: "member", societyId, memberId: memberToDelete.id }));
       // And the access their post gave (the admin's save).
@@ -328,24 +366,36 @@ export default function MembersPage() {
       alert("Please check the e-mail address, or leave it empty.");
       return;
     }
+    const typed = { id: "", name: formData.name.trim(), wing: formData.wing.trim(), flatNumber: formData.flatNumber.trim(), joinDate };
+    const taken = flatTakenMessage(typed);
+    if (taken) {
+      alert(taken);
+      return;
+    }
+    const after = [...members, { ...typed, id: "new" }];
+    const named = books ? namedEntries(books.entries, books.years, members, after) : null;
+    const locked = books ? [...lockedYearsChanged(books.years, members, after), ...(named?.lockedYears || [])] : [];
+    if (!agreesToLocked(locked, 'To leave it as it was audited, fill in "Member since".')) return;
 
     setSubmitting(true);
     try {
       const id = newKey("members");
+      const memberNo = nextMemberNo(members);
       const record = {
-        wing: formData.wing,
-        flatNumber: formData.flatNumber,
-        name: formData.name,
+        wing: typed.wing,
+        flatNumber: typed.flatNumber,
+        name: typed.name,
         contactNumber: formData.contactNumber,
         email: formData.email.trim(),
         post: canManage && isPost(formData.post) ? formData.post : null,
         joinDate,
+        ...(memberNo ? { register: { memberNo } } : {}),
         societyId,
         userId: ownerId || user.uid,
         createdAt: Date.now(),
       };
       await saveChanges(
-        { [`members/${id}`]: record, ...postAccessUpdates([...members, { ...record, id }]) },
+        { [`members/${id}`]: record, ...entryUpdates(named?.keep), ...postAccessUpdates([...members, { ...record, id }]) },
         {
           societyId,
           action: "create",
@@ -367,7 +417,11 @@ export default function MembersPage() {
     }
   };
 
-  const formatMemberLabel = (member: Member) => {
+  /** Older entries that have only a name get the member they belong to. */
+  const entryUpdates = (keep: Record<string, string> = {}): Record<string, string> =>
+    Object.fromEntries(Object.entries(keep).map(([id, memberId]) => [`transactions/${id}/memberId`, memberId]));
+
+  const formatMemberLabel = (member: Pick<Member, "wing" | "flatNumber">) => {
     const parts = [];
     if (member.wing) parts.push(member.wing);
     if (member.flatNumber) parts.push(member.flatNumber);
@@ -420,32 +474,72 @@ export default function MembersPage() {
       return;
     }
 
+    const memberId = memberToEdit.id;
+    // Only what was changed here is saved: the register, a sale or a phone
+    // number saved meanwhile on another computer stays.
+    const typed = {
+      wing: formData.wing.trim(),
+      flatNumber: formData.flatNumber.trim(),
+      name: formData.name.trim(),
+      contactNumber: formData.contactNumber,
+      email: formData.email.trim(),
+      // Only the admin gives posts (they decide who can open the books).
+      ...(canManage ? { post: isPost(formData.post) ? formData.post : null } : {}),
+      joinDate,
+      exitDate,
+    };
+    const changed = Object.fromEntries(
+      Object.entries(typed).filter(([key, value]) => (value || "") !== (memberToEdit[key as keyof typeof typed] || "")),
+    ) as Partial<typeof typed>;
+    if (!Object.keys(changed).length) {
+      closeEditModal();
+      return;
+    }
+    const edited: Member = { ...memberToEdit, ...typed };
+    if (["wing", "flatNumber", "joinDate", "exitDate"].some((key) => key in changed)) {
+      const taken = flatTakenMessage(edited);
+      if (taken) {
+        alert(taken);
+        return;
+      }
+    }
+    // Both sides of a sale have the same date.
+    const after = members.map((m) =>
+      m.id === memberId ? edited : m.id === seller?.id ? { ...m, exitDate: joinDate } : m.id === buyer?.id ? { ...m, joinDate: exitDate } : m,
+    );
+    if ("name" in changed && !books) {
+      alert("Couldn't read the entries of this member, so the name can't be changed now. Please reload the page and try again.");
+      return;
+    }
+    const named = books ? namedEntries(books.entries, books.years, members, after) : null;
+    const openings = books ? openingsToKeep(books.openings, books.years, memberToEdit, edited) : null;
+    if (named?.ask.some((a) => !answers[a.entry.id])) {
+      setToAsk(named.ask);
+      return;
+    }
+    if (books && !agreesToLocked([...lockedYearsChanged(books.years, members, after), ...(named?.lockedYears || []), ...(openings?.lockedYears || [])])) return;
+
     setSubmitting(true);
     try {
-      const { id: memberId, ...existing } = memberToEdit;
       const updates: Record<string, unknown> = {
-        [`members/${memberId}`]: {
-          ...existing,
-          wing: formData.wing,
-          flatNumber: formData.flatNumber,
-          name: formData.name,
-          contactNumber: formData.contactNumber,
-          email: formData.email.trim(),
-          // Only the admin gives posts (they decide who can open the books).
-          post: canManage ? (isPost(formData.post) ? formData.post : null) : memberToEdit.post || null,
-          joinDate,
-          exitDate,
-          previousMemberId: memberToEdit.previousMemberId || null,
-          nextMemberId: memberToEdit.nextMemberId || null,
-          transferBalance: memberToEdit.transferBalance || null,
-          societyId,
-          userId: ownerId || user.uid,
-          createdAt: memberToEdit.createdAt,
-        },
+        ...Object.fromEntries(Object.entries(changed).map(([key, value]) => [`members/${memberId}/${key}`, value])),
+        ...entryUpdates(named?.keep),
+        ...entryUpdates(Object.fromEntries((named?.ask || []).map((a) => [a.entry.id, answers[a.entry.id]]))),
+        ...openings?.updates,
       };
-      // Keep both sides of a flat transfer on the same date.
-      if (seller) updates[`members/${seller.id}/exitDate`] = joinDate;
-      if (buyer) updates[`members/${buyer.id}/joinDate`] = exitDate;
+      // Keep both sides of a flat transfer on the same date. An admission date
+      // that only repeated the old one goes: the register then follows the sale.
+      const movedOn = (m: Member) => {
+        if (m.joinDate && m.register?.admissionDate === m.joinDate) updates[`members/${m.id}/register/admissionDate`] = null;
+      };
+      if ("joinDate" in changed) {
+        movedOn(memberToEdit);
+        if (seller) updates[`members/${seller.id}/exitDate`] = joinDate;
+      }
+      if (buyer && "exitDate" in changed) {
+        movedOn(buyer);
+        updates[`members/${buyer.id}/joinDate`] = exitDate;
+      }
       // A changed e-mail no longer sees the member's statements in the member portal.
       if ((memberToEdit.email || "") !== formData.email.trim()) {
         Object.assign(updates, await removeCopiesForOldEmail(societyId, memberId, formData.email.trim()));
@@ -453,11 +547,7 @@ export default function MembersPage() {
       // The post (or the e-mail it is for) may change who can open the books.
       Object.assign(
         updates,
-        postAccessUpdates(
-          members.map((m) =>
-            m.id === memberId ? { ...(updates[`members/${memberId}`] as Member), id: memberId } : m,
-          ),
-        ),
+        postAccessUpdates(after),
       );
       await saveChanges(updates, {
         societyId,
@@ -465,8 +555,8 @@ export default function MembersPage() {
         entity: "member",
         entityId: memberId,
         summary: `Changed member ${formData.name} (${[formData.wing, formData.flatNumber].filter(Boolean).join("-")})`,
-        before: existing,
-        after: updates[`members/${memberId}`],
+        before: Object.fromEntries(Object.keys(changed).map((key) => [key, memberToEdit[key as keyof typeof changed] ?? null])),
+        after: changed,
       });
 
       setIsEditModalOpen(false);
@@ -487,6 +577,12 @@ export default function MembersPage() {
   };
 
   const transferDateValue = parseDDMMYYYY(transferForm.transferDate);
+  /** The sale lies in a year that was locked with its own list of members. */
+  const saleLocked = books && memberToTransfer && transferDateValue !== null ? saleInLockedYears(books.years, transferDateValue, transferForm.balanceMode === "carry") : null;
+  const sellerAccount = saleLocked?.next && memberToTransfer ? `/society/${societyId}/year/${saleLocked.next.id}/ledger?member=${encodeURIComponent(memberToTransfer.id)}` : "";
+  const nextOpenings = saleLocked?.next ? `FY ${yearsText([saleLocked.next.year])}` : "the next year, once it is added";
+  /** Whose name the shares of the flat being sold are in; null when none are entered. */
+  const shareHolder = memberToTransfer ? sharesOfFlat(memberToTransfer, members) : null;
 
   const handleTransfer = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -514,6 +610,25 @@ export default function MembersPage() {
       return;
     }
 
+    const sold = members.map((m) => (m.id === memberToTransfer.id ? { ...m, exitDate: transferDateValue, nextMemberId: "new" } : m));
+    const bought = {
+      id: "new",
+      name: transferForm.name.trim(),
+      wing: memberToTransfer.wing,
+      flatNumber: memberToTransfer.flatNumber,
+      joinDate: transferDateValue,
+      previousMemberId: memberToTransfer.id,
+      transferBalance: transferForm.balanceMode,
+    };
+    const named = books ? namedEntries(books.entries, books.years, members, [...sold, bought]) : null;
+    if (
+      books &&
+      !agreesToLocked([...lockedYearsChanged(books.years, members, [...sold, bought]), ...(named?.lockedYears || [])], "Please look at the transfer date again.")
+    )
+      return;
+    const passed = transferForm.passShares ? sharesPassedOn(shareHolder?.register) : null;
+    const memberNo = nextMemberNo(members);
+
     setSubmitting(true);
     try {
       const buyerId = newKey("members");
@@ -526,6 +641,7 @@ export default function MembersPage() {
         joinDate: transferDateValue,
         previousMemberId: memberToTransfer.id,
         transferBalance: transferForm.balanceMode,
+        ...(passed || memberNo ? { register: { ...passed, ...(memberNo ? { memberNo } : {}) } } : {}),
         societyId,
         userId: ownerId || user.uid,
         createdAt: Date.now(),
@@ -535,6 +651,7 @@ export default function MembersPage() {
           [`members/${memberToTransfer.id}/exitDate`]: transferDateValue,
           [`members/${memberToTransfer.id}/nextMemberId`]: buyerId,
           [`members/${buyerId}`]: buyerRecord,
+          ...entryUpdates(named?.keep),
           // An office bearer who sold the flat loses the access the post gave
           // (from the transfer date; a later date is caught on Members then).
           ...postAccessUpdates([
@@ -547,10 +664,18 @@ export default function MembersPage() {
           action: "create",
           entity: "member",
           entityId: buyerId,
-          summary: `Flat ${[memberToTransfer.wing, memberToTransfer.flatNumber].filter(Boolean).join("-")} transferred from ${memberToTransfer.name} to ${buyerRecord.name} on ${formatDate(transferDateValue)}`,
+          summary: `Flat ${[memberToTransfer.wing, memberToTransfer.flatNumber].filter(Boolean).join("-")} transferred from ${memberToTransfer.name} to ${buyerRecord.name} on ${formatDate(transferDateValue)}${passed ? `, with the shares (${sharesText(passed)})` : ""}`,
           after: buyerRecord,
         },
       );
+      setSaved(
+        `Flat ${formatMemberLabel(memberToTransfer)} is ${buyerRecord.name}'s from ${formatDate(transferDateValue)}. ${
+          passed
+            ? `The shares are now in their name (${sharesText(passed)}).`
+            : `The shares aren't in their name yet: enter them in the year's Registers when the certificate is transferred.`
+        }${saleLocked ? ` Now change the opening balances of both owners in ${nextOpenings}.` : ""}`,
+      );
+      setToChange(sellerAccount ? { href: sellerAccount, label: `Open ${memberToTransfer.name}'s account` } : null);
       setMemberToTransfer(null);
       setTransferForm(emptyTransferForm);
       fetchData();
@@ -565,31 +690,36 @@ export default function MembersPage() {
   const handleUndoTransfer = async () => {
     if (!memberToUndo) return;
     const seller = memberById(memberToUndo.previousMemberId);
+    const after = members
+      .filter((m) => m.id !== memberToUndo.id)
+      .map((m) => (seller && m.id === seller.id ? { ...m, exitDate: null, nextMemberId: null } : m));
+    const dues = seller && books ? duesBackToSeller(memberToUndo, seller, books.years) : null;
+    if (dues?.stop) {
+      alert(dues.stop);
+      return;
+    }
+    if (books && !agreesToLocked(lockedYearsChanged(books.years, members, after))) return;
     setSubmitting(true);
     try {
       const updates: Record<string, unknown> = {
+        ...dues?.updates,
         [`members/${memberToUndo.id}`]: null,
       };
       if (seller) {
         updates[`members/${seller.id}/exitDate`] = null;
         updates[`members/${seller.id}/nextMemberId`] = null;
       }
+      // The removed owner's statement links and member-portal copies go too.
+      Object.assign(updates, await removePublicCopies({ kind: "member", societyId, memberId: memberToUndo.id }));
       // The seller is a member again: so is the access of their post.
-      Object.assign(
-        updates,
-        postAccessUpdates(
-          members
-            .filter((m) => m.id !== memberToUndo.id)
-            .map((m) => (seller && m.id === seller.id ? { ...m, exitDate: null } : m)),
-        ),
-      );
+      Object.assign(updates, postAccessUpdates(after));
       await saveChanges(updates, {
         societyId,
         action: "delete",
         entity: "member",
         entityId: memberToUndo.id,
         summary: `Undid the transfer of flat ${[memberToUndo.wing, memberToUndo.flatNumber].filter(Boolean).join("-")} to ${memberToUndo.name}`,
-        before: { buyer: memberToUndo.name, seller: seller?.name || null },
+        before: { buyer: memberToUndo.name, seller: seller?.name || null, transferDate: memberToUndo.joinDate ?? null, register: memberToUndo.register || null },
       });
       setMemberToUndo(null);
       fetchData();
@@ -600,6 +730,10 @@ export default function MembersPage() {
       setSubmitting(false);
     }
   };
+
+  /** What undoing the sale moves back to the seller's account. */
+  const sellerBack = memberById(memberToUndo?.previousMemberId);
+  const undoing = memberToUndo && sellerBack && books ? duesBackToSeller(memberToUndo, sellerBack, books.years) : null;
 
   const currentMembers = members.filter((m) => !isFormerMember(m));
   const formerMembers = members.filter((m) => isFormerMember(m));
@@ -619,6 +753,7 @@ export default function MembersPage() {
 
   const openAddMember = () => {
     setFormData(emptyForm);
+    setOpenedForm(emptyForm);
     setIsModalOpen(true);
   };
 
@@ -826,7 +961,20 @@ export default function MembersPage() {
     </div>
   );
 
-  const deleteReceipts = memberToDelete ? receiptCountFor(memberToDelete) : 0;
+  const keptBecause = !memberToDelete
+    ? ""
+    : books
+      ? whyKept(memberToDelete, members, books.years, books.entries)
+      : "Couldn't read the entries of this member, so they can't be deleted now. Please reload the page and try again.";
+  const lockedByDelete =
+    memberToDelete && books && !keptBecause
+      ? lockedYearsChanged(
+          books.years,
+          members,
+          members.filter((m) => m.id !== memberToDelete.id),
+        )
+      : [];
+  const typedSomething = JSON.stringify(formData) !== JSON.stringify(openedForm);
   const transferPreview =
     memberToTransfer && transferDateValue !== null
       ? {
@@ -849,7 +997,7 @@ export default function MembersPage() {
             placeholder="e.g. A"
           />
         </Field>
-        <Field label="Flat number" htmlFor={`${prefix}-flat`} required>
+        <Field label="Flat number" htmlFor={`${prefix}-flat`} required hint="Without the wing.">
           <input
             id={`${prefix}-flat`}
             type="text"
@@ -859,7 +1007,7 @@ export default function MembersPage() {
               setFormData({ ...formData, flatNumber: e.target.value })
             }
             className="input"
-            placeholder="e.g. A-101"
+            placeholder="e.g. 101"
           />
         </Field>
       </div>
@@ -978,12 +1126,12 @@ export default function MembersPage() {
           <EmptyState
             icon="users"
             title="No members yet"
-            description="Add each flat with its owner's name and phone number. You can then set demands and record payments."
+            description="Add each flat with its owner's name and phone number. You can then set the charges and record payments."
             action={
               canEdit ? (
                 <button
                   type="button"
-                  onClick={() => setIsModalOpen(true)}
+                  onClick={openAddMember}
                   className="btn btn-primary"
                 >
                   <Icon name="plus" />
@@ -1122,7 +1270,8 @@ export default function MembersPage() {
         isOpen={isModalOpen}
         onClose={() => setIsModalOpen(false)}
         title="Add member"
-        description="A flat and its owner."
+        description="A flat and its owner. Joint owners: write both names in one record."
+        unsaved={typedSomething}
       >
         <form onSubmit={handleAddMember} className="space-y-4">
           {renderMemberFields("add-member")}
@@ -1130,7 +1279,7 @@ export default function MembersPage() {
             label="Member since (optional)"
             hint={
               <>
-                Leave empty for existing members. Demands are charged from the
+                Leave empty for members of long standing. Charges begin with the
                 first month starting on or after this date. If this person
                 bought a flat from a current member, use &quot;Transfer
                 flat&quot; on the seller instead.
@@ -1173,6 +1322,7 @@ export default function MembersPage() {
             ? `Flat ${formatMemberLabel(memberToEdit)}`
             : undefined
         }
+        unsaved={typedSomething}
       >
         <form onSubmit={handleUpdateMember} className="space-y-4">
           {renderMemberFields(
@@ -1204,6 +1354,46 @@ export default function MembersPage() {
               />
             </Field>
           </div>
+          <p className="text-xs text-slate-500">
+            These dates decide which months this member is charged. Flat sold? Don&apos;t type a date here: use
+            &quot;Transfer flat&quot;.
+          </p>
+          {toAsk.length > 0 && (
+            <Alert tone="warning" title={`Whose ${toAsk.length === 1 ? "entry is this" : "entries are these"}?`}>
+              <p>
+                Several members have this name, and older entries were saved with the name only. Choose the member, so that
+                the money stays in the right account.
+              </p>
+              <div className="mt-3 space-y-3">
+                {toAsk.map(({ entry, members: ids }) => (
+                  <Field
+                    key={entry.id}
+                    label={`${entry.expenseType || entry.incomeType || (entry.transactionType === "expense" ? "Paid" : "Received")} ${formatMoney(entry.amount)} on ${formatDate(entry.date)}`}
+                    htmlFor={`whose-${entry.id}`}
+                    required
+                  >
+                    <select
+                      id={`whose-${entry.id}`}
+                      className="input"
+                      required
+                      value={answers[entry.id] || ""}
+                      onChange={(e) => setAnswers({ ...answers, [entry.id]: e.target.value })}
+                    >
+                      <option value="">Choose…</option>
+                      {ids.map((id) => {
+                        const m = memberById(id);
+                        return m ? (
+                          <option key={id} value={id}>
+                            {[formatMemberLabel(m), m.name].filter(Boolean).join(" ")}
+                          </option>
+                        ) : null;
+                      })}
+                    </select>
+                  </Field>
+                ))}
+              </div>
+            </Alert>
+          )}
           {(memberToEdit?.previousMemberId || memberToEdit?.nextMemberId) && (
             <Alert tone="info">
               This member is part of a flat transfer. Changing the transfer
@@ -1248,6 +1438,7 @@ export default function MembersPage() {
             flat.
           </>
         }
+        unsaved={JSON.stringify(transferForm) !== JSON.stringify(emptyTransferForm)}
       >
         <form onSubmit={handleTransfer} className="space-y-4">
           <Field label="Transfer date" required>
@@ -1358,24 +1549,78 @@ export default function MembersPage() {
             </div>
           </fieldset>
 
-          {transferPreview && (
+          {shareHolder ? (
+            <fieldset>
+              <legend className="label">Shares: {sharesText(shareHolder.register)}</legend>
+              <div className="space-y-2">
+                {[
+                  {
+                    pass: true,
+                    title: "Transferred with the flat (usual)",
+                    text: "The certificate and its numbers stay the same. They go into the registers under the new owner.",
+                  },
+                  {
+                    pass: false,
+                    title: "Not yet",
+                    text: `They stay in ${shareHolder.name}'s name until you enter them for the new owner in Registers.`,
+                  },
+                ].map((o) => (
+                  <label key={o.title} className={radioCardClass(transferForm.passShares === o.pass)}>
+                    <input
+                      type="radio"
+                      name="passShares"
+                      className="mt-0.5 h-4 w-4 accent-blue-600"
+                      checked={transferForm.passShares === o.pass}
+                      onChange={() => setTransferForm({ ...transferForm, passShares: o.pass })}
+                    />
+                    <span>
+                      <span className="block font-semibold text-slate-900">{o.title}</span>
+                      <span className="mt-0.5 block text-slate-600">{o.text}</span>
+                    </span>
+                  </label>
+                ))}
+              </div>
+            </fieldset>
+          ) : (
+            <p className="text-sm text-slate-600">
+              No shares are entered for this flat yet. Enter the new owner&apos;s share certificate in the year&apos;s
+              Registers.
+            </p>
+          )}
+
+          {transferPreview && saleLocked && (
+            <Alert tone="warning" title={`FY ${yearsText(saleLocked.locked)} ${saleLocked.locked.length === 1 ? "is locked and stays as it was" : "are locked and stay as they were"} audited`}>
+              There all charges stay with {memberToTransfer?.name}, also those after the sale, and nothing goes to{" "}
+              {transferForm.name.trim() || "the new owner"}. After saving, change the opening balances of both by hand in {nextOpenings}: lower{" "}
+              {memberToTransfer?.name}&apos;s by the charges from {transferPreview.buyerFrom} on
+              {transferForm.balanceMode === "carry" ? " and the balance taken over" : ""}, and enter the same amount for{" "}
+              {transferForm.name.trim() || "the new owner"}.{" "}
+              {sellerAccount && (
+                <Link href={sellerAccount} className="link" target="_blank">
+                  Open {memberToTransfer?.name}&apos;s account in {nextOpenings}
+                </Link>
+              )}
+            </Alert>
+          )}
+          {transferPreview && !saleLocked && (
             <Alert tone="info">
-              Monthly demands up to{" "}
+              Monthly charges up to{" "}
               <span className="font-semibold">
                 {transferPreview.sellerTill}
               </span>{" "}
-              are charged to {memberToTransfer?.name}; from{" "}
+              go to {memberToTransfer?.name}; from{" "}
               <span className="font-semibold">
                 {transferPreview.buyerFrom}
               </span>{" "}
               to {transferForm.name.trim() || "the new owner"}, at the same
-              amounts unless you change them in Demands. One-time demands go to
-              whoever owns the flat on their date.
+              amounts unless you change them in Charges &amp; interest. One-time
+              charges go to whoever owns the flat on their date.
             </Alert>
           )}
           <p className="text-xs text-slate-500">
-            Record any transfer premium separately as income under the
-            &quot;Transfer Fee&quot; head.
+            When the transfer fee or premium is received, add it in Money in
+            &amp; out under &quot;Transfer Fee&quot;. It goes to the Reserve Fund
+            by itself.
           </p>
 
           <div className="flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end">
@@ -1413,6 +1658,7 @@ export default function MembersPage() {
             </span>{" "}
             the current member of this flat again?
           </p>
+          {undoing?.text && <p className="text-sm text-slate-700">{undoing.text}</p>}
           <div className="flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end">
             <button
               type="button"
@@ -1440,23 +1686,26 @@ export default function MembersPage() {
         title="Delete member"
       >
         <div className="space-y-4">
-          <p className="text-sm text-slate-700">
-            Delete <span className="font-semibold">{memberToDelete?.name}</span>
-            {memberToDelete && formatMemberLabel(memberToDelete)
-              ? ` (flat ${formatMemberLabel(memberToDelete)})`
-              : ""}
-            ? This can&apos;t be undone.
-          </p>
-          {deleteReceipts !== 0 && (
-            <Alert tone="warning">
-              {deleteReceipts === null
-                ? "This member may have receipts recorded."
-                : `This member has ${deleteReceipts} receipt${
-                    deleteReceipts === 1 ? "" : "s"
-                  } recorded.`}{" "}
-              Deleting removes them from member ledgers and dues. If the flat
-              was sold, cancel and use &quot;Transfer flat&quot; instead.
+          {!keptBecause && (
+            <p className="text-sm text-slate-700">
+              Delete <span className="font-semibold">{memberToDelete?.name}</span>
+              {memberToDelete && formatMemberLabel(memberToDelete)
+                ? ` (flat ${formatMemberLabel(memberToDelete)})`
+                : ""}
+              ? This can&apos;t be undone.
+            </p>
+          )}
+          {keptBecause ? (
+            <Alert tone="warning" title="This member can't be deleted">
+              {keptBecause}
             </Alert>
+          ) : (
+            lockedByDelete.length > 0 && (
+              <Alert tone="warning">
+                This changes the audited {lockedByDelete.length === 1 ? "year" : "years"} {yearsText(lockedByDelete)}:
+                what this member was charged there goes too.
+              </Alert>
+            )
           )}
           <div className="flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end">
             <button
@@ -1464,19 +1713,34 @@ export default function MembersPage() {
               onClick={closeDeleteModal}
               className="btn btn-secondary"
             >
-              Cancel
+              {keptBecause ? "Close" : "Cancel"}
             </button>
-            <button
-              type="button"
-              onClick={handleDeleteConfirm}
-              disabled={deleting}
-              className="btn btn-danger"
-            >
-              {deleting ? "Deleting…" : "Delete member"}
-            </button>
+            {!keptBecause && (
+              <button
+                type="button"
+                onClick={handleDeleteConfirm}
+                disabled={deleting}
+                className="btn btn-danger"
+              >
+                {deleting ? "Deleting…" : "Delete member"}
+              </button>
+            )}
           </div>
         </div>
       </Modal>
+      {saved && (
+        <SavedNote
+          text={saved}
+          action={
+            toChange && (
+              <Link href={toChange.href} className="link">
+                {toChange.label}
+              </Link>
+            )
+          }
+          onClose={() => setSaved("")}
+        />
+      )}
     </div>
   );
 }

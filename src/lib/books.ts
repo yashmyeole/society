@@ -5,6 +5,7 @@
  */
 import { type BankAccount, bankIdOf } from "@/lib/banks";
 import { type CashEntry, cashEffect } from "@/lib/cash";
+import { paidFor } from "@/lib/entries";
 import { DUES_INCOME_TYPES } from "@/lib/memberDues";
 
 export interface BookEntry extends CashEntry {
@@ -16,6 +17,7 @@ export interface BookEntry extends CashEntry {
   reason?: string;
   incomeType?: string;
   expenseType?: string;
+  payee?: string | null;
 }
 
 /** The bank book of one account, or the cash book, for a period. */
@@ -39,25 +41,47 @@ export const isMoneyOut = (t: Pick<CashEntry, "transactionType" | "type">) =>
 const sameText = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
 
 /**
- * What a book shows for an entry. A payment: its head, then what was typed
- * about it ("Salary – Watchman, March"). A receipt: who paid, and the head
- * when it isn't the member's ordinary contribution ("Asha Demo – Entrance Fee").
+ * What a book shows for an entry. A payment: its head, then who was paid and
+ * what was typed about it ("Salary – Watchman, March"). A receipt: who paid,
+ * the head when it isn't the member's ordinary contribution, and its notes
+ * ("Asha Demo – Entrance Fee").
  */
 export function entryDetails(t: BookEntry): string {
   if (t.transactionType === "income") {
     const name = (t.memberName || "").trim();
     const head = (t.incomeType || "").trim();
     const named = head && !sameText(head, name) && !DUES_INCOME_TYPES.some((d) => sameText(d, head));
-    return `${[name, named ? head : ""].filter(Boolean).join(" – ")}${t.type === "debit" ? " (receipt reversed)" : ""}`;
+    // A reversal's notes say why; that is in its receipt.
+    const notes = t.type === "debit" ? " (receipt reversed)" : (t.reason || "").trim() ? ` (${(t.reason || "").trim()})` : "";
+    return `${[name, named ? head : ""].filter(Boolean).join(" – ")}${notes}`;
   }
   const head = (t.expenseType || "").trim();
-  const notes = (t.reason || "").trim();
+  const notes = paidFor(t);
   // Notes that already begin with the head ("Salary of March") say it all.
   if (!head || !notes) return head || notes;
   return notes.toLowerCase().startsWith(head.toLowerCase()) ? notes : `${head} – ${notes}`;
 }
 
-export function bookOf(entries: BookEntry[], opening: number): Book {
+/**
+ * The number of an entry's paper: a receipt's as it is, a payment voucher's
+ * marked as one ("Vr. 12"), as the two are series of their own.
+ */
+export function entryNumber(t: Pick<BookEntry, "transactionType" | "receiptNumber">): string {
+  const number = String(t.receiptNumber ?? "").trim();
+  return number && t.transactionType === "expense" && !/^v/i.test(number) ? `Vr. ${number}` : number;
+}
+
+const dayOf = (ms: number) => new Date(ms).setHours(0, 0, 0, 0);
+
+/**
+ * In date order, and within a day money received first: a payment typed before
+ * the cash it was made with would otherwise leave less than nothing in hand.
+ */
+const inBookOrder = <T extends BookEntry>(entries: T[]): T[] =>
+  [...entries].sort((a, b) => dayOf(a.date) - dayOf(b.date) || Number(isMoneyOut(a)) - Number(isMoneyOut(b)));
+
+export function bookOf(list: BookEntry[], opening: number): Book {
+  const entries = inBookOrder(list);
   const book: Book = { entries, opening, income: 0, expense: 0, closing: opening, balances: [] };
   entries.forEach((t) => {
     const effect = cashEffect(t);

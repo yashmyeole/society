@@ -12,6 +12,11 @@ interface ModalProps {
   title: string;
   /** Optional line under the title. */
   description?: ReactNode;
+  /**
+   * Something was typed that isn't saved: a click beside the dialog, Escape or
+   * the X then ask first. The form's own Cancel button closes it straight away.
+   */
+  unsaved?: boolean;
   /** "md" (default) for forms, "lg" for wider content. */
   size?: "md" | "lg" | "xl";
   children: ReactNode;
@@ -22,14 +27,18 @@ export function Modal({
   onClose,
   title,
   description,
+  unsaved = false,
   size = "md",
   children,
 }: ModalProps) {
+  const dismiss = () => {
+    if (!unsaved || window.confirm("Close without saving what you typed?")) onClose();
+  };
   // Callers pass a new onClose on every render; keep the latest in a ref
   // so the effect below only runs when the modal opens or closes.
-  const onCloseRef = useRef(onClose);
+  const onCloseRef = useRef(dismiss);
   useEffect(() => {
-    onCloseRef.current = onClose;
+    onCloseRef.current = dismiss;
   });
 
   useEffect(() => {
@@ -60,7 +69,7 @@ export function Modal({
     >
       <div
         className="absolute inset-0 bg-slate-900/40"
-        onClick={onClose}
+        onClick={dismiss}
         aria-hidden="true"
       />
       <div
@@ -76,7 +85,7 @@ export function Modal({
             )}
           </div>
           <button
-            onClick={onClose}
+            onClick={dismiss}
             className="btn btn-ghost btn-icon btn-sm -mr-2"
             aria-label="Close"
             type="button"

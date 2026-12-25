@@ -17,6 +17,8 @@
  * writeOffs/{id}: their statement shows it as a row (memberDues.ts) and the
  * final accounts post that same row (accounts.ts), so the two always agree.
  */
+import { interestIn, unpaidOf } from "@/lib/duesKinds";
+import { formatMoney } from "@/lib/format";
 import { type AccountsResult, type ChartConfig, accountInfo } from "@/lib/accounts";
 import { BAD_DEBTS, BAD_DEBTS_WRITTEN_OFF } from "@/lib/badDebts";
 import { INTEREST_HEAD_ID, type MemberStatement, type WriteOffRecord, startOfDay } from "@/lib/memberDues";
@@ -52,6 +54,17 @@ export function mostToWriteOff(statement: MemberStatement, date: number): number
   });
   return Math.max(0, round2(most));
 }
+
+/**
+ * Where more was written off than these statements say was owed by then, as
+ * with other interest settings: the rest would stand as an advance.
+ */
+export const writtenOffTooMuch = (statements: Iterable<MemberStatement>): string[] =>
+  Array.from(statements).flatMap((s) =>
+    s.rows.flatMap((r) =>
+      r.writeOff && !r.writeOff.interestOnly && r.balance < -0.005 ? [`${s.member.name}: ${formatMoney(r.credit)} was written off, only ${formatMoney(Math.max(r.credit + r.balance, 0))} is owed by then`] : [],
+    ),
+  );
 
 export interface Source {
   account: string;
@@ -106,4 +119,31 @@ export function writeOffProblem(
   if (!(form.amount > 0)) return "Enter the amount to write off.";
   if (form.amount > most + 0.004) return "That is more than can be written off on this date.";
   return "";
+}
+
+// ---------------------------------------------------------------------------
+// Interest let off
+// ---------------------------------------------------------------------------
+
+/** Interest of an earlier year that is let off: it was that year's income, so it is an expense of this one. */
+export const INTEREST_GIVEN_UP = "exp:Interest on dues given up";
+
+/** The most interest that can be let off on a day: what was unpaid of it then, less what was paid since. */
+export function mostInterestOff(statement: MemberStatement, date: number): number {
+  const day = startOfDay(date);
+  const unpaid = (until: number) => interestIn(unpaidOf(statement, { counts: (row) => row.date === null || startOfDay(row.date) <= until }));
+  const last = statement.rows.reduce((max, row) => (!row.upcoming && row.date !== null ? Math.max(max, startOfDay(row.date)) : max), day);
+  return round2(Math.min(unpaid(day), unpaid(last)));
+}
+
+/** It takes that much off this year's interest income (`account`), as far as the member was charged interest this year. */
+export function interestOffLines(amount: number, statement: MemberStatement, account: string): WriteOffRecord["lines"] {
+  let ofThisYear = 0;
+  statement.rows.forEach((row) => {
+    if (row.headId === INTEREST_HEAD_ID && !row.upcoming) ofThisYear += row.debit;
+    if (row.writeOff?.interestOnly) row.writeOff.lines.forEach((l) => l.account !== INTEREST_GIVEN_UP && (ofThisYear -= l.amount));
+  });
+  const now = round2(Math.min(amount, Math.max(ofThisYear, 0)));
+  const before = round2(amount - now);
+  return [...(now > 0 ? [{ account, amount: now }] : []), ...(before > 0 ? [{ account: INTEREST_GIVEN_UP, amount: before }] : [])];
 }

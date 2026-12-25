@@ -114,6 +114,27 @@ export function upiLink({
 /** A UPI ID looks like name@bank. */
 export const isUpiId = (v?: string) => /^[a-zA-Z0-9._-]{2,256}@[a-zA-Z][a-zA-Z0-9.-]{1,63}$/.test((v || "").trim());
 
+/** GST number: state code, the PAN, an entity number, "Z" and a check character. */
+const GSTIN_PATTERN = /^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
+const IFSC_PATTERN = /^[A-Z]{4}0[A-Z0-9]{6}$/;
+
+/** What is wrong with the numbers printed on bills, or "" when they look right. */
+export function checkPaymentDetails(s: Pick<SocietyProfile, "gstin" | "pan" | "ifsc" | "upiId">): string {
+  if (s.gstin && !GSTIN_PATTERN.test(s.gstin)) {
+    return "The GSTIN should have 15 characters, like 27AAAAS1234A1Z5. Leave it empty if the society isn't registered for GST.";
+  }
+  if (s.gstin && s.pan && s.gstin.slice(2, 12) !== s.pan) {
+    return `The GSTIN has the PAN ${s.gstin.slice(2, 12)} in it, but the PAN here is ${s.pan}. Please check both.`;
+  }
+  if (s.ifsc && !IFSC_PATTERN.test(s.ifsc)) {
+    return "The IFSC should have 11 characters, like ABCD0123456 (4 letters, a zero, then 6 letters or digits). It is printed on the cheque book.";
+  }
+  if (s.upiId && !isUpiId(s.upiId)) {
+    return "The UPI ID should look like name@bank, e.g. society@okbank. A phone number alone isn't a UPI ID: members couldn't pay with it.";
+  }
+  return "";
+}
+
 export const hasPaymentDetails = (s: SocietyProfile) =>
   !!(s.bankAccountNumber || s.upiId);
 

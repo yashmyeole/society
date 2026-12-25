@@ -8,7 +8,7 @@ import { DocumentHeader, SignatureBlock } from "@/components/DocumentHeader";
 import { Alert, Badge, EmptyState, PageHeader, PageLoader } from "@/components/ui";
 import { amountInWords, formatAmount, formatMoney, monthName } from "@/lib/format";
 import { formatDate } from "@/lib/dateFormat";
-import { hasAnyDemand, isInterestOn, orderMembersByFlat } from "@/lib/memberDues";
+import { hasAnyDemand, isInterestOn, keepsOldDues, orderMembersByFlat } from "@/lib/memberDues";
 import {
   type Bill,
   billChanges,
@@ -27,6 +27,8 @@ import { SEND_LABELS, type SendVia, type SentMark, sentLabel } from "@/lib/send"
 import { SendButtons } from "@/components/SendButtons";
 import { UpiQr } from "@/components/UpiQr";
 import { useYearData } from "@/lib/useYearData";
+import { usePreviousStatements } from "@/lib/useAccounts";
+import { LastYearDuesNotice } from "@/components/LastYearDuesNotice";
 
 /** Month to open with: this month in the current year, else the year's first or last. */
 function defaultMonth(months: number[], now = Date.now()): number | null {
@@ -73,9 +75,12 @@ export default function BillsPage() {
       demands: data.demands,
       interest: data.interest,
       contactOf: (id) => contacts.get(id),
+      issued: data.year?.issuedBills,
+      asLocked: keepsOldDues(data.year),
       now,
     });
   }, [selectedMonth, data.statements, data.members, data.year, data.demands, data.interest, contacts, now]);
+  const last = usePreviousStatements(data);
 
   const shown = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -157,7 +162,7 @@ export default function BillsPage() {
     if (
       reissue &&
       !window.confirm(
-        `Re-issue the ${monthName(selectedMonth)} bills? The saved copy is replaced with the bills as they are now (${changes.length} changed).`,
+        `Issue the ${monthName(selectedMonth)} bills again (${changes.length} changed)? Only the totals of the sent bills are kept, and these are replaced now. Send the changed bills to the members again.`,
       )
     ) {
       return;
@@ -197,7 +202,8 @@ export default function BillsPage() {
   }
 
   const fy = data.year?.year ? `FY ${data.year.year}` : "this year";
-  const terms = interestTerms(data.interest, formatDate);
+  const termsOf = (bill: Bill) => interestTerms(data.interest, formatDate, keepsOldDues(data.year) ? undefined : bill);
+  const noCharges = !hasAnyDemand(data.demands);
 
   return (
     <div className="page">
@@ -225,22 +231,39 @@ export default function BillsPage() {
         />
       </div>
 
-      {!hasAnyDemand(data.demands) ? (
-        <div className="card">
-          <EmptyState
-            icon="receipt"
-            title="Set up demands first"
-            description={`Bills list what each flat is charged. Add maintenance and other demands for ${fy}.`}
-            action={
-              <Link href={`${base}/demands`} className="btn btn-primary">
-                Go to Demands
-              </Link>
-            }
-          />
+      {noCharges && !bills.some((b) => b.totalPayable > 0) ? (
+        <div className="space-y-5">
+          <LastYearDuesNotice societyId={societyId} yearId={yearId} data={data} last={last} />
+          <div className="card">
+            <EmptyState
+              icon="receipt"
+              title="Enter the charges first"
+              description={`Bills list what each flat is charged. Add maintenance and the other charges of ${fy}.`}
+              action={
+                <Link href={`${base}/demands`} className="btn btn-primary">
+                  Go to Charges &amp; interest
+                </Link>
+              }
+            />
+          </div>
         </div>
       ) : (
         <div className="space-y-5">
           <div className="no-print space-y-4">
+            {noCharges && (
+              <Alert
+                tone="warning"
+                title={`No charges are entered for ${fy} yet`}
+                action={
+                  <Link href={`${base}/demands`} className="btn btn-secondary btn-sm">
+                    Go to Charges &amp; interest
+                  </Link>
+                }
+              >
+                These bills have only what was owed at the end of last year, less what was paid since.
+              </Alert>
+            )}
+            <LastYearDuesNotice societyId={societyId} yearId={yearId} data={data} last={last} />
             {!hasPaymentDetails(data.society) && (
               <Alert
                 tone="info"
@@ -348,7 +371,7 @@ export default function BillsPage() {
                 action={
                   changes.length > 0 && canEdit ? (
                     <button type="button" className="btn btn-secondary btn-sm" disabled={issuing} onClick={issueBills}>
-                      Re-issue
+                      Issue again
                     </button>
                   ) : undefined
                 }
@@ -356,7 +379,7 @@ export default function BillsPage() {
                 {changes.length > 0 ? (
                   <>
                     Issued on {formatDate(issued.at)}
-                    {issued.byEmail ? ` by ${issued.byEmail}` : ""}. An entry, demand or opening balance
+                    {issued.byEmail ? ` by ${issued.byEmail}` : ""}. An entry, a charge or an opening balance
                     changed after that:{" "}
                     {changes
                       .slice(0, 6)
@@ -368,8 +391,8 @@ export default function BillsPage() {
                         }`;
                       })
                       .join("; ")}
-                    {changes.length > 6 ? ` and ${changes.length - 6} more` : ""}. Send revised bills to these
-                    members and re-issue.
+                    {changes.length > 6 ? ` and ${changes.length - 6} more` : ""}. Issue the bills again and
+                    send them to these members.
                   </>
                 ) : (
                   <>
@@ -417,7 +440,8 @@ export default function BillsPage() {
                 key={bill.memberId}
                 bill={bill}
                 society={data.society}
-                terms={terms}
+                payTo={data.societyNow}
+                terms={termsOf(bill)}
                 interestOn={isInterestOn(data.interest)}
                 onPrint={() => setPrintOnly(bill.memberId)}
                 email={emails.get(bill.memberId)}
@@ -543,6 +567,7 @@ function SendList({
 function BillSheet({
   bill,
   society,
+  payTo,
   terms,
   interestOn,
   onPrint,
@@ -552,6 +577,8 @@ function BillSheet({
 }: {
   bill: Bill;
   society: SocietyProfile;
+  /** The society as it is today: an old bill of a locked year is paid to today's name and account, too. */
+  payTo: SocietyProfile;
   terms: string;
   interestOn: boolean;
   onPrint: () => void;
@@ -559,7 +586,7 @@ function BillSheet({
   sent: SentMark | null;
   onSend: (via: SendVia) => void;
 }) {
-  const payment = paymentDetailLines(society);
+  const payment = paymentDetailLines(payTo);
   const message = billMessage(bill, society, formatMoney, formatDate);
   return (
     <article className="card print-sheet p-5 sm:p-7">
@@ -629,7 +656,14 @@ function BillSheet({
           ) : (
             bill.charges.map((c, i) => (
               <tr key={i}>
-                <td>{c.particulars}</td>
+                <td>
+                  {c.particulars}
+                  {c.raisedOn && c.payBy && (
+                    <span className="block text-xs text-slate-500">
+                      Charged on {formatDate(c.raisedOn)}, to be paid by {formatDate(c.payBy)}
+                    </span>
+                  )}
+                </td>
                 <td className="num">{formatAmount(c.amount)}</td>
               </tr>
             ))
@@ -663,7 +697,7 @@ function BillSheet({
         </tbody>
         <tfoot>
           <tr>
-            <td>{bill.totalPayable >= 0 ? "Total payable" : "Advance held (nothing to pay)"}</td>
+            <td>{bill.totalPayable > 0 ? "Total payable" : bill.totalPayable < 0 ? "Advance held (nothing to pay)" : "Nothing to pay"}</td>
             <td className="num">{formatAmount(Math.abs(bill.totalPayable))}</td>
           </tr>
         </tfoot>
@@ -678,16 +712,16 @@ function BillSheet({
             <p>
               <span className="font-semibold text-slate-800">How to pay: </span>
               {payment.join(" · ")}
-              {society.name ? ` · Cheques in favour of “${society.name}”` : ""}
+              {payTo.name ? ` · Cheques in favour of “${payTo.name}”` : ""}
             </p>
           )}
           {terms && <p>{terms}</p>}
-          <p>Payments received after the bill date will show on the next bill.</p>
+          <p>Payments received on or after {formatDate(bill.billDate)} will show on the next bill.</p>
         </div>
         {bill.totalPayable > 0 && (
           <UpiQr
-            upiId={society.upiId}
-            payee={society.bankAccountName || society.name}
+            upiId={payTo.upiId}
+            payee={payTo.bankAccountName || payTo.name}
             amount={bill.totalPayable}
             note={`Bill ${bill.billNo} ${bill.location || bill.memberName}`}
             size={96}

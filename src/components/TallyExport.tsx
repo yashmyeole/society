@@ -3,6 +3,7 @@
 import { useMemo, useState } from "react";
 import type { AccountsResult, ChartConfig } from "@/lib/accounts";
 import { bankAccounts, bankLedger } from "@/lib/banks";
+import { bankOfBooks } from "@/lib/lockedYear";
 import { type DemandHead, type MemberStatement, formatMemberLocation } from "@/lib/memberDues";
 import { buildTallyBooks, tallyMastersXml, tallyVouchersXml } from "@/lib/tally";
 import { Modal } from "@/components/Modal";
@@ -45,11 +46,12 @@ export function TallyExport({
     const all = bankAccounts(chart);
     const suggested = (name: string, number: string) => [name, number.slice(-4)].filter(Boolean).join(" ");
     if (all.length === 1) {
+      const { bankName, bankAccountNumber } = bankOfBooks(chart, society);
       return [
         {
           account: bankLedger(all[0].id),
           label: "Name of the bank ledger in Tally",
-          suggested: suggested(society.bankName || "Bank account", society.bankAccountNumber || ""),
+          suggested: suggested(bankName || "Bank account", bankAccountNumber || ""),
         },
       ];
     }
@@ -60,7 +62,7 @@ export function TallyExport({
         suggested: suggested(b.name, b.number),
       }))
       .filter((b) => result.balances.has(b.account));
-  }, [chart, result, society.bankName, society.bankAccountNumber]);
+  }, [chart, result, society]);
 
   const books = useMemo(
     () =>

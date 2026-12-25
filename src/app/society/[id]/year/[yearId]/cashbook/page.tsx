@@ -12,11 +12,11 @@ import { activeEntries } from "@/lib/entries";
 import { SearchableSelect } from "@/components/SearchableSelect";
 import { BankAccountDialog } from "@/components/BankAccountDialog";
 import { BookTable } from "@/components/BookTable";
+import { BooksPrint } from "@/components/BooksPrint";
+import { CashCount } from "@/components/CashCount";
 import { Icon, type IconName } from "@/components/Icon";
 import { Alert, Field, PageHeader, PageLoader, StatCard } from "@/components/ui";
 import { formatMoney } from "@/lib/format";
-import jsPDF from "jspdf";
-import html2canvas from "html2canvas";
 import ExcelJS, { Alignment, Style, Borders } from "exceljs";
 import { saveAs } from "file-saver";
 import { formatDate } from "@/lib/dateFormat";
@@ -36,9 +36,11 @@ import {
   bankOpenings,
   openingsFromLastYear,
 } from "@/lib/banks";
-import { type Book, bookOf, entryDetails, isMoneyOut, monthKey } from "@/lib/books";
+import { type Book, bookOf, entryDetails, entryNumber, isMoneyOut, monthKey, monthlyBooks } from "@/lib/books";
 import { cashBalances } from "@/lib/cash";
-import { findPreviousYear } from "@/lib/memberDues";
+import { findPreviousYear, getFinancialYearRange } from "@/lib/memberDues";
+import { normaliseSociety } from "@/lib/society";
+import { societyOfBooks } from "@/lib/lockedYear";
 
 interface Transaction {
   id: string;
@@ -74,13 +76,6 @@ interface Society {
   accounts?: ChartConfig;
 }
 
-/*
- * The bank and cash books are captured by html2canvas for the PDF export.
- * html2canvas cannot read Tailwind's oklch colours (it throws), so
- * everything inside #cashbook-content uses the design-system classes
- * (.card, .table, .text-in, .text-out), which are plain hex, or hex values.
- */
-
 function BookSection({
   title,
   description,
@@ -106,6 +101,7 @@ function OpeningBalanceCard({
   icon,
   amount,
   hint,
+  help,
   editing,
   value,
   inputId,
@@ -119,8 +115,11 @@ function OpeningBalanceCard({
   icon: IconName;
   amount: number;
   hint: string;
+  /** Where the figure is copied from. */
+  help: string;
   editing: boolean;
-  value: number;
+  /** As typed: a number only once it is saved. */
+  value: string;
   inputId: string;
   saving: boolean;
   onEdit?: () => void;
@@ -153,11 +152,12 @@ function OpeningBalanceCard({
           <Field
             label="Opening balance of the year (₹)"
             htmlFor={inputId}
-            hint="The balance on the first day of this financial year."
+            hint={help}
           >
             <input
               id={inputId}
               type="number"
+              step="0.01"
               inputMode="decimal"
               value={value}
               onChange={(e) => onChange(e.target.value)}
@@ -238,8 +238,8 @@ export default function CashbookPage() {
   const [year, setYear] = useState<FinancialYear | null>(null);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [loading, setLoading] = useState(true);
-  const [bankOpeningBalance, setBankOpeningBalance] = useState<number>(0);
-  const [cashOpeningBalance, setCashOpeningBalance] = useState<number>(0);
+  const [bankOpeningBalance, setBankOpeningBalance] = useState("");
+  const [cashOpeningBalance, setCashOpeningBalance] = useState("");
   const [editingBankOpening, setEditingBankOpening] = useState(false);
   const [editingCashOpening, setEditingCashOpening] = useState(false);
   const [savingBalance, setSavingBalance] = useState(false);
@@ -253,6 +253,7 @@ export default function CashbookPage() {
   } | null>(null);
   /** The bank account being changed; `account: null` adds one. */
   const [bankDialog, setBankDialog] = useState<{ account: BankAccount | null } | null>(null);
+  const [counting, setCounting] = useState(false);
   const { user } = useAuth();
   const { ownerId, canEdit, reload } = useYearAccess();
 
@@ -347,8 +348,6 @@ export default function CashbookPage() {
       if (yearSnapshot.exists()) {
         yearData = yearSnapshot.val() as FinancialYear;
         setYear(yearData);
-        setBankOpeningBalance(yearData.bankOpeningBalance || 0);
-        setCashOpeningBalance(yearData.cashOpeningBalance || 0);
       }
 
       // The previous financial year (its closing should be this year's opening)
@@ -400,8 +399,8 @@ export default function CashbookPage() {
     try {
       const fieldName =
         type === "bankOpening" ? "bankOpeningBalance" : "cashOpeningBalance";
-      const fieldValue =
-        type === "bankOpening" ? bankOpeningBalance : cashOpeningBalance;
+      const typed = Number(type === "bankOpening" ? bankOpeningBalance : cashOpeningBalance);
+      const fieldValue = Math.round((typed || 0) * 100) / 100;
       const was = Number(year?.[fieldName]) || 0;
 
       await saveChanges(
@@ -486,8 +485,6 @@ export default function CashbookPage() {
         after: fields("last"),
       });
       const { [MAIN_BANK]: main = openings[MAIN_BANK], ...others } = carried;
-      setBankOpeningBalance(main);
-      setCashOpeningBalance(previousClosing.cash);
       setYear((prev) =>
         prev
           ? {
@@ -506,46 +503,49 @@ export default function CashbookPage() {
     }
   };
 
+  /** A locked year keeps the name and address it was printed with. */
+  const profile = societyOfBooks(chartOfYear(year, society?.accounts), normaliseSociety(society));
+
   /** The bank books, the cash book and a summary for the chosen month, as a Word file. */
   const handleDownloadWord = () => {
     const period = selectedMonth === "all" ? "All months" : monthLabel(selectedMonth);
     const fy = year?.year || "";
-    const societyName = society?.name || "Society";
+    const societyName = profile.name || "Society";
     const table = (name: string, book: Book): ExcelTable => {
       const rows: ExcelCell[][] = [["", "", "", "Opening balance", null, null, book.opening]];
       book.entries.forEach((t, i) => {
         const out = isMoneyOut(t);
-        rows.push([formatDate(t.date), t.receiptNumber || "", t.chequeNumber || "", entryDetails(t), out ? null : t.amount, out ? t.amount : null, book.balances[i]]);
+        rows.push([formatDate(t.date), entryNumber(t), t.chequeNumber || "", entryDetails(t), out ? t.amount : null, out ? null : t.amount, book.balances[i]]);
       });
       return {
         sheet: name,
         title: [societyName, `${name} – ${period}`, `Financial year ${fy}`],
         columns: [
           { header: "Date", width: 11 },
-          { header: "Receipt no.", width: 10 },
+          { header: "Receipt / voucher no.", width: 10 },
           { header: "Cheque no.", width: 10 },
           { header: "Details", width: 34 },
-          { header: "Received (₹)", money: true, width: 13 },
           { header: "Paid (₹)", money: true, width: 13 },
+          { header: "Received (₹)", money: true, width: 13 },
           { header: "Balance (₹)", money: true, width: 14 },
         ],
         rows,
         footer: [
-          ["", "", "", "Total", book.income, book.expense, null],
+          ["", "", "", "Total", book.expense, book.income, null],
           ["", "", "", "Closing balance", null, null, book.closing],
         ],
       };
     };
     const tables = [...banks.map((b) => table(bankBookTitle(b), b.book)), table("Cash book", cashBook)];
-    const line = (label: string, b: Omit<Book, "entries" | "balances">): ExcelCell[] => [label, b.opening, b.income, b.expense, b.closing];
+    const line = (label: string, b: Omit<Book, "entries" | "balances">): ExcelCell[] => [label, b.opening, b.expense, b.income, b.closing];
     tables.unshift({
       sheet: "Summary",
       title: [societyName, `Cash and bank summary – ${period}`, `Financial year ${fy}`],
       columns: [
         { header: "", width: 18 },
         { header: "Opening (₹)", money: true },
-        { header: "Received (₹)", money: true },
         { header: "Paid (₹)", money: true },
+        { header: "Received (₹)", money: true },
         { header: "Closing (₹)", money: true },
       ],
       rows: [...banks.map((b) => line(b.name, b.book)), line("Cash", cashBook)],
@@ -622,26 +622,27 @@ export default function CashbookPage() {
 
         sheet.columns = [
           { width: 12 },
-          { width: 14 },
-          { width: 30 },
-          { width: 14 },
-          { width: 14 },
+          { width: 13 },
+          { width: 12 },
+          { width: 42 },
+          { width: 15 },
+          { width: 15 },
           { width: 16 },
         ];
 
         let r = 1;
 
-        sheet.mergeCells(`A${r}:F${r}`);
-        sheet.getCell(`A${r}`).value = society?.name;
+        sheet.mergeCells(`A${r}:G${r}`);
+        sheet.getCell(`A${r}`).value = profile.name;
         sheet.getCell(`A${r}`).style = titleStyle;
         r++;
 
-        sheet.mergeCells(`A${r}:F${r}`);
+        sheet.mergeCells(`A${r}:G${r}`);
         sheet.getCell(`A${r}`).value = title.toUpperCase();
         sheet.getCell(`A${r}`).style = subtitleStyle;
         r++;
 
-        sheet.mergeCells(`A${r}:F${r}`);
+        sheet.mergeCells(`A${r}:G${r}`);
         sheet.getCell(`A${r}`).value = `FINANCIAL YEAR: ${year?.year}`;
         sheet.getCell(`A${r}`).style = subtitleStyle;
 
@@ -653,7 +654,7 @@ export default function CashbookPage() {
 
         const headerRow = sheet.addRow([
           "Date",
-          "Receipt No",
+          "Receipt / Voucher No",
           "Cheque No",
           "Details",
           "Paid (₹)",
@@ -664,7 +665,7 @@ export default function CashbookPage() {
         headerRow.eachCell((c) => {
           c.border = headerBorder;
           c.font = { bold: true };
-          c.alignment = center;
+          c.alignment = { ...center, wrapText: true };
         });
 
         /*
@@ -699,7 +700,7 @@ export default function CashbookPage() {
 
           const row = sheet.addRow([
             formatDate(t.date),
-            t.receiptNumber || "",
+            entryNumber(t),
             t.chequeNumber || "",
             details,
             isMoneyOut(t) ? t.amount : "",
@@ -707,6 +708,8 @@ export default function CashbookPage() {
             book.balances[i],
           ]);
 
+          row.alignment = { vertical: "top" };
+          row.getCell(4).alignment = { vertical: "top", wrapText: true };
           row.getCell(5).numFmt = "0.00";
           row.getCell(6).numFmt = "0.00";
           row.getCell(7).numFmt = "0.00";
@@ -786,7 +789,7 @@ export default function CashbookPage() {
       summary.columns = [{ width: 30 }, { width: 18 }];
 
       summary.mergeCells("A1:B1");
-      summary.getCell("A1").value = society?.name;
+      summary.getCell("A1").value = profile.name;
       summary.getCell("A1").style = titleStyle;
 
       summary.mergeCells("A2:B2");
@@ -834,59 +837,28 @@ export default function CashbookPage() {
 
       saveAs(
         new Blob([buffer]),
-        `${society?.name}-Cashbook-${year?.year}-${selectedMonth === "all" ? "All-Months" : selectedMonth}.xlsx`,
+        `${profile.name}-Cashbook-${year?.year}-${selectedMonth === "all" ? "All-Months" : selectedMonth}.xlsx`,
       );
     } catch (error) {
       console.error(error);
     }
   };
 
-  const handleDownloadPDF = async () => {
-    const element = document.getElementById("cashbook-content");
-    if (!element) {
-      alert("Cashbook content not found.");
-      return;
-    }
-
-    try {
-      const canvas = await html2canvas(element, {
-        allowTaint: true,
-        useCORS: true,
-        logging: false,
-        backgroundColor: "#ffffff",
-      });
-
-      const imgData = canvas.toDataURL("image/png");
-      const pdf = new jsPDF({
-        orientation: "landscape",
-        unit: "mm",
-        format: "a4",
-      });
-
-      const pdfWidth = pdf.internal.pageSize.getWidth();
-      const pdfHeight = pdf.internal.pageSize.getHeight();
-      const imgWidth = pdfWidth - 20;
-      const imgHeight = (canvas.height * imgWidth) / canvas.width;
-      let heightLeft = imgHeight;
-      let position = 10;
-
-      pdf.addImage(imgData, "PNG", 10, position, imgWidth, imgHeight);
-      heightLeft -= pdfHeight - 20;
-
-      while (heightLeft > 0) {
-        position = heightLeft - imgHeight + 10;
-        pdf.addPage();
-        pdf.addImage(imgData, "PNG", 10, position, imgWidth, imgHeight);
-        heightLeft -= pdfHeight - 20;
-      }
-
-      const filename = `${society?.name || "Cashbook"}-${year?.year || "Report"}-${selectedMonth === "all" ? "All-Months" : selectedMonth}.pdf`;
-      pdf.save(filename);
-    } catch (error) {
-      console.error("PDF Error:", error);
-      alert(`Error: ${(error as Error).message}`);
-    }
-  };
+  /** The books on paper: month by month, as in the year-end report. */
+  const printed = useMemo(() => {
+    const range = getFinancialYearRange(year?.year);
+    if (!range) return [];
+    return monthlyBooks({
+      entries: transactions,
+      banks: banks.filter((b) => banks.length === 1 || openings[b.id] || transactions.some((t) => bankIdOf(t) === b.id)),
+      openings,
+      cashOpening: Number(year?.cashOpeningBalance) || 0,
+      start: range.start,
+      end: range.end - 1,
+    }).filter((m) =>
+      selectedMonth === "all" ? m.cash.entries.length > 0 || m.banks.some((b) => b.book.entries.length > 0) : m.month === selectedMonth,
+    );
+  }, [year, transactions, banks, openings, selectedMonth]);
 
   if (loading) {
     return (
@@ -904,9 +876,10 @@ export default function CashbookPage() {
   const societyBanks = bankAccounts(society?.accounts);
 
   return (
-    <div className="page">
+    <>
+    <div className="page no-print">
       <PageHeader
-        title="Cashbook"
+        title="Cash book"
         description="Bank and cash book with running balances. Choose a month to see or export just that month."
         actions={
           <>
@@ -935,14 +908,16 @@ export default function CashbookPage() {
             </button>
             <button
               type="button"
-              onClick={handleDownloadPDF}
+              onClick={() => window.print()}
               className="btn btn-secondary"
-              title={`Download PDF for ${periodLabel}`}
+              title="Opens the print window: choose “Save as PDF” there"
             >
               <Icon name="download" />
-              <span>
-                <span className="sr-only">Download </span>PDF ({periodLabel})
-              </span>
+              <span>PDF ({periodLabel})</span>
+            </button>
+            <button type="button" onClick={() => window.print()} className="btn btn-primary">
+              <Icon name="printer" />
+              <span>Print ({periodLabel})</span>
             </button>
           </>
         }
@@ -973,6 +948,9 @@ export default function CashbookPage() {
             Cheque and UPI entries go to the bank book, cash entries to the
             cash book.
           </p>
+          <button type="button" className="btn btn-secondary sm:ml-auto" onClick={() => setCounting(true)}>
+            <Icon name="cash" /> Count the cash
+          </button>
         </div>
 
         {openingMismatch && previousClosing && (
@@ -1014,6 +992,7 @@ export default function CashbookPage() {
                 icon="bank"
                 amount={b.book.opening}
                 hint={`${b.number ? `A/c ${b.number} · ` : ""}${openingHint(openings[b.id] || 0)}`}
+                help="Copy the bank balance from last year's balance sheet (31 March), not from the passbook. Cheques the bank had not passed by then are entered under Bank check. Type a minus for an overdraft."
                 editing={!severalBanks && editingBankOpening}
                 value={bankOpeningBalance}
                 inputId="bank-opening-balance"
@@ -1023,9 +1002,12 @@ export default function CashbookPage() {
                     ? undefined
                     : severalBanks
                       ? () => setBankDialog({ account: b })
-                      : () => setEditingBankOpening(true)
+                      : () => {
+                          setBankOpeningBalance(String(Number(year?.bankOpeningBalance) || 0));
+                          setEditingBankOpening(true);
+                        }
                 }
-                onChange={(value) => setBankOpeningBalance(parseFloat(value) || 0)}
+                onChange={setBankOpeningBalance}
                 onSave={() => handleSaveBalance("bankOpening")}
                 onCancel={() => setEditingBankOpening(false)}
               />
@@ -1035,20 +1017,28 @@ export default function CashbookPage() {
               icon="cash"
               amount={cashBook.opening}
               hint={openingHint(year?.cashOpeningBalance || 0)}
+              help="Copy the cash in hand from last year's balance sheet (31 March)."
               editing={editingCashOpening}
               value={cashOpeningBalance}
               inputId="cash-opening-balance"
               saving={savingBalance}
-              onEdit={canEdit ? () => setEditingCashOpening(true) : undefined}
-              onChange={(value) => setCashOpeningBalance(parseFloat(value) || 0)}
+              onEdit={
+                canEdit
+                  ? () => {
+                      setCashOpeningBalance(String(Number(year?.cashOpeningBalance) || 0));
+                      setEditingCashOpening(true);
+                    }
+                  : undefined
+              }
+              onChange={setCashOpeningBalance}
               onSave={() => handleSaveBalance("cashOpening")}
               onCancel={() => setEditingCashOpening(false)}
             />
           </div>
         </div>
 
-        {/* Bank and cash books – this block is what the PDF captures */}
-        <div id="cashbook-content" className="space-y-6">
+        {/* Bank and cash books */}
+        <div className="space-y-6">
           {banks.map((b) => (
             <BookSection
               key={b.id}
@@ -1122,5 +1112,18 @@ export default function CashbookPage() {
         />
       )}
     </div>
+    {counting ? (
+      <CashCount
+        society={profile}
+        yearLabel={year?.year || ""}
+        entries={transactions}
+        opening={Number(year?.cashOpeningBalance) || 0}
+        auditHref={`/society/${societyId}/year/${yearId}/audit`}
+        onClose={() => setCounting(false)}
+      />
+    ) : (
+      <BooksPrint society={profile} yearLabel={year?.year || ""} period={periodLabel} months={printed} />
+    )}
+    </>
   );
 }

@@ -7,9 +7,10 @@
  */
 import { whatsappLink, whatsappNumber } from "@/lib/society";
 
-export type SendVia = "whatsapp" | "sms" | "email";
+/** "letter": printed, for reminders. */
+export type SendVia = "whatsapp" | "sms" | "email" | "letter";
 
-export const SEND_LABELS: Record<SendVia, string> = { whatsapp: "WhatsApp", sms: "SMS", email: "E-mail" };
+export const SEND_LABELS: Record<SendVia, string> = { whatsapp: "WhatsApp", sms: "SMS", email: "E-mail", letter: "letter" };
 
 /** A message opened for one member (financialYears/{id}/billsSent, reminders). */
 export interface SentMark {

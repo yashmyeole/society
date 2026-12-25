@@ -7,7 +7,17 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { logSafe, prepareUpdates, SaveDataError } from "../../src/lib/updatePaths.ts";
+import { changedPaths, logSafe, prepareUpdates, SaveDataError } from "../../src/lib/updatePaths.ts";
+
+describe("changedPaths", () => {
+  it("sends the fields that were changed, and none of the others", () => {
+    const before = { amount: 500, reason: "June", bankId: null, clearedOn: undefined, list: [{ no: "1", text: "x" }], gone: "y" };
+    const after = { amount: 550, reason: "June", list: [{ no: "1", text: "x" }], extra: "" };
+    assert.deepEqual(changedPaths("transactions/t1", before, after), { "transactions/t1/amount": 550, "transactions/t1/gone": null, "transactions/t1/extra": "" });
+    assert.deepEqual(changedPaths("a", before, { ...before }), {});
+    assert.deepEqual(changedPaths("a", null, { x: 1, y: undefined }), { "a/x": 1 });
+  });
+});
 
 describe("prepareUpdates", () => {
   it("passes ordinary changes through", () => {
@@ -104,6 +114,21 @@ describe("the app's database calls", () => {
       .filter(({ text }) => imported(text).some((name) => writes.includes(name)))
       .map(({ file }) => file);
     assert.deepEqual(offenders, []);
+  });
+
+  it("never send all the charges, the budget or last year's figures: what someone else saved since the page was opened would go", () => {
+    for (const list of ["demands", "budget", "lastYearFigures"]) {
+      const writers = sources.filter(({ text }) => text.includes(`const path = \`financialYears/\${yearId}/${list}\`;`));
+      assert.equal(writers.length, 1, list);
+      assert.doesNotMatch(writers[0].text, /\[path\]: (?!null\b)/, writers[0].file);
+    }
+  });
+
+  it("save a record whole when it was deleted on another computer: the changed fields alone would be a piece of it", () => {
+    for (const file of ["app/society/[id]/year/[yearId]/vendors/page.tsx", "app/society/[id]/year/[yearId]/funds/page.tsx", "components/InterestSettingsCard.tsx"]) {
+      const { text } = sources.find((s) => s.file === path.normalize(file));
+      assert.match(text, /\(await isStored\(path\)\) \? changedPaths\(/, file);
+    }
   });
 
   it("every lookup has its index and a read rule in database.rules.json", () => {

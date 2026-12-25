@@ -7,16 +7,17 @@ import { DocumentHeader } from "@/components/DocumentHeader";
 import { Icon } from "@/components/Icon";
 import { Alert, Field, PageHeader, PageLoader } from "@/components/ui";
 import { useYearAccess } from "@/context/SocietyAccess";
+import { changedPaths } from "@/lib/updatePaths";
 import { headAccount } from "@/lib/accounts";
 import { saveChanges, saveErrorMessage } from "@/lib/audit";
-import { type BudgetRow, budgetKey, budgetRows, fromLastYear, monthsGone } from "@/lib/budget";
+import { type BudgetRow, budgetKey, budgetRows, fromLastYear, lastYearLines, monthsGone, outsideBudget } from "@/lib/budget";
 import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
 import { formatMoney } from "@/lib/format";
-import { countedIncomeHeads, getFinancialYearRange } from "@/lib/memberDues";
+import { countedIncomeHeads, getFinancialYearRange, keepsOldDues } from "@/lib/memberDues";
 import { fileName } from "@/lib/tableExcel";
 import { type FileKind, saveTables } from "@/lib/reportFiles";
 import { AutoDownload } from "@/components/AutoDownload";
-import { expenseTypeOptions, incomeTypeOptions } from "@/lib/transactionHeads";
+import { PREVIOUS_DUES_HEAD, expenseTypeOptions, incomeTypeOptions } from "@/lib/transactionHeads";
 import { chartFor, useAccounts, usePreviousAccounts } from "@/lib/useAccounts";
 import { useYearData } from "@/lib/useYearData";
 
@@ -28,7 +29,8 @@ export default function BudgetPage() {
   const yearId = params.yearId as string;
   const data = useYearData(societyId, yearId);
   const accounts = useAccounts(data);
-  const previous = usePreviousAccounts(data);
+  const previousBooks = usePreviousAccounts(data);
+  const previous = useMemo(() => lastYearLines(data.year?.lastYearFigures, previousBooks), [data.year, previousBooks]);
   const chart = chartFor(data);
   const { canEdit } = useYearAccess();
   const [now] = useState(() => Date.now());
@@ -53,7 +55,7 @@ export default function BudgetPage() {
 
   // Heads that can be budgeted (income and expenditure accounts).
   const addable = useMemo(() => {
-    const duesHeads = countedIncomeHeads(data.demands);
+    const duesHeads = countedIncomeHeads(data.demands, keepsOldDues(data.year));
     const seen = new Set(rows.map((r) => r.account));
     const out: Array<{ account: string; label: string }> = [];
     const consider = (kind: "income" | "expense" | "demand", name: string) => {
@@ -63,10 +65,11 @@ export default function BudgetPage() {
       out.push({ account, label: `${account.startsWith("inc:") ? "Income" : "Expense"} – ${account.slice(4)}` });
     };
     data.demands.forEach((d) => consider("demand", d.name));
-    incomeTypeOptions.forEach((o) => consider("income", o.value));
+    // Last year's dues that come in are no income of this year.
+    incomeTypeOptions.filter((o) => o.value !== PREVIOUS_DUES_HEAD).forEach((o) => consider("income", o.value));
     expenseTypeOptions.forEach((o) => consider("expense", o.value));
     return out.sort((a, b) => a.label.localeCompare(b.label));
-  }, [rows, chart, data.demands]);
+  }, [rows, chart, data.demands, data.year]);
 
   const valueOf = (r: BudgetRow) => {
     if (!editing) return r.budget;
@@ -81,6 +84,9 @@ export default function BudgetPage() {
   const actualExpense = total("expense", (r) => r.actual);
   const lastIncome = total("income", (r) => r.lastYear);
   const lastExpense = total("expense", (r) => r.lastYear);
+  const hasBudget = rows.some((r) => r.budget !== null);
+  const outside = rows.filter((r) => outsideBudget(r, hasBudget));
+  const outsideText = outside.map((r) => `${r.name} ${formatMoney(r.actual)}`).join("; ");
 
   const startEditing = () => {
     const lines: Record<string, string> = {};
@@ -102,8 +108,8 @@ export default function BudgetPage() {
     const lines: Record<string, number> = {};
     Object.entries(editing.lines).forEach(([account, text]) => {
       if (text.trim() === "") return;
-      const n = Math.round((Number(text) || 0) * 100) / 100;
-      if (n) lines[budgetKey(account)] = n;
+      // A 0 stays: nothing is to be spent under that head.
+      lines[budgetKey(account)] = Math.round((Number(text) || 0) * 100) / 100;
     });
     const approvedOn = editing.approvedOn ? parseDDMMYYYY(editing.approvedOn) : null;
     if (editing.approvedOn && approvedOn === null) {
@@ -114,8 +120,10 @@ export default function BudgetPage() {
     setBusy(true);
     setError("");
     try {
+      const path = `financialYears/${yearId}/budget`;
       await saveChanges(
-        { [`financialYears/${yearId}/budget`]: record },
+        // Only what changed: another line, or a note, can have been saved on another computer meanwhile.
+        { ...changedPaths(`${path}/lines`, budget?.lines, lines), ...changedPaths(path, { note: "", ...budget, lines: null }, { ...budget, ...record, lines: null }) },
         {
           societyId,
           yearId,
@@ -159,7 +167,10 @@ export default function BudgetPage() {
             ["Total expenditure", lastExpense, budgetExpense, actualExpense, actualExpense - budgetExpense],
           ],
           footer: [["Surplus / (deficit)", lastIncome - lastExpense, budgetIncome - budgetExpense, actualIncome - actualExpense, null]],
-          notes: budget?.approvedOn ? [`Approved by the general body on ${formatDate(budget.approvedOn)}.`] : [],
+          notes: [
+            ...(budget?.approvedOn ? [`Approved by the general body on ${formatDate(budget.approvedOn)}.`] : []),
+            ...(outside.length ? [`Spent, but not in the budget: ${outsideText}.`] : []),
+          ],
         },
       ],
       fileName("Budget", data.society.name || "Society", data.year?.year || ""),
@@ -180,6 +191,7 @@ export default function BudgetPage() {
     const bt = type === "income" ? budgetIncome : budgetExpense;
     const at = type === "income" ? actualIncome : actualExpense;
     const lt = type === "income" ? lastIncome : lastExpense;
+    const over = type === "expense" && hasBudget && at - bt > 0.5;
     return (
       <>
         <tr className="bg-slate-50">
@@ -190,6 +202,7 @@ export default function BudgetPage() {
         {list.map((r) => {
           const b = valueOf(r);
           const diff = b === null ? null : r.actual - b;
+          const notPlanned = !editing && outsideBudget(r, hasBudget);
           const bad = diff !== null && (type === "expense" ? diff > 0.5 : diff < -0.5 && accounts.yearOver);
           return (
             <tr key={r.account}>
@@ -213,8 +226,8 @@ export default function BudgetPage() {
                 )}
               </td>
               <td className="num">{r.actual ? formatMoney(r.actual) : "—"}</td>
-              <td className={`num ${bad ? "font-semibold text-red-600" : ""}`}>
-                {diff === null ? "—" : `${diff > 0 ? "+" : diff < 0 ? "−" : ""}${formatMoney(Math.abs(diff))}`}
+              <td className={`num ${bad || notPlanned ? "font-semibold text-red-600" : ""}`}>
+                {notPlanned ? "not in the budget" : diff === null ? "—" : `${diff > 0 ? "+" : diff < 0 ? "−" : ""}${formatMoney(Math.abs(diff))}`}
               </td>
               <td className="num text-slate-600">{b ? pct(r.actual, b) : "—"}</td>
             </tr>
@@ -225,14 +238,12 @@ export default function BudgetPage() {
           <td className="num text-slate-500">{formatMoney(lt)}</td>
           <td className="num">{formatMoney(bt)}</td>
           <td className="num">{formatMoney(at)}</td>
-          <td className="num">{formatMoney(at - bt)}</td>
-          <td className="num">{pct(at, bt)}</td>
+          <td className={`num ${over ? "text-red-600" : ""}`}>{formatMoney(at - bt)}</td>
+          <td className={`num ${over ? "text-red-600" : ""}`}>{pct(at, bt)}</td>
         </tr>
       </>
     );
   };
-
-  const hasBudget = rows.some((r) => r.budget !== null);
 
   return (
     <div className="page">
@@ -278,10 +289,20 @@ export default function BudgetPage() {
       <div className="space-y-5">
         {error && <Alert tone="danger">{error}</Alert>}
         {!hasBudget && !editing && (
-          <Alert tone="info" title="No budget yet">
-            The committee prepares the budget and the general body approves it. Start from last year&apos;s figures with
-            “Make the budget”.
-          </Alert>
+          <div className="no-print">
+            <Alert tone="info" title="No budget yet">
+              The committee prepares the budget and the general body approves it. Start from last year&apos;s figures with
+              “Make the budget”.
+            </Alert>
+          </div>
+        )}
+
+        {outside.length > 0 && !editing && (
+          <div className="no-print">
+            <Alert tone="warning" title="Spent, but not in the budget">
+              {outsideText}. Tell the general body, or add these heads with “Edit budget” if it approved them.
+            </Alert>
+          </div>
         )}
 
         {editing && (
@@ -310,7 +331,7 @@ export default function BudgetPage() {
               >
                 Fill from last year
               </button>
-              {!previous && <span className="text-xs text-slate-500">No previous year in the app.</span>}
+              {!previous && <span className="text-xs text-slate-500">Last year&apos;s figures aren&apos;t in the app. Type them on “Last year&apos;s figures”.</span>}
             </div>
             <div className="grid gap-3 sm:grid-cols-2">
               <Field label="Add a head" htmlFor="b-add">
@@ -344,7 +365,7 @@ export default function BudgetPage() {
           </div>
         )}
 
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+        <div className="no-print grid grid-cols-1 gap-4 sm:grid-cols-3">
           <div className="card p-4">
             <p className="text-sm text-slate-500">Budgeted {budgetIncome - budgetExpense >= 0 ? "surplus" : "deficit"}</p>
             <p className="tabular text-xl font-bold text-slate-900">{formatMoney(Math.abs(budgetIncome - budgetExpense))}</p>
@@ -360,12 +381,14 @@ export default function BudgetPage() {
           </div>
           <div className="card p-4">
             <p className="text-sm text-slate-500">Expenditure used</p>
-            <p className="tabular text-xl font-bold text-slate-900">{pct(actualExpense, budgetExpense)}</p>
+            <p className={`tabular text-xl font-bold ${hasBudget && actualExpense - budgetExpense > 0.5 ? "text-red-600" : "text-slate-900"}`}>
+              {pct(actualExpense, budgetExpense)}
+            </p>
             {!accounts.yearOver && <p className="text-xs text-slate-500">{Math.round((gone / 12) * 100)}% of the year gone</p>}
           </div>
         </div>
 
-        <div className="card print-sheet overflow-hidden">
+        <div className="card print-sheet overflow-hidden print:overflow-visible">
           <div className="hidden print:block">
             <DocumentHeader
               society={data.society}

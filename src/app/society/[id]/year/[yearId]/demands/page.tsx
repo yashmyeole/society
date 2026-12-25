@@ -4,6 +4,8 @@ import { useState, useEffect, useMemo, useRef } from "react";
 import { useParams } from "next/navigation";
 import { ref, get } from "firebase/database";
 import { db } from "@/lib/firebase";
+import { SaveDataError, changedPaths } from "@/lib/updatePaths";
+import { membersOfYear } from "@/lib/lockedMembers";
 import { useYearAccess } from "@/context/SocietyAccess";
 import { loadSocietyRecords } from "@/lib/access";
 import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
@@ -22,6 +24,21 @@ import { formatMoney } from "@/lib/format";
 import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
 import { demandHeadOptions } from "@/lib/transactionHeads";
 import {
+  amountsSince,
+  chargePeriods,
+  chargesToCopy,
+  earlierAmounts,
+  firstMonthChanged,
+  firstUnbilled,
+  monthText,
+  monthsToChange,
+  nameTaken,
+  sameAmounts,
+  savedMeanwhile,
+} from "@/lib/charges";
+import { type IssuedBills, monthKey, yearMonths } from "@/lib/reports";
+import {
+  type DemandAmounts,
   type DemandFrequency,
   type DemandHead,
   type DemandMode,
@@ -30,18 +47,22 @@ import {
   DEFAULT_PAID_VIA,
   DEMAND_FREQUENCY_OPTIONS,
   DEMAND_NAME_SUGGESTIONS,
+  DUES_INCOME_TYPES,
+  billDueDate,
   buildYearStatements,
   demandHeadRecord,
   findPreviousYear,
   formatMemberLocation,
   frequencyLabel,
+  frequencyMonths,
   frequencyPer,
   paidViaForPurpose,
   getFinancialYearRange,
-  getFinancialYearStart,
+  isInterestOn,
   isMemberActiveInYear,
   membershipLabel,
   normaliseDemands,
+  normaliseInterest,
   orderMembersByFlat,
 } from "@/lib/memberDues";
 
@@ -53,6 +74,9 @@ interface FinancialYearRecord {
   demands?: Record<string, unknown>;
   maintenance?: unknown;
   memberDues?: Record<string, MemberDuesRecord>;
+  interest?: Parameters<typeof normaliseInterest>[0];
+  issuedBills?: Record<string, IssuedBills>;
+  billsSent?: Record<string, unknown>;
 }
 
 interface FinancialYearEntry extends FinancialYearRecord {
@@ -87,9 +111,16 @@ interface DemandForm {
   // The income head was chosen by hand; otherwise it follows the purpose.
   customPaidVia: boolean;
   memberAmounts: Record<string, string>;
+  // The month the amounts hold from ("2026-12"); "" is the beginning, null: not chosen yet.
+  from: string | null;
+  // First and last month of the charge; "" is that of the year.
+  firstMonth: string;
+  lastMonth: string;
 }
 
 const paidViaOptions = demandHeadOptions;
+
+const thereAlready = (name: string) => `There is already a charge called "${name}" in this year.`;
 
 const parseAmount = (value: string): number | null => {
   if (value.trim() === "") return null;
@@ -111,6 +142,9 @@ export default function DemandsPage() {
   const [form, setForm] = useState<DemandForm | null>(null);
   const [memberSearch, setMemberSearch] = useState("");
   const [fillAmount, setFillAmount] = useState("");
+  // The interest card is loaded anew when the charges change; after copying them it offers last year's interest.
+  const [chargesSaved, setChargesSaved] = useState(0);
+  const [offerInterest, setOfferInterest] = useState(false);
   const editorRef = useRef<HTMLDivElement>(null);
   const { ownerId, canEdit } = useYearAccess();
 
@@ -136,7 +170,7 @@ export default function DemandsPage() {
       const memberRecords = await loadSocietyRecords<MemberRecord>("members", societyId, ownerId);
       setMembers(
         orderMembersByFlat(
-          memberRecords.map((value) => ({
+          membersOfYear(yearSnapshot.val() as { lock?: unknown } | null, memberRecords).map((value) => ({
             id: value.id,
             name: value.name || "",
             wing: value.wing || "",
@@ -215,17 +249,23 @@ export default function DemandsPage() {
     [societyYears, yearId, yearLabel, year],
   );
   const previousHeads = useMemo(
-    () =>
-      normaliseDemands(previousYear).filter((h) => h.frequency !== "one-time"),
+    () => chargesToCopy(normaliseDemands(previousYear)),
     [previousYear],
   );
+
+  const months = useMemo(() => yearMonths(yearLabel).map(monthKey), [yearLabel]);
+  /** Months whose bills were issued or sent. */
+  const billed = useMemo(
+    () => [...Object.keys(year?.issuedBills || {}), ...Object.keys(year?.billsSent || {})].sort(),
+    [year],
+  );
+  const lastBilled = billed[billed.length - 1] || "";
 
   // ---------------------------------------------------------------------
   // Editor
   // ---------------------------------------------------------------------
 
   const openEditor = (head?: DemandHead) => {
-    const fyStart = getFinancialYearStart(yearLabel);
     setForm(
       head
         ? {
@@ -243,6 +283,9 @@ export default function DemandsPage() {
                 String(v),
               ]),
             ),
+            from: null,
+            firstMonth: head.firstMonth || "",
+            lastMonth: head.lastMonth || "",
           }
         : {
             id: null,
@@ -250,10 +293,13 @@ export default function DemandsPage() {
             frequency: "monthly",
             mode: "same",
             amount: "",
-            dueDate: fyStart ? formatDate(fyStart) : "",
+            dueDate: "",
             incomeHead: paidViaForPurpose(heads.length === 0 ? "Maintenance" : ""),
             customPaidVia: false,
             memberAmounts: {},
+            from: null,
+            firstMonth: "",
+            lastMonth: "",
           },
     );
     setMemberSearch("");
@@ -282,16 +328,22 @@ export default function DemandsPage() {
     );
   }, [editorMembers, memberSearch]);
 
+  /** The months the amounts in the form can hold from, and the one chosen or proposed (null: still to be chosen). */
+  const whenOf = (f: DemandForm, amounts: DemandAmounts): { choices: string[]; from: string | null; changed: boolean } => {
+    const saved = heads.find((h) => h.id === f.id);
+    if (!saved || saved.frequency !== f.frequency || f.frequency === "one-time") return { choices: [], from: "", changed: false };
+    const choices = monthsToChange(months, { frequency: f.frequency, firstMonth: f.firstMonth, lastMonth: f.lastMonth });
+    const changed = !sameAmounts(saved, amounts);
+    const since = amountsSince(saved);
+    if (f.from !== null && (f.from === "" || choices.includes(f.from))) return { choices, from: f.from, changed };
+    if (!changed) return { choices, from: since, changed };
+    return { choices, from: choices.length ? firstUnbilled(choices, billed) || null : "", changed };
+  };
+
   const formToHead = (f: DemandForm): DemandHead | string => {
     const name = f.name.trim();
-    if (!name) return "Please enter the purpose of the demand.";
-    if (
-      heads.some(
-        (h) => h.id !== f.id && h.name.toLowerCase() === name.toLowerCase(),
-      )
-    ) {
-      return `A demand called "${name}" already exists for this year.`;
-    }
+    if (!name) return "Please enter what the charge is for.";
+    if (nameTaken(heads, { id: f.id, name })) return thereAlready(name);
     const amount = f.mode === "same" ? parseAmount(f.amount) : 0;
     if (
       f.mode === "same" &&
@@ -318,25 +370,34 @@ export default function DemandsPage() {
     let dueDate: number | null = null;
     if (f.frequency === "one-time") {
       dueDate = parseDDMMYYYY(f.dueDate);
-      if (dueDate === null) return "Please enter the date of the one-time demand.";
+      if (dueDate === null) return "Please enter the date of the one-time charge.";
       const range = getFinancialYearRange(yearLabel);
       if (range && (dueDate < range.start || dueDate >= range.end)) {
-        return `The date of the one-time demand must be within FY ${yearLabel}.`;
+        return `The date of the one-time charge must be within FY ${yearLabel}.`;
       }
     }
     const existing = heads.find((h) => h.id === f.id);
+    const amounts: DemandAmounts = { mode: f.mode, amount: amount || 0, memberAmounts };
+    const { from } = whenOf(f, amounts);
+    if (from === null) return "Please choose from which month the new amount is charged.";
+    if (f.firstMonth && f.lastMonth && f.lastMonth < f.firstMonth) {
+      return "The last month can't be before the first month.";
+    }
+    const recurring = f.frequency !== "one-time";
+    const earlier = existing && recurring && existing.frequency === f.frequency ? earlierAmounts(existing, amounts, from) : undefined;
     return {
       id: f.id || "",
       name,
       frequency: f.frequency,
-      mode: f.mode,
-      amount: amount || 0,
-      memberAmounts,
+      ...amounts,
       dueDate,
       incomeHead: f.incomeHead || DEFAULT_PAID_VIA,
       order:
         existing?.order ??
         heads.reduce((max, h) => Math.max(max, h.order), -1) + 1,
+      ...(recurring && f.firstMonth ? { firstMonth: f.firstMonth } : {}),
+      ...(recurring && f.lastMonth ? { lastMonth: f.lastMonth } : {}),
+      ...(earlier ? { earlier } : {}),
     };
   };
 
@@ -363,13 +424,76 @@ export default function DemandsPage() {
     return { total, flats };
   })();
 
+  const savedHead = form?.id ? heads.find((h) => h.id === form.id) : undefined;
+  const when = (() => {
+    if (!form || !savedHead) return null;
+    const memberAmounts: Record<string, number> = {};
+    Object.entries(form.memberAmounts).forEach(([id, value]) => {
+      const n = parseAmount(value);
+      if (n !== null && !Number.isNaN(n)) memberAmounts[id] = n;
+    });
+    return whenOf(form, { mode: form.mode, amount: form.mode === "same" ? parseAmount(form.amount) || 0 : 0, memberAmounts });
+  })();
+
+  /** The first month that comes out differently with what is in the form, and the months of later changes that stay for what wasn't edited. */
+  const { changedFrom, laterChanges } = (() => {
+    const next = form && savedHead ? formToHead(form) : "";
+    if (!savedHead || typeof next === "string") return { changedFrom: "", laterChanges: [] };
+    const from = when?.changed ? when.from : null;
+    return {
+      changedFrom: firstMonthChanged(savedHead, next, months),
+      laterChanges: from === null ? [] : chargePeriods(next, months).flatMap((p, i) => (i > 0 && p.from > from ? [monthText(p.from)] : [])),
+    };
+  })();
+
+  /** The months a charge can end with: a bill for several months isn't cut. Not the last of the year, which is no end. */
+  const lastMonths = (frequency: DemandFrequency): string[] => {
+    const every = frequencyMonths(frequency) || 1;
+    return months.filter((_, i) => i < months.length - 1 && (i + 1) % every === 0);
+  };
+
+  /** Which bill a one-time charge is on, and from when interest runs on it. */
+  const oneTimeHint = (f: DemandForm): string => {
+    const who = "Charged to whoever owns the flat on this date.";
+    const date = parseDDMMYYYY(f.dueDate);
+    if (date === null || !months.includes(monthKey(date))) return who;
+    const bill = yearMonths(yearLabel).find((m) => m >= date);
+    const interest = normaliseInterest(year?.interest);
+    return `${who} ${
+      bill ? `It is on the bill of ${formatDate(bill)}.` : "No bill of this year comes after it: tell the members with a notice. What isn't paid goes into next year's dues."
+    }${isInterestOn(interest) ? ` To be paid by ${formatDate(billDueDate(date, interest.graceDays, "one-time"))}; interest runs after that.` : ""}`;
+  };
+
+  /** The charges as stored, with what someone else changed since the page was opened. */
+  const showStored = (stored: Record<string, ReturnType<typeof demandHeadRecord>> | null) => {
+    setYear((prev) =>
+      prev
+        ? {
+            ...prev,
+            demands: stored && Object.keys(stored).length > 0 ? stored : undefined,
+            maintenance: undefined,
+          }
+        : prev,
+    );
+    setChargesSaved((n) => n + 1);
+  };
+
   const writeHeads = async (next: DemandHead[], summary: string) => {
     const record: Record<string, ReturnType<typeof demandHeadRecord>> = {};
     next.forEach((h) => (record[h.id] = demandHeadRecord(h)));
-    // Writing `demands` replaces the old single maintenance setting.
+    const path = `financialYears/${yearId}/demands`;
+    const stored: typeof record | null = (await get(ref(db, path))).val();
+    const twice = savedMeanwhile(normaliseDemands({ demands: stored }), heads, next);
+    if (twice) {
+      showStored(stored);
+      throw new SaveDataError(thereAlready(twice.name));
+    }
+    // Writing `demands` replaces the old single maintenance setting. Only the charges
+    // that changed are sent: someone else can have saved another one since the page was
+    // opened, also when there was none then.
     await saveChanges(
       {
-        [`financialYears/${yearId}/demands`]: next.length > 0 ? record : null,
+        ...changedPaths(path, year?.demands ? Object.fromEntries(heads.map((h) => [h.id, demandHeadRecord(h)])) : {}, record),
         [`financialYears/${yearId}/maintenance`]: null,
       },
       {
@@ -382,15 +506,7 @@ export default function DemandsPage() {
         after: next.length > 0 ? record : null,
       },
     );
-    setYear((prev) =>
-      prev
-        ? {
-            ...prev,
-            demands: next.length > 0 ? record : undefined,
-            maintenance: undefined,
-          }
-        : prev,
-    );
+    showStored(await get(ref(db, path)).then((s) => s.val(), () => record));
   };
 
   const handleSave = async () => {
@@ -407,10 +523,14 @@ export default function DemandsPage() {
       const next = heads.some((h) => h.id === head.id)
         ? heads.map((h) => (h.id === head.id ? head : h))
         : [...heads, head];
+      const since = amountsSince(head) || head.firstMonth;
       await writeHeads(
         next,
-        `${isNew ? "Added" : "Changed"} demand "${head.name}" – ${formatMoney(head.amount)} ${frequencyLabel(head.frequency).toLowerCase()}`,
+        `${isNew ? "Added" : "Changed"} charge "${head.name}" – ${formatMoney(head.amount)} ${frequencyLabel(head.frequency).toLowerCase()}${
+          since ? ` from ${monthText(since)}` : ""
+        }${head.lastMonth ? ` till ${monthText(head.lastMonth)}` : ""}`,
       );
+      setOfferInterest(false);
       setForm(null);
     } catch (error) {
       console.error("Error saving demand:", error);
@@ -423,7 +543,9 @@ export default function DemandsPage() {
   const handleDelete = async (head: DemandHead) => {
     if (
       !window.confirm(
-        `Delete the demand "${head.name}" for FY ${yearLabel}? Member ledgers will no longer charge it.`,
+        `Delete the charge "${head.name}" from the whole of FY ${yearLabel}? Every month of it goes out of the members' accounts.${
+          head.frequency === "one-time" || frequencyMonths(head.frequency) === 12 ? "" : "\n\nTo stop it from a month on, press Cancel, then Edit, and choose its last month."
+        }`,
       )
     ) {
       return;
@@ -432,7 +554,7 @@ export default function DemandsPage() {
     try {
       await writeHeads(
         heads.filter((h) => h.id !== head.id),
-        `Deleted demand "${head.name}"`,
+        `Deleted charge "${head.name}"`,
       );
       if (form?.id === head.id) setForm(null);
     } catch (error) {
@@ -443,13 +565,19 @@ export default function DemandsPage() {
     }
   };
 
+  /** Last year's interest, when this year has none yet. */
+  const lastInterest = (() => {
+    const last = normaliseInterest(previousYear?.interest);
+    return isInterestOn(last) && !isInterestOn(normaliseInterest(year?.interest)) ? last : null;
+  })();
+
   const handleCopyFromPrevious = async () => {
     if (!previousYear || previousHeads.length === 0) return;
     if (
       !window.confirm(
-        `Copy ${previousHeads.length} recurring demand${
-          previousHeads.length === 1 ? "" : "s"
-        } (${previousHeads.map((h) => h.name).join(", ")}) from FY ${previousYear.year}, with the same amounts?`,
+        `Copy ${previousHeads.map((h) => h.name).join(", ")} from FY ${previousYear.year}, with the amounts charged at the end of that year? One-time charges are not copied.${
+          lastInterest ? `\n\nInterest on late payment was ${lastInterest.rate}% a year. It is filled in at the end of the page: check it and save it.` : ""
+        }`,
       )
     ) {
       return;
@@ -458,8 +586,9 @@ export default function DemandsPage() {
     try {
       await writeHeads(
         [...heads, ...previousHeads.filter((p) => !heads.some((h) => h.id === p.id))],
-        `Copied ${previousHeads.length} demands from FY ${previousYear.year}`,
+        `Copied ${previousHeads.length} charges from FY ${previousYear.year}`,
       );
+      setOfferInterest(!!lastInterest);
     } catch (error) {
       console.error("Error copying demands:", error);
       alert(saveErrorMessage(error));
@@ -503,7 +632,7 @@ export default function DemandsPage() {
     );
   }
 
-  const describeChargedTo = (head: DemandHead) => {
+  const describeAmounts = (head: DemandAmounts & Pick<DemandHead, "frequency">) => {
     const exceptions = Object.keys(head.memberAmounts).length;
     if (head.mode === "same") {
       return `Every flat · ${formatMoney(head.amount)} ${frequencyPer(head.frequency)}${
@@ -515,6 +644,20 @@ export default function DemandsPage() {
     const charged = Object.values(head.memberAmounts).filter((v) => v > 0)
       .length;
     return `${charged} flat${charged === 1 ? "" : "s"} · own amount ${frequencyPer(head.frequency)}`;
+  };
+
+  /** Who pays how much; from when to when, for a charge that isn't the same all year. */
+  const describeChargedTo = (head: DemandHead) => {
+    const periods = chargePeriods(head, months);
+    if (!periods.length || (periods.length === 1 && !head.firstMonth && !head.lastMonth)) return describeAmounts(head);
+    return periods.map((p) => (
+      <span key={p.from} className="block">
+        <span className="font-semibold text-slate-900">
+          {p.from === p.to ? monthText(p.from) : `${monthText(p.from)} to ${monthText(p.to)}`}:
+        </span>{" "}
+        {describeAmounts({ ...p, frequency: head.frequency })}
+      </span>
+    ));
   };
 
   /** A buyer without their own amount pays what the seller paid. */
@@ -555,7 +698,7 @@ export default function DemandsPage() {
     <button
       type="button"
       onClick={() => openEditor(head)}
-      className="btn btn-secondary btn-sm"
+      className="btn btn-secondary btn-sm no-print"
     >
       <Icon name="edit" />
       Edit
@@ -567,9 +710,9 @@ export default function DemandsPage() {
       type="button"
       onClick={() => handleDelete(head)}
       disabled={saving}
-      className={`btn btn-danger-ghost btn-icon btn-sm ${className}`}
+      className={`btn btn-danger-ghost btn-icon btn-sm no-print ${className}`}
       aria-label={`Delete ${head.name}`}
-      title="Delete demand"
+      title="Delete charge"
     >
       <Icon name="trash" />
     </button>
@@ -585,7 +728,7 @@ export default function DemandsPage() {
   return (
     <div className="page">
       <PageHeader
-        title="Demands & interest"
+        title="Charges & interest"
         description={`What each flat is charged in ${fyText} – maintenance, sinking fund, parking, one-time contributions – and the interest on late payment. All of it adds up in each member's account.`}
         actions={
           canEdit ? (
@@ -595,7 +738,7 @@ export default function DemandsPage() {
               className="btn btn-primary"
             >
               <Icon name="plus" />
-              Add demand
+              Add a charge
             </button>
           ) : undefined
         }
@@ -605,24 +748,24 @@ export default function DemandsPage() {
         {notSavedYet && (
           <Alert tone="info">
             Your earlier maintenance setting is shown below as
-            &quot;Maintenance&quot;. It is saved as a demand the next time you
-            add, edit or delete a demand.
+            &quot;Maintenance&quot;. It is saved as a charge the next time you
+            add, edit or delete a charge.
           </Alert>
         )}
 
         {/* Demand list */}
         <Section
-          title={`Demands for ${fyText}`}
+          title={`Charges for ${fyText}`}
           description="Charge every flat the same amount, or give each flat its own amount. Every payment reduces what the member owes."
           flush
         >
           {heads.length === 0 ? (
             <EmptyState
               icon="receipt"
-              title="No demands for this year yet"
+              title="No charges for this year yet"
               description={
                 canCopy
-                  ? `Add what flats pay this year, for example monthly maintenance, or copy the recurring demands of FY ${previousYear?.year} with the same amounts.`
+                  ? `Add what flats pay this year, for example monthly maintenance, or copy the charges of FY ${previousYear?.year} with the same amounts.`
                   : "Add what flats pay this year, for example monthly maintenance."
               }
               action={
@@ -633,7 +776,7 @@ export default function DemandsPage() {
                       onClick={handleCopyFromPrevious}
                       disabled={saving}
                       className="btn btn-primary"
-                      title={`Copy recurring demands from FY ${previousYear?.year}`}
+                      title={`Copy the charges of FY ${previousYear?.year}`}
                     >
                       <Icon name="file" />
                       Copy from FY {previousYear?.year}
@@ -645,7 +788,7 @@ export default function DemandsPage() {
                     className={canCopy ? "btn btn-secondary" : "btn btn-primary"}
                   >
                     <Icon name="plus" />
-                    Add demand
+                    Add a charge
                   </button>
                 </div>
               }
@@ -677,7 +820,7 @@ export default function DemandsPage() {
                       {describeChargedTo(head)}
                     </p>
                     <p className="mt-1 text-xs text-slate-500">
-                      Paid via {head.incomeHead}
+                      Received under {head.incomeHead}
                     </p>
                     <div className="mt-3 flex items-center gap-2">
                       {editButton(head)}
@@ -686,7 +829,7 @@ export default function DemandsPage() {
                   </li>
                 ))}
                 <li className="flex items-center justify-between gap-3 bg-slate-50 p-4 text-sm font-bold text-slate-900">
-                  <span>Total demand for the year</span>
+                  <span>Total charges for the year</span>
                   <span className="tabular">{formatMoney(totalPerYear)}</span>
                 </li>
               </ul>
@@ -699,7 +842,7 @@ export default function DemandsPage() {
                       <th>Purpose</th>
                       <th>Frequency</th>
                       <th>Charged to</th>
-                      <th>Paid via</th>
+                      <th>Received under</th>
                       <th className="num">Total for year</th>
                       <th>
                         <span className="sr-only">Actions</span>
@@ -741,7 +884,7 @@ export default function DemandsPage() {
                   </tbody>
                   <tfoot>
                     <tr>
-                      <td colSpan={4}>Total demand for the year</td>
+                      <td colSpan={4}>Total charges for the year</td>
                       <td className="num">{formatMoney(totalPerYear)}</td>
                       <td></td>
                     </tr>
@@ -756,8 +899,8 @@ export default function DemandsPage() {
         {form && (
           <div ref={editorRef} className="scroll-mt-40">
             <Section
-              title={form.id ? `Edit "${form.name}"` : "Add demand"}
-              description="Saved demands show up straight away in every member's account."
+              title={form.id ? `Edit "${form.name}"` : "Add a charge"}
+              description="Saved charges show up straight away in every member's account."
             >
               <div className="space-y-5">
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -768,8 +911,9 @@ export default function DemandsPage() {
                     hint={
                       form.customPaidVia ? undefined : (
                         <>
-                          Receipts under <span className="font-medium text-slate-700">{form.incomeHead}</span> reduce
-                          this due.{" "}
+                          Members pay this under: <span className="font-medium text-slate-700">{form.incomeHead}</span>
+                          {DUES_INCOME_TYPES.includes(form.incomeHead) ? " (usual)" : ""}. Change this only if the charge has
+                          its own receipt head.{" "}
                           <button
                             type="button"
                             className="link"
@@ -808,7 +952,9 @@ export default function DemandsPage() {
                     htmlFor="demand-frequency"
                     required
                     hint={
-                      form.frequency === "monthly" || form.frequency === "one-time"
+                      savedHead && savedHead.frequency !== form.frequency
+                        ? "This changes the whole year. To change it only from a month on, give this charge a last month and add a new one."
+                        : form.frequency === "monthly" || form.frequency === "one-time"
                         ? undefined
                         : "One bill for the whole period. If members pay every month, choose Monthly and enter the amount for one month."
                     }
@@ -820,6 +966,7 @@ export default function DemandsPage() {
                         setForm({
                           ...form,
                           frequency: e.target.value as DemandFrequency,
+                          lastMonth: lastMonths(e.target.value as DemandFrequency).includes(form.lastMonth) ? form.lastMonth : "",
                         })
                       }
                       className="input"
@@ -833,9 +980,9 @@ export default function DemandsPage() {
                   </Field>
                   {form.frequency === "one-time" && (
                     <Field
-                      label="Demand date"
+                      label="Date of the charge"
                       required
-                      hint="Charged to whoever owns the flat on this date."
+                      hint={oneTimeHint(form)}
                     >
                       <DatePicker
                         value={form.dueDate}
@@ -846,9 +993,13 @@ export default function DemandsPage() {
                   )}
                   {form.customPaidVia && (
                   <Field
-                    label="Paid via (income head)"
+                    label="Members pay this under (receipt head)"
                     htmlFor="demand-income-head"
-                    hint="Receipts entered under this head reduce the member's dues."
+                    hint={
+                      DUES_INCOME_TYPES.includes(form.incomeHead)
+                        ? "Receipts entered under this head reduce the member's dues."
+                        : "Receipts under this head reduce the dues only of the flats charged here, up to this charge."
+                    }
                   >
                     <select
                       id="demand-income-head"
@@ -931,6 +1082,47 @@ export default function DemandsPage() {
                         placeholder="e.g. 500"
                       />
                     </Field>
+                  </div>
+                )}
+
+                {form.frequency !== "one-time" && (
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <Field label="First month" htmlFor="demand-first-month">
+                      <select
+                        id="demand-first-month"
+                        className="input"
+                        value={form.firstMonth}
+                        onChange={(e) => setForm({ ...form, firstMonth: e.target.value })}
+                      >
+                        {months.map((m, i) => (
+                          <option key={m} value={i === 0 ? "" : m}>
+                            {monthText(m)}
+                            {i === 0 ? " (the whole year)" : ""}
+                          </option>
+                        ))}
+                      </select>
+                    </Field>
+                    {lastMonths(form.frequency).length > 0 && (
+                      <Field
+                        label="Last month"
+                        htmlFor="demand-last-month"
+                        hint={form.lastMonth ? `Not charged after ${monthText(form.lastMonth)}, and not copied to the next year.` : undefined}
+                      >
+                        <select
+                          id="demand-last-month"
+                          className="input"
+                          value={form.lastMonth}
+                          onChange={(e) => setForm({ ...form, lastMonth: e.target.value })}
+                        >
+                          <option value="">It goes on</option>
+                          {lastMonths(form.frequency).map((m) => (
+                            <option key={m} value={m}>
+                              {monthText(m)}
+                            </option>
+                          ))}
+                        </select>
+                      </Field>
+                    )}
                   </div>
                 )}
 
@@ -1070,15 +1262,55 @@ export default function DemandsPage() {
                   </div>
                 </div>
 
+                {when && when.choices.length > 0 && (when.changed || !!savedHead?.earlier) && (
+                  <div className="rounded-lg border border-blue-200 bg-blue-50 p-4 sm:max-w-md">
+                    <Field
+                      label="From which month?"
+                      htmlFor="demand-from"
+                      required
+                      hint={
+                        when.from === null
+                          ? "The months before keep the old amount."
+                          : laterChanges.length > 0
+                            ? `Only what you changed above is charged from ${monthText(when.from || months[0])}. The other amounts still change as before, from ${laterChanges.join(" and from ")}.`
+                            : when.from === ""
+                              ? "The amounts above are charged for every month of the year."
+                              : `The old amount stays up to ${monthText(months[months.indexOf(when.from) - 1])}. The amounts above are charged from ${monthText(when.from)}.`
+                      }
+                    >
+                      <select
+                        id="demand-from"
+                        className="input"
+                        value={when.from ?? "choose"}
+                        onChange={(e) => setForm({ ...form, from: e.target.value === "choose" ? null : e.target.value })}
+                      >
+                        {when.from === null && <option value="choose">Choose…</option>}
+                        <option value="">From the beginning of the year</option>
+                        {when.choices.map((m) => (
+                          <option key={m} value={m}>
+                            {monthText(m)}
+                          </option>
+                        ))}
+                      </select>
+                    </Field>
+                  </div>
+                )}
+                {lastBilled && changedFrom && changedFrom <= lastBilled && (
+                  <Alert tone="warning">
+                    Bills up to {monthText(lastBilled)} have been issued. This also changes months that were billed: issue those bills again
+                    and tell the members.
+                  </Alert>
+                )}
+
                 {editorPreview && (
                   <Alert tone="info">
-                    This demand charges{" "}
-                    <span className="font-semibold">{editorPreview.flats}</span>{" "}
-                    flat{editorPreview.flats === 1 ? "" : "s"} a total of{" "}
+                    This charge comes to{" "}
                     <span className="font-semibold">
                       {formatMoney(editorPreview.total)}
                     </span>{" "}
-                    in FY {yearLabel}
+                    in FY {yearLabel}, from{" "}
+                    <span className="font-semibold">{editorPreview.flats}</span>{" "}
+                    flat{editorPreview.flats === 1 ? "" : "s"}
                     {form.frequency !== "one-time"
                       ? " (owners who joined or left mid-year pay only their months)"
                       : ""}
@@ -1100,7 +1332,7 @@ export default function DemandsPage() {
                     disabled={saving}
                     className="btn btn-primary"
                   >
-                    {saving ? "Saving…" : "Save demand"}
+                    {saving ? "Saving…" : "Save charge"}
                   </button>
                 </div>
               </div>
@@ -1108,24 +1340,27 @@ export default function DemandsPage() {
           </div>
         )}
 
-        {/* Demand per flat */}
+        {/* Charges per flat */}
         {heads.length > 0 && (
           <Section
-            title="Demand per flat"
+            className="print-wide"
+            title="Charges per flat"
             description={`Each member's amount per bill, and what it adds up to for ${fyText}.`}
             flush
           >
-            <div className="overflow-x-auto">
-              <table className="table">
+            <div className="overflow-x-auto print:overflow-visible">
+              <table className="table print:text-xs print:[&_td]:px-1.5! print:[&_th]:px-1.5!">
                 <thead>
                   <tr>
                     <th>Flat</th>
                     <th>Member</th>
                     {heads.map((h) => (
-                      <th key={h.id} className="num">
+                      <th key={h.id} className="num print:whitespace-normal!">
                         {h.name}
                         <span className="block text-xs font-normal normal-case tracking-normal">
                           {frequencyPer(h.frequency)}
+                          {h.firstMonth ? `, from ${monthText(h.firstMonth)}` : ""}
+                          {h.lastMonth ? `, till ${monthText(h.lastMonth)}` : ""}
                         </span>
                       </th>
                     ))}
@@ -1184,6 +1419,13 @@ export default function DemandsPage() {
                               ) : (
                                 <span className="text-slate-400">—</span>
                               )}
+                              {c?.earlier?.map((e, i, all) =>
+                                e.amount !== (all[i + 1]?.amount ?? c.amount) ? (
+                                  <span key={e.until} className="block text-xs text-slate-500">
+                                    {formatMoney(e.amount)} till {monthText(e.until)}
+                                  </span>
+                                ) : null,
+                              )}
                             </td>
                           );
                         })}
@@ -1194,7 +1436,7 @@ export default function DemandsPage() {
                     );
                   })}
                 </tbody>
-                <tfoot>
+                <tfoot className="print:table-row-group">
                   <tr>
                     <td colSpan={2}>Total</td>
                     {heads.map((h) => (
@@ -1217,7 +1459,7 @@ export default function DemandsPage() {
           </Section>
         )}
 
-        <InterestSettingsCard societyId={societyId} yearId={yearId} />
+        <InterestSettingsCard key={chargesSaved} societyId={societyId} yearId={yearId} offerLastYear={offerInterest} />
       </div>
     </div>
   );

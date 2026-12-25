@@ -99,7 +99,7 @@ describe("several months of income", () => {
       row("e", "9", "500"),
       row("f", "50", "-5"),
     ];
-    const problems = rowProblems(rows, (n) => n.trim() === "7");
+    const problems = rowProblems(rows, (n) => (n.trim() === "7" ? "this year" : ""));
     assert.match(problems.a, /already used/);
     assert.match(problems.b, /amount/);
     assert.match(problems.c, /receipt no/);
@@ -119,9 +119,9 @@ describe("several months of an expense", () => {
   it("voucher numbers are optional, but not twice or used before", () => {
     const opts = { needNumber: false, numberLabel: "Voucher no." };
     assert.deepEqual(rowProblems([row("a", "", "100"), row("b", " ", "100")], () => false, opts), {});
-    const p = rowProblems([row("a", "V-1", "100"), row("b", "v-1", "100"), row("c", "V-9", "100")], (n) => n === "V-9", opts);
+    const p = rowProblems([row("a", "V-1", "100"), row("b", "v-1", "100"), row("c", "V-9", "100")], (n) => (n === "V-9" ? "in FY 2026-2027" : ""), opts);
     assert.match(p.a, /^Voucher no\. V-1 is used twice/);
-    assert.match(p.c, /^Voucher no\. V-9 is already used/);
+    assert.equal(p.c, "Voucher no. V-9 is already used in FY 2026-2027.");
   });
 
   it("finds a month's salary or bill that is already entered", () => {

@@ -33,7 +33,7 @@ test("Tally export balances and agrees with the accounts", () => {
     { id: "t4", date: d("20/05/2025"), amount: 2000, transactionType: "income", type: "credit", incomeType: "Member Contribution A/C", paymentMethod: "cash", memberId: "C", memberName: "Chitra Shah", receiptNumber: "104" },
     { id: "t5", date: d("10/11/2025"), amount: 4000, transactionType: "income", type: "credit", incomeType: "Member Contribution A/C", paymentMethod: "upi", memberId: "D", memberName: "Dev Mehta & Co", receiptNumber: "105" },
     { id: "t6", date: d("01/06/2025"), amount: 5000, transactionType: "expense", type: "debit", expenseType: "Electric Bill", paymentMethod: "bank" },
-    { id: "t7", date: d("05/06/2025"), amount: 9000, transactionType: "expense", type: "debit", expenseType: "Repair & Maintenance", paymentMethod: "cheque", chequeNumber: "777", tdsAmount: 1000, reason: "Painting <wing A> & \"lobby\"" },
+    { id: "t7", date: d("05/06/2025"), amount: 9000, transactionType: "expense", type: "debit", expenseType: "Repair & Maintenance", paymentMethod: "cheque", chequeNumber: "777", receiptNumber: "14", tdsAmount: 1000, reason: "Painting <wing A> & \"lobby\"" },
     { id: "t8", date: d("07/07/2025"), amount: 1000, transactionType: "expense", type: "debit", expenseType: "TDS Paid", paymentMethod: "bank" },
     { id: "t9", date: d("20/12/2025"), amount: 300, transactionType: "expense", type: "debit", expenseType: "Advance Return", paymentMethod: "cash", reason: "Bharat Rao" },
     { id: "t10", date: d("02/01/2026"), amount: 3000, transactionType: "expense", type: "debit", expenseType: "Contra", paymentMethod: "bank" },
@@ -74,6 +74,7 @@ test("Tally export balances and agrees with the accounts", () => {
   ok(types.Receipt >= 5 && types.Payment >= 5 && types.Journal >= 3, `types ${JSON.stringify(types)}`);
   ok(books.vouchers.some((v) => v.narration.startsWith("Flat transferred")), "transfer journal");
   ok(books.vouchers.some((v) => v.type === "Receipt" && v.number === "101" && v.party === "A-101 Asha Patil"), "receipt number and party");
+  ok(books.vouchers.some((v) => v.type === "Payment" && v.number === "14" && v.narration.includes("Painting")), "voucher number of a payment");
   ok(books.vouchers.some((v) => v.type === "Payment" && v.party === "A-102 Bharat Rao"), "refund to B");
   ok(books.vouchers.every((v) => v.date >= range.start && v.date < range.end), "dates inside the year");
   // 5 the general fund balances the trial

@@ -99,12 +99,12 @@ const esc = (s: string) =>
 const inr = new Intl.NumberFormat("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 /** 123456.5 -> "1,23,456.50" (amount columns; the heading says ₹). */
-export const wordAmount = (v: number) => (Number.isFinite(v) ? inr.format(v) : "");
+export const wordAmount = (v: number) => (Number.isFinite(v) ? inr.format(Math.abs(v) >= 0.005 ? v : 0) : "");
 
 const cellText = (v: ExcelCell, money: boolean) =>
   v === null || v === undefined ? "" : typeof v === "number" ? (money ? wordAmount(v) : String(v)) : v;
 
-interface RunStyle {
+export interface RunStyle {
   bold?: boolean;
   size?: number; // half-points
   color?: string;
@@ -126,13 +126,29 @@ function run(text: string, style: RunStyle = {}): string {
     .join("");
 }
 
-function para(
+/** One paragraph. */
+export function para(
   text: string,
-  opts: RunStyle & { align?: "left" | "center" | "right"; after?: number; keepNext?: boolean; section?: string } = {},
+  opts: RunStyle & {
+    align?: "left" | "center" | "right";
+    before?: number;
+    after?: number;
+    keepNext?: boolean;
+    section?: string;
+    /** Begins a new page. */
+    newPage?: boolean;
+    /** Set in from the left margin, its first line by less (a list). Twips. */
+    indent?: { left: number; hanging: number };
+    /** A line under it. */
+    rule?: "single" | "dashed";
+  } = {},
 ): string {
   const pPr = [
     opts.keepNext ? "<w:keepNext/>" : "",
-    `<w:spacing w:before="0" w:after="${opts.after ?? 0}"/>`,
+    opts.newPage ? "<w:pageBreakBefore/>" : "",
+    opts.rule ? `<w:pBdr><w:bottom w:val="${opts.rule}" w:sz="6" w:space="4" w:color="64748B"/></w:pBdr>` : "",
+    `<w:spacing w:before="${opts.before ?? 0}" w:after="${opts.after ?? 0}"/>`,
+    opts.indent ? `<w:ind w:left="${opts.indent.left}" w:hanging="${opts.indent.hanging}"/>` : "",
     opts.align && opts.align !== "left" ? `<w:jc w:val="${opts.align}"/>` : "",
     // A section ends with this paragraph (its page size and direction).
     opts.section || "",
@@ -143,14 +159,15 @@ function para(
 const A4 = { w: 11906, h: 16838 }; // twips
 const MARGIN = 850; // 1.5 cm
 
-function sectionProps(landscape: boolean): string {
+export function sectionProps(landscape: boolean): string {
   const [w, h] = landscape ? [A4.h, A4.w] : [A4.w, A4.h];
   return `<w:sectPr><w:pgSz w:w="${w}" w:h="${h}"${landscape ? ' w:orient="landscape"' : ""}/><w:pgMar w:top="${MARGIN}" w:right="${MARGIN}" w:bottom="${MARGIN}" w:left="${MARGIN}" w:header="425" w:footer="425" w:gutter="0"/></w:sectPr>`;
 }
 
 export const isLandscape = (t: ExcelTable) => t.landscape ?? t.columns.length > 6;
 
-function table(t: ExcelTable): string {
+/** A table with its columns, rows and totals. */
+export function table(t: ExcelTable): string {
   const usable = (isLandscape(t) ? A4.h : A4.w) - 2 * MARGIN;
   const weights = t.columns.map((c) => c.width ?? (c.money ? 15 : 20));
   const total = weights.reduce((s, w) => s + w, 0) || 1;
@@ -158,20 +175,41 @@ function table(t: ExcelTable): string {
   const border = (side: string) => `<w:${side} w:val="single" w:sz="4" w:space="0" w:color="94A3B8"/>`;
   const tblPr = `<w:tblPr><w:tblW w:w="${widths.reduce((s, w) => s + w, 0)}" w:type="dxa"/><w:tblLayout w:type="fixed"/><w:tblBorders>${["top", "left", "bottom", "right", "insideH", "insideV"].map(border).join("")}</w:tblBorders><w:tblCellMar><w:left w:w="70" w:type="dxa"/><w:right w:w="70" w:type="dxa"/></w:tblCellMar></w:tblPr>`;
   const grid = `<w:tblGrid>${widths.map((w) => `<w:gridCol w:w="${w}"/>`).join("")}</w:tblGrid>`;
-  const cell = (text: string, i: number, o: { bold?: boolean; shade?: boolean; header?: boolean }) => {
+  const cell = (text: string, i: number, o: { bold?: boolean; shade?: boolean; header?: boolean; keepNext?: boolean }) => {
     const money = !!t.columns[i]?.money;
     const tcPr = `<w:tcPr><w:tcW w:w="${widths[i]}" w:type="dxa"/>${o.shade ? '<w:shd w:val="clear" w:color="auto" w:fill="E2E8F0"/>' : ""}</w:tcPr>`;
     const negative = !o.header && money && text.startsWith("-");
-    return `<w:tc>${tcPr}${para(text, { bold: o.bold, align: money ? "right" : "left", size: 18, color: negative ? "B91C1C" : undefined })}</w:tc>`;
+    return `<w:tc>${tcPr}${para(text, { bold: o.bold, keepNext: o.keepNext, align: money ? "right" : "left", size: 18, color: negative ? "B91C1C" : undefined })}</w:tc>`;
   };
-  const row = (cells: string[], o: { bold?: boolean; shade?: boolean; header?: boolean }) =>
+  const row = (cells: string[], o: { bold?: boolean; shade?: boolean; header?: boolean; keepNext?: boolean }) =>
     `<w:tr>${o.header ? "<w:trPr><w:tblHeader/><w:cantSplit/></w:trPr>" : "<w:trPr><w:cantSplit/></w:trPr>"}${cells.map((c, i) => cell(c, i, o)).join("")}</w:tr>`;
-  const body = (values: ExcelCell[][], bold: boolean) =>
-    values.map((r) => row(t.columns.map((c, i) => cellText(r[i] ?? null, !!c.money)), { bold, shade: bold })).join("");
+  const body = (values: ExcelCell[][], bold: boolean, headings?: number[]) =>
+    values
+      .map((r, n) => {
+        const heads = !!headings?.includes(n);
+        return row(t.columns.map((c, i) => cellText(r[i] ?? null, !!c.money)), { bold: bold || heads, shade: bold, keepNext: heads });
+      })
+      .join("");
   return `<w:tbl>${tblPr}${grid}${row(
     t.columns.map((c) => c.header),
     { bold: true, shade: true, header: true },
-  )}${body(t.rows, false)}${body(t.footer || [], true)}</w:tbl>`;
+  )}${body(t.rows, false, t.headings)}${body(t.footer || [], true)}</w:tbl>`;
+}
+
+/** Places to sign side by side: a table without lines, with room for the signature. */
+export function signatures(places: NonNullable<ExcelTable["signatures"]>, landscape: boolean): string {
+  const width = Math.floor(((landscape ? A4.h : A4.w) - 2 * MARGIN) / places.length);
+  const center = (text: string, bold = false) => para(text, { align: "center", size: 18, bold, keepNext: true });
+  const cells = (content: (place: (typeof places)[number]) => string, extra = "") =>
+    `<w:tr><w:trPr><w:cantSplit/>${extra}</w:trPr>${places
+      .map((p) => `<w:tc><w:tcPr><w:tcW w:w="${width}" w:type="dxa"/><w:vAlign w:val="${extra ? "bottom" : "top"}"/></w:tcPr>${content(p)}</w:tc>`)
+      .join("")}</w:tr>`;
+  const lines = (texts: string[]) => (texts.length ? texts : [""]).map((t) => center(t)).join("");
+  return `<w:tbl><w:tblPr><w:tblW w:w="${width * places.length}" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid>${places
+    .map(() => `<w:gridCol w:w="${width}"/>`)
+    .join("")}</w:tblGrid>${cells((p) => lines(p.above), '<w:trHeight w:val="280"/>')}${cells(() => center(""), '<w:trHeight w:val="850"/>')}${cells(
+    (p) => center(p.name, true) + p.below.map((t) => center(t)).join(""),
+  )}</w:tbl>`;
 }
 
 export interface WordReportOptions {
@@ -195,15 +233,24 @@ export function documentXml(tables: ExcelTable[], opts: WordReportOptions = {}):
       ...(t.notes || []).map((n) => ({ text: n, style: { size: 18, after: 40 } as RunStyle & { after?: number } })),
       ...(opts.preparedNote ? [{ text: opts.preparedNote, style: { size: 16, color: "64748B" } }] : []),
     ];
+    if (t.signatures?.length) {
+      // Two tables need a line between them, or Word makes them one.
+      (t.notes || []).forEach((n) => blocks.push(para(n, { size: 18, after: 40, keepNext: true })));
+      blocks.push(para("", { after: 120, keepNext: true }), signatures(t.signatures, isLandscape(t)));
+      ending.splice(0, t.notes?.length || 0);
+    }
     if (!ending.length) ending.push({ text: "", style: {} });
     ending.forEach((p, i) =>
       blocks.push(para(p.text, { ...p.style, section: !last && i === ending.length - 1 ? sectionProps(isLandscape(t)) : undefined })),
     );
   });
   const lastTable = tables[tables.length - 1];
-  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>${blocks.join("")}${sectionProps(lastTable ? isLandscape(lastTable) : false)}</w:body></w:document>`;
+  return wordDocument(blocks.join(""), lastTable ? isLandscape(lastTable) : false);
 }
+
+/** document.xml around the paragraphs and tables of a file. */
+export const wordDocument = (body: string, landscape = false) => `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>${body}${sectionProps(landscape)}</w:body></w:document>`;
 
 const CONTENT_TYPES = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/></Types>`;
@@ -222,13 +269,17 @@ const coreXml = (title: string, date: Date) => `<?xml version="1.0" encoding="UT
 <cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><dc:title>${esc(title)}</dc:title><dc:creator>Housing Society Manager</dc:creator><dcterms:created xsi:type="dcterms:W3CDTF">${date.toISOString().slice(0, 19)}Z</dcterms:created></cp:coreProperties>`;
 
 /** The .docx file's bytes. */
-export function buildWordFile(tables: ExcelTable[], title: string, opts: WordReportOptions = {}, date = new Date()): Uint8Array {
+export const buildWordFile = (tables: ExcelTable[], title: string, opts: WordReportOptions = {}, date = new Date()): Uint8Array =>
+  wordFile(documentXml(tables, opts), title, date);
+
+/** The .docx file around a document.xml. */
+export function wordFile(documentXml: string, title: string, date = new Date()): Uint8Array {
   return zipFiles(
     [
       { name: "[Content_Types].xml", data: CONTENT_TYPES },
       { name: "_rels/.rels", data: ROOT_RELS },
       { name: "docProps/core.xml", data: coreXml(title, date) },
-      { name: "word/document.xml", data: documentXml(tables, opts) },
+      { name: "word/document.xml", data: documentXml },
       { name: "word/_rels/document.xml.rels", data: DOCUMENT_RELS },
       { name: "word/styles.xml", data: STYLES },
     ],
@@ -241,10 +292,18 @@ const pad = (n: number) => String(n).padStart(2, "0");
 /** Download the tables as a Word file (name without or with ".docx"). */
 export function downloadWord(tables: ExcelTable[], filename: string) {
   const now = new Date();
+  saveWordFile(
+    documentXml(tables, {
+      preparedNote: `Prepared on ${pad(now.getDate())}/${pad(now.getMonth() + 1)}/${now.getFullYear()} with Housing Society Manager.`,
+    }),
+    filename,
+  );
+}
+
+/** Download a document.xml as a Word file (name without or with ".docx"). */
+export function saveWordFile(xml: string, filename: string) {
   const name = filename.replace(/\.(xlsx|docx)$/i, "") + ".docx";
-  const bytes = buildWordFile(tables, name.replace(/\.docx$/, ""), {
-    preparedNote: `Prepared on ${pad(now.getDate())}/${pad(now.getMonth() + 1)}/${now.getFullYear()} with Housing Society Manager.`,
-  });
+  const bytes = wordFile(xml, name.replace(/\.docx$/, ""));
   const blob = new Blob([bytes as BlobPart], {
     type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   });

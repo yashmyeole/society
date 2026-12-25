@@ -8,6 +8,7 @@ import type { MemberStatement } from "@/lib/memberDues";
 import {
   type StatementLink,
   buildPublicStatement,
+  finishedOn,
   newStatementToken,
   statementUrl,
 } from "@/lib/publicStatement";
@@ -52,9 +53,14 @@ export function StatementShare({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
+  /** What was just done, in words: the window stays open with the link. */
+  const [done, setDone] = useState("");
   const member = statement.member;
   const societyName = normaliseSociety(society).name;
   const url = link ? statementUrl(typeof window === "undefined" ? "" : window.location.origin, link.token) : "";
+
+  /** The year is over: its statement is the balance on its last day. */
+  const lastDay = finishedOn(yearLabel, Date.now());
 
   if (!canShare && !link) return null;
 
@@ -76,6 +82,7 @@ export function StatementShare({
     const record: StatementLink = { token, createdAt: link?.createdAt || now, updatedAt: now };
     setBusy(true);
     setError("");
+    setDone("");
     try {
       await saveChanges(
         {
@@ -91,6 +98,11 @@ export function StatementShare({
           summary: `${mode === "create" ? "Shared a statement link with" : "Updated the shared statement of"} ${member.name}${location ? ` (${location})` : ""}`,
           after: { memberId: member.id, closingDue: copy.closingDue, dueNow: copy.dueNow },
         },
+      );
+      setDone(
+        mode === "create"
+          ? `The link is ready. Copy it or send it to ${member.name}.`
+          : "Updated. The link is the same, so it need not be sent again.",
       );
       onChanged();
     } catch (err) {
@@ -145,6 +157,7 @@ export function StatementShare({
         className="btn btn-secondary btn-sm"
         onClick={() => {
           setError("");
+          setDone("");
           setOpen(true);
         }}
       >
@@ -154,9 +167,10 @@ export function StatementShare({
         isOpen={open}
         onClose={() => setOpen(false)}
         title={`Statement link – ${member.name}`}
-        description="The member opens it on their phone without signing in and can pay by UPI from it. It shows only this member's entries."
+        description={`The member opens it on their phone without signing in${lastDay === null ? " and can pay by UPI from it" : ""}. It shows only this member's entries.`}
       >
         <div className="space-y-4">
+          {done && link && <Alert tone="success">{done}</Alert>}
           {link ? (
             <>
               <div className="flex gap-2">
@@ -166,8 +180,18 @@ export function StatementShare({
                 </button>
               </div>
               <p className="text-sm text-slate-600">
-                Shows the statement as on <span className="font-medium">{formatDate(link.updatedAt)}</span>. Update it after
-                adding receipts or bills.
+                {lastDay === null ? (
+                  <>
+                    Shows the statement as on <span className="font-medium">{formatDate(link.updatedAt)}</span>. Update it after
+                    adding receipts or bills.
+                  </>
+                ) : (
+                  <>
+                    Shows the balance on <span className="font-medium">{formatDate(lastDay)}</span>, the last day of FY {yearLabel}. What
+                    was paid later is in the next year&apos;s statement: share that one to ask for money. Copy made on{" "}
+                    {formatDate(link.updatedAt)}.
+                  </>
+                )}
               </p>
               <div className="flex flex-wrap gap-2">
                 <SendButtons
@@ -183,7 +207,7 @@ export function StatementShare({
                 {canShare && (
                   <>
                     <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => write(link.token, "update")}>
-                      Update to today
+                      {busy ? "Please wait…" : lastDay === null ? "Update to today" : "Update"}
                     </button>
                     <button type="button" className="btn btn-danger-ghost btn-sm" disabled={busy} onClick={stop}>
                       Stop sharing

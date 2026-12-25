@@ -1,4 +1,4 @@
-import { push, ref, serverTimestamp, update } from "firebase/database";
+import { get, push, ref, serverTimestamp, update } from "firebase/database";
 import { auth, db } from "@/lib/firebase";
 import { logSafe, prepareUpdates, SaveDataError } from "@/lib/updatePaths";
 
@@ -46,7 +46,10 @@ export type AuditEntity =
   | "register"
   | "statement-link"
   | "reminder"
-  | "portal";
+  | "portal"
+  | "meeting"
+  | "audit"
+  | "date";
 
 export const AUDIT_ACTION_LABELS: Record<AuditAction, string> = {
   create: "Added",
@@ -87,6 +90,9 @@ export const AUDIT_ENTITY_LABELS: Record<AuditEntity, string> = {
   "statement-link": "Statement link",
   reminder: "Reminder",
   portal: "Member portal",
+  meeting: "Meetings",
+  audit: "For the auditor",
+  date: "Dates to keep",
 };
 
 export interface AuditInput {
@@ -99,6 +105,8 @@ export interface AuditInput {
   summary: string;
   before?: unknown;
   after?: unknown;
+  /** `before` is the only copy left (a deleted year): kept in full, however large, and nothing is saved without it. */
+  keepWhole?: boolean;
 }
 
 export interface AuditEntry {
@@ -121,11 +129,11 @@ const MAX_SNAPSHOT = 20000;
  * JSON-safe copy (Firebase rejects undefined); big snapshots are dropped,
  * and names used as keys (a person's name) can't stop the save.
  */
-function snapshot(value: unknown): unknown {
+function snapshot(value: unknown, whole = false): unknown {
   if (value === undefined || value === null) return null;
   const json = JSON.stringify(value);
   if (!json) return null;
-  if (json.length > MAX_SNAPSHOT) return { note: "Too large to keep in the log" };
+  if (!whole && json.length > MAX_SNAPSHOT) return { note: "Too large to keep in the log" };
   return logSafe(JSON.parse(json));
 }
 
@@ -135,6 +143,13 @@ export function newKey(path: string): string {
   if (!key) throw new Error("Couldn't create a new record key.");
   return key;
 }
+
+/**
+ * Whether a record is still there. Deleted on another computer while its form
+ * was open here, it is saved whole: the changed fields alone would be a piece
+ * of it, a vendor without a name.
+ */
+export const isStored = async (path: string): Promise<boolean> => (await get(ref(db, path))).exists();
 
 /**
  * Write `updates` (path -> value, null deletes) and the activity-log line
@@ -157,13 +172,13 @@ export async function saveChanges(updates: Record<string, unknown>, log: AuditIn
     entity: log.entity,
     entityId: log.entityId || null,
     summary: log.summary.slice(0, 500),
-    before: snapshot(log.before),
+    before: snapshot(log.before, log.keepWhole),
     after: snapshot(log.after),
   };
   try {
     await update(ref(db), payload);
   } catch (error) {
-    if (!isPermissionError(error)) throw error;
+    if (log.keepWhole || !isPermissionError(error)) throw error;
     // Databases still on the old rules may not allow the activity log yet.
     // Save the change itself; if that is refused too, the change wasn't allowed.
     delete payload[entryPath];

@@ -96,12 +96,19 @@ export function movementOf(accounts: AccountsResult, account: string): Movement 
   let added = 0;
   let depreciation = 0;
   let less = 0;
+  let cameBack = 0;
   accounts.postings.forEach((p) => {
     const change = sign * p.lines.reduce((s, l) => (l.account === account ? s + l.amount : s), 0);
-    if (change > 0) added += change;
+    if (p.takenBack === "year") cameBack += change;
+    else if (change > 0) added += change;
     else if (p.lines.some((l) => l.account === DEPRECIATION && l.amount > 0)) depreciation -= change;
     else less -= change;
   });
+  // A cheque of the year that came back is as if it had not come in.
+  const offAdded = Math.min(Math.max(-cameBack, 0), added);
+  const offLess = Math.min(Math.max(cameBack, 0), less);
+  added += Math.max(cameBack, 0) - offLess - offAdded;
+  less += Math.max(-cameBack, 0) - offAdded - offLess;
   return {
     opening: round2(sign * (r?.opening || 0)),
     added: round2(added),
@@ -133,7 +140,9 @@ export function ratesOf(chart: ChartConfig | null | undefined, year?: YearWithRa
   const own = Object.entries(chart?.custom || {})
     .filter(([, c]) => isFixedAsset(c))
     .map(([id, c]) => [`custom:${id}`, asRate(c.rate)] as const);
-  const saved = { ...(previousYear?.depreciationRates || {}), ...(year?.depreciationRates || {}) };
+  // A locked year keeps those it was printed with.
+  const kept = chart?.audited?.outside;
+  const saved = kept ? kept.rates || {} : { ...(previousYear?.depreciationRates || {}), ...(year?.depreciationRates || {}) };
   const listed = new Set([...own.map(([account]) => account), "fixedAssets"]);
   return {
     ...Object.fromEntries(own),
@@ -248,6 +257,82 @@ export const notAssets = (accounts: AccountsResult, chart: ChartConfig | null | 
 /** "@ 10%" when the depreciation charged is what the asset's rate comes to. */
 export function rateCharged(asset: Pick<AssetLine, "rate" | "worked" | "depreciation">): string {
   return asset.rate > 0 && asset.depreciation > 0 && Math.abs(asset.depreciation - asset.worked) < 1 ? ` @ ${asset.rate}%` : "";
+}
+
+/** financialYears/{id}/assetCosts: account → what was paid for it in all, up to the year's first day. */
+export type AssetCosts = Record<string, number>;
+type YearWithCosts = { assetCosts?: AssetCosts | null; lock?: unknown; chartSnapshot?: ChartConfig | null } | null | undefined;
+/** What was kept with the lock of a year; null for an open one, and for years locked before it was. */
+const keptWith = (year: YearWithCosts) => (year?.lock ? year.chartSnapshot?.audited?.outside || null : null);
+
+/** The original cost on the last day of what stood at `cost` on the first: with what was bought, less the share that was sold. */
+export function costAtEnd(cost: number, m: Pick<Movement, "opening" | "added" | "less">): number {
+  const worth = m.opening + m.added;
+  const gone = m.less > 0.004 && worth > 0.004 ? Math.min(m.less / worth, 1) : 0;
+  return round2((cost + m.added) * (1 - gone));
+}
+
+/**
+ * The original cost of each asset on the year's first day, where it is known:
+ * as typed for the year, else what the year before comes to, else nil for
+ * one that began in the year. null while the society doesn't keep costs, so
+ * that nothing of them is printed. A locked year keeps those it was printed
+ * with, and the year after it goes on from them.
+ */
+export function costsOf(accounts: AccountsResult, assets: string[], year: YearWithCosts, previousYear: YearWithCosts, previousAccounts: AccountsResult | null): AssetCosts | null {
+  const kept = keptWith(year);
+  if (kept) return kept.costs || null;
+  const before = year?.lock ? null : keptWith(previousYear)?.costs || previousYear?.assetCosts;
+  if (!year?.assetCosts && !before) return null;
+  const out: AssetCosts = {};
+  assets.forEach((account) => {
+    const typed = year?.assetCosts?.[account];
+    const last = before && previousAccounts ? movementOf(previousAccounts, account) : null;
+    const lastCost = before?.[account] ?? (last && Math.abs(last.opening) < 0.005 ? 0 : undefined);
+    if (typed !== undefined && typed !== null) out[account] = Number(typed) || 0;
+    else if (last && lastCost !== undefined) out[account] = costAtEnd(Number(lastCost) || 0, last);
+    else if (Math.abs(movementOf(accounts, account).opening) < 0.005) out[account] = 0;
+  });
+  return out;
+}
+
+/** What is left over or lost when an asset is sold or scrapped. */
+export const SALE_LOSS = "exp:Loss on assets sold or scrapped";
+export const SALE_PROFIT = "inc:Profit on assets sold";
+
+/**
+ * An asset sold or scrapped: its value goes out of the balance sheet, the
+ * money received for it isn't income by itself, and only the difference is
+ * the year's loss or profit.
+ */
+export function saleJournal({
+  asset,
+  value,
+  received,
+  head,
+  date,
+}: {
+  asset: { account: string; name: string };
+  /** What the books have for what is sold. */
+  value: number;
+  /** Money received for it, entered under `head`. */
+  received: number;
+  head: string;
+  date: number;
+}): Omit<StoredJournal, "createdAt" | "byEmail"> {
+  const difference = round2(received - value);
+  return {
+    date,
+    narration: received > 0 ? `${asset.name} sold for ₹${received.toLocaleString("en-IN")}` : `${asset.name} scrapped, nothing received`,
+    preset: "asset-sold",
+    reverseNextYear: false,
+    lines: [
+      ...(received > 0 ? [{ account: head, debit: round2(received), credit: 0 }] : []),
+      ...(difference < 0 ? [{ account: SALE_LOSS, debit: -difference, credit: 0 }] : []),
+      ...(value > 0 ? [{ account: asset.account, debit: 0, credit: round2(value) }] : []),
+      ...(difference > 0 ? [{ account: SALE_PROFIT, debit: 0, credit: difference }] : []),
+    ],
+  };
 }
 
 type StoredJournal = Omit<Journal, "id">;

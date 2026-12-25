@@ -8,42 +8,56 @@ import { Icon } from "@/components/Icon";
 import { DocumentHeader } from "@/components/DocumentHeader";
 import { FullReport } from "@/components/FullReport";
 import { LastYearDialog } from "@/components/LastYearDialog";
+import { OpeningsQuestion } from "@/components/OpeningsQuestion";
 import { LedgerTable, TrialBalanceTable, isMoneyAccount, ledgerOf } from "@/components/LedgerTable";
-import { StatementSheet } from "@/components/StatementSheet";
+import { AccountNotesDialog } from "@/components/AccountNotesDialog";
+import { AuditorDialog } from "@/components/AuditorDialog";
+import { NotesSheet, StatementSheet } from "@/components/StatementSheet";
 import { TallyExport } from "@/components/TallyExport";
 import { Alert, PageHeader, PageLoader } from "@/components/ui";
 import { useYearAccess } from "@/context/SocietyAccess";
 import {
+  type AccountsCheck,
   accountInfo,
   closingGeneralFund,
+  canBeInterest,
   depositsInBooks,
   fdsHeldOn,
+  fdsOfBooks,
   hasBooks,
   headKey,
   isDebitNature,
   isReserveHead,
-  openingBookDifferences,
-  openingDifferences,
 } from "@/lib/accounts";
-import { assetRegister, purchasesInExpenses, ratesOf } from "@/lib/assets";
+import { noteLines, notesTable, readyNotes } from "@/lib/accountNotes";
+import { assetRegister, costsOf, purchasesInExpenses, ratesOf } from "@/lib/assets";
+import { agreementPaper } from "@/lib/agreements";
+import { auditIndexPaper } from "@/lib/auditFile";
+import { auditorDetails } from "@/lib/auditor";
+import { reconciliationsOn } from "@/lib/bankYear";
 import { bankAccountsOf, bankIdOf, bankOpenings } from "@/lib/banks";
 import { monthlyBooks } from "@/lib/books";
 import { formatDate } from "@/lib/dateFormat";
+import { interestAdded } from "@/lib/fdInterest";
 import {
   type StatementsInput,
   buildFinalStatements,
   entriesUpTo,
   lastYearExpenditure,
   lastYearHeads,
+  signaturePlaces,
   statementTable,
 } from "@/lib/finalStatements";
 import { formatMoney } from "@/lib/format";
 import { getFinancialYearRange } from "@/lib/memberDues";
 import { missingProvisions, provisionLabel } from "@/lib/provisions";
+import { societyRecords } from "@/lib/societyRecords";
 import { type ExcelTable, fileName } from "@/lib/tableExcel";
 import { type FileKind, saveTables } from "@/lib/reportFiles";
 import { AutoDownload } from "@/components/AutoDownload";
-import { chartFor, useAccounts, usePreviousAccounts } from "@/lib/useAccounts";
+import { closesWithOpenings, notLinkedEntries, notLinkedText, openingAgainstClosing, openingsApart, openingsUnsure } from "@/lib/carryForward";
+import { societyOfBooks } from "@/lib/lockedYear";
+import { chartFor, useAccounts, usePreviousAccounts, usePreviousBooks, usePreviousStatements } from "@/lib/useAccounts";
 import { useYearData } from "@/lib/useYearData";
 import {
   REPORT_PARTS,
@@ -111,6 +125,16 @@ const VIEWS: Array<{ id: View; label: string }> = [
   { id: "ledger", label: "Account ledger" },
 ];
 
+/** The pages the notices send to, as the menu calls them. */
+const CHECK_PAGES: Record<NonNullable<AccountsCheck["page"]>, string> = {
+  demands: "Charges & interest",
+  transactions: "Money in & out",
+  "last-year": "Last year's figures",
+  adjustments: "Adjustments",
+  heads: "Income & expense heads",
+  vendors: "Vendors & TDS",
+};
+
 const fromUrl = (key: string) =>
   typeof window === "undefined" ? null : new URLSearchParams(window.location.search).get(key);
 
@@ -124,14 +148,21 @@ export default function FinalAccountsPage() {
   const societyId = params.id as string;
   const yearId = params.yearId as string;
   const base = `/society/${societyId}/year/${yearId}`;
-  const data = useYearData(societyId, yearId);
+  const data = useYearData(societyId, yearId, { bank: "earlier" });
   const { canEdit } = useYearAccess();
   const accounts = useAccounts(data);
   const previousAccounts = usePreviousAccounts(data);
+  const previousBooks = usePreviousBooks(data);
+  const previousMembers = usePreviousStatements(data);
   const chart = chartFor(data);
   const [view, setView] = useState<View>(viewFromUrl);
   const [account, setAccount] = useState<string>(() => fromUrl("account") || "bank");
   const [typingLastYear, setTypingLastYear] = useState(false);
+  const [namingAuditor, setNamingAuditor] = useState(false);
+  const auditor = auditorDetails(data.year?.auditor);
+  const [writingNotes, setWritingNotes] = useState(false);
+  const [now] = useState(() => Date.now());
+  const notes = noteLines(data.year?.accountNotes);
   const [options, setOptions] = useState<ReportOptions>(() =>
     typeof window === "undefined" ? defaultReportOptions() : readReportOptions(window.localStorage.getItem(OPTIONS_KEY)),
   );
@@ -167,12 +198,16 @@ export default function FinalAccountsPage() {
   };
 
   const rates = useMemo(() => ratesOf(chart, data.year, data.previousYear), [chart, data.year, data.previousYear]);
+  /** A locked year keeps the deposits it was printed with. */
+  const fds = useMemo(() => fdsOfBooks(chart, data.fds), [chart, data.fds]);
+  /** … and the name and address. */
+  const society = useMemo(() => societyOfBooks(chart, data.society), [chart, data.society]);
   const input = useMemo<StatementsInput | null>(
     () =>
       accounts && data.year
         ? {
             accounts,
-            previous: data.previousYear && previousAccounts ? { label: data.previousYear.year, accounts: previousAccounts } : null,
+            previous: previousAccounts ? { label: data.previousYear?.year || "", accounts: previousAccounts } : null,
             year: data.year,
             transactions: data.transactions,
             statements: data.statements,
@@ -180,27 +215,38 @@ export default function FinalAccountsPage() {
             chart,
             rates,
             members: data.members,
-            fds: data.fds,
+            fds,
           }
         : null,
-    [accounts, previousAccounts, data.previousYear, data.year, data.transactions, data.statements, data.demands, data.members, data.fds, chart, rates],
+    [accounts, previousAccounts, data.previousYear, data.year, data.transactions, data.statements, data.demands, data.members, fds, chart, rates],
   );
   const statements = useMemo(() => (input ? buildFinalStatements(input) : null), [input]);
 
+  const { transactions, previousTransactions, earlierYears } = data;
   /** What goes with the statements: the schedules, the members' dues and each member's account. */
   const lists = useMemo(() => {
     const range = getFinancialYearRange(data.year?.year);
     if (!accounts || !range || !data.year) return null;
-    const heading = { society: data.society.name || "Society", yearLabel: data.year.year, start: range.start, asOf: accounts.asOf };
+    const heading = { society: society.name || "Society", yearLabel: data.year.year, start: range.start, asOf: accounts.asOf };
     const members = membersOfYear(data.statements.values(), data.year.year);
     return {
-      schedules: scheduleTables({ accounts, chart, fds: data.fds, rates, ...heading }),
-      dues: membersDuesTable(members, accounts.yearOver, heading),
+      schedules: scheduleTables({
+        accounts,
+        chart,
+        fds,
+        fdInterest: interestAdded(fds, data.year, data.societyYears, chart),
+        rates,
+        costs: costsOf(accounts, assetRegister(accounts, chart, rates).map((a) => a.account), data.year, data.previousYear, previousAccounts),
+        members: data.members,
+        banks: accounts.yearOver ? reconciliationsOn({ year: data.year, transactions, previousTransactions, earlierYears }, chart, range.start, range.end - 1) : [],
+        ...heading,
+      }),
+      dues: membersDuesTable(members, accounts.yearOver, heading, duesInOneAmount(accounts)),
       contribution: membersContributionTable(members, accounts.yearOver, heading, chargesToMembers(accounts, chart), duesInOneAmount(accounts)),
       duesKinds: duesKindsTable(duesByKind(accounts, data.statements, data.demands), heading),
       memberAccounts: view === "all" && options.parts.members ? memberAccountTables(members, heading) : [],
     };
-  }, [accounts, chart, rates, data.year, data.society.name, data.statements, data.demands, data.fds, view, options.parts.members]);
+  }, [accounts, previousAccounts, chart, rates, data.year, data.previousYear, data.societyYears, society.name, data.statements, data.demands, data.members, transactions, previousTransactions, earlierYears, fds, view, options.parts.members]);
 
   /** The bank and cash books of every month, for the full report. */
   const books = useMemo(() => {
@@ -241,8 +287,9 @@ export default function FinalAccountsPage() {
 
   const asOf = formatDate(accounts.asOf);
   const fy = data.year?.year ? `FY ${data.year.year}` : "";
-  const societyName = data.society.name || "Society";
+  const societyName = society.name || "Society";
   const difference = statements.bs.right.total - statements.bs.left.total;
+  const lastYearGap = Math.abs((statements.bs.right.previousTotal || 0) - (statements.bs.left.previousTotal || 0));
   const lastYear = statements.ie.previous || "last year";
   const lastYearInApp = hasBooks(previousAccounts);
   const lastYearTyped = Object.keys(data.year?.lastYearFigures || {}).length > 0;
@@ -262,23 +309,41 @@ export default function FinalAccountsPage() {
   const maybeBought = purchasesInExpenses(accounts, chart);
   // Fixed deposits: is each one listed by its receipt?
   const inDeposits = accounts.balances.get("investments")?.closing || 0;
-  const listedDeposits = depositsInBooks(data.fds, accounts.asOf, inDeposits);
-  const registerIsMore = !listedDeposits && fdsHeldOn(data.fds, accounts.asOf).length > 0;
+  const listedDeposits = depositsInBooks(fds, accounts.asOf, inDeposits);
+  const registerIsMore = !listedDeposits && fdsHeldOn(fds, accounts.asOf).length > 0;
   /** Printed with an end date that is over: what the bank did with it isn't entered. */
   const ended = (listedDeposits?.items || []).filter((i) => i.fd.maturityDate <= accounts.asOf);
+  /** What isn't listed is the interest the books added to the deposits that are. */
+  const restIsInterest = !!listedDeposits?.rest && canBeInterest(listedDeposits.items.map((i) => i.fd), accounts.asOf, listedDeposits.rest);
   const notListed = registerIsMore ? 0 : listedDeposits ? listedDeposits.rest : inDeposits;
   // Only once last year is over: until then it has no closing balances to start from.
   const lastYearClosed = lastYearInApp && !!previousAccounts?.yearOver;
-  const notBroughtForward =
-    previousAccounts && lastYearClosed ? openingDifferences(previousAccounts, data.year?.openingBalances, chart) : [];
+  // The second list: cash, bank and members, from the cash book and the members' ledgers, not opening items.
+  const { items: notBroughtForward, books: booksDiffer } =
+    previousAccounts && lastYearClosed ? openingsApart(previousAccounts, accounts, data.year?.openingBalances, chart) : { items: [], books: [] };
   const hasOpening = Object.keys(data.year?.openingBalances || {}).length > 0;
-  // Cash, bank and members: from the cash book and the members' ledgers, not opening items.
-  const booksDiffer = previousAccounts && lastYearClosed ? openingBookDifferences(previousAccounts, accounts, chart) : [];
+  // Last year's receipts that no member's ledger has, while they aren't in this year's opening figures.
+  const notLinked =
+    previousAccounts && previousMembers && notBroughtForward.some((d) => d.account === "notLinked" || d.account === "otherReceivables")
+      ? notLinkedEntries(previousAccounts, previousMembers.statements, data.previousTransactions)
+      : [];
+  /** Kept in the app, but not closing with the audited figures this year starts with: left out of the statements. */
+  const leftOut = !previousAccounts && hasBooks(previousBooks);
+  /** The two years differ, and which figures are right only the treasurer knows. */
+  const asking =
+    canEdit &&
+    !!previousAccounts &&
+    lastYearClosed &&
+    !!data.year &&
+    !!data.previousYear &&
+    openingsUnsure(data.year, data.previousYear) &&
+    !closesWithOpenings(openingAgainstClosing(previousAccounts, accounts, chart));
   const lastClosingFund = previousAccounts ? closingGeneralFund(previousAccounts) : 0;
 
   const exportExcel = (kind: FileKind = "excel") => {
     const tables: ExcelTable[] = [
-      ...[statements.rp, statements.ie, statements.bs].map((statement) => statementTable(statement, societyName)),
+      ...[statements.rp, statements.ie, statements.bs].map((statement) => statementTable(statement, { ...society, name: societyName, auditor })),
+      ...[notesTable(notes, [societyName, `Notes to the accounts · ${fy}`], signaturePlaces(societyName, auditor))].filter((t) => t !== null),
       {
         sheet: "Trial Balance",
         title: [societyName, `Trial balance as on ${asOf}`],
@@ -296,19 +361,31 @@ export default function FinalAccountsPage() {
       ...(lists.contribution ? [lists.contribution] : []),
       ...(lists.duesKinds ? [lists.duesKinds] : []),
     ];
-    saveTables(kind, tables, fileName("Final accounts", data.society.name || "society", data.year?.year || ""));
+    saveTables(kind, tables, fileName("Final accounts", society.name || "society", data.year?.year || ""));
   };
+
+  const auditorNote = canEdit && (
+    <p className="no-print mt-1 text-sm text-slate-600">
+      {auditor ? "The auditor's name and number are printed where they sign. " : "The auditor's name and number can be printed where they sign. "}
+      <button type="button" className="link" onClick={() => setNamingAuditor(true)}>
+        {auditor ? "Change them" : "Add them"}
+      </button>
+    </p>
+  );
 
   const sheet = (title: string, body: React.ReactNode) => (
     <article className="card print-sheet p-4 sm:p-6">
       <div className="mb-4">
-        <DocumentHeader society={data.society} title={title} subtitle={`${fy} · as on ${asOf}`} />
+        <DocumentHeader society={society} title={title} subtitle={`${fy} · as on ${asOf}`} />
       </div>
       {body}
     </article>
   );
 
   if (view === "all") {
+    const front = options.parts.audit
+      ? [agreementPaper({ data, chart, accounts, previous: previousAccounts, now }), auditIndexPaper({ data, chart, accounts, records: societyRecords(data.chart) })]
+      : [];
     return (
       <div className="page">
         <div className="no-print">
@@ -369,17 +446,20 @@ export default function FinalAccountsPage() {
           </section>
         </div>
         <FullReport
-          society={data.society}
+          society={society}
           yearLabel={data.year?.year || ""}
           accounts={accounts}
           chart={chart}
           statements={statements}
+          auditor={auditor}
+          notes={notes}
           books={books}
           schedules={lists.schedules}
           dues={lists.dues}
           contribution={lists.contribution}
           duesKinds={lists.duesKinds}
           memberAccounts={lists.memberAccounts}
+          front={front}
           options={options}
         />
       </div>
@@ -437,11 +517,30 @@ export default function FinalAccountsPage() {
             // Said more exactly below, when last year's books are in the app.
             .filter((c) => !(notBroughtForward.length > 0 && !hasOpening && c.text.startsWith("No opening balances")))
             .map((c, i) => (
-              <Alert key={i} tone={c.tone}>
+              <Alert
+                key={i}
+                tone={c.tone}
+                action={
+                  c.page && (
+                    <Link href={`${base}/${c.page}`} className="btn btn-secondary btn-sm">
+                      {CHECK_PAGES[c.page]}
+                    </Link>
+                  )
+                }
+              >
                 {c.text}
               </Alert>
             ))}
-          {notBroughtForward.length > 0 && (
+          {asking && data.year && data.previousYear && (
+            <OpeningsQuestion societyId={societyId} year={data.year} previousYear={data.previousYear} onSaved={data.reload}>
+              {[...booksDiffer, ...notBroughtForward]
+                .slice(0, 4)
+                .map((d) => `${d.name}: ${formatMoney(d.opening)} on the first day, ${formatMoney(d.lastClosing)} at the end of last year`)
+                .join("; ")}
+              {booksDiffer.length + notBroughtForward.length > 4 ? `; and ${booksDiffer.length + notBroughtForward.length - 4} more` : ""}.
+            </OpeningsQuestion>
+          )}
+          {notBroughtForward.length > 0 && !asking && (
             <Alert
               tone="warning"
               title={
@@ -473,7 +572,37 @@ export default function FinalAccountsPage() {
               )}
             </Alert>
           )}
-          {booksDiffer.length > 0 && (
+          {leftOut && !lastYearTyped && !data.year?.lock && (
+            <Alert
+              tone="info"
+              title={`FY ${data.previousYear?.year} isn't shown beside this year yet`}
+              action={
+                <Link href={`${base}/last-year`} className="btn btn-secondary btn-sm">
+                  Last year&apos;s figures
+                </Link>
+              }
+            >
+              It is in the app, but it closes with other figures than the ones typed for this year&apos;s first day. When it is entered
+              in full and the two agree, its income and expenditure are filled in here.
+            </Alert>
+          )}
+          {notLinked.length > 0 && (
+            <Alert
+              tone="warning"
+              title={`Money of FY ${data.previousYear?.year} isn't linked to a member`}
+              action={
+                <Link href={`/society/${societyId}/year/${data.previousYear?.id}/transactions`} className="btn btn-secondary btn-sm">
+                  Open its entries
+                </Link>
+              }
+            >
+              In no member&apos;s account: {notLinkedText(notLinked)}.{" "}
+              {data.previousYear?.lock
+                ? "Bring forward again in “Last year's figures”: it then stands on a line of its own."
+                : "Choose the member there, then bring forward again in “Last year's figures”. If nobody knows whose money it is, bring forward all the same: it then stands on a line of its own."}
+            </Alert>
+          )}
+          {booksDiffer.length > 0 && !asking && (
             <Alert
               tone="warning"
               title={`This year doesn't start where FY ${data.previousYear?.year} ended`}
@@ -541,9 +670,9 @@ export default function FinalAccountsPage() {
           )}
           {asAudited && asAudited.length > 0 && (
             <Alert tone="info" title="Shown as it was audited">
-              This year was locked when {asAudited.map((l) => l.label).join(", ")} still counted as income. In years that
-              aren&apos;t locked they go to the Reserve Fund in the balance sheet. To change this year too, unlock it and
-              lock it again.
+              This year is shown as the auditor signed it, with {asAudited.map((l) => l.label).join(", ")} as income. Leave it
+              as it is. In years that aren&apos;t locked they go to the Reserve Fund in the balance sheet; unlock this year only
+              if the auditor asks for a change.
             </Alert>
           )}
         </div>
@@ -565,15 +694,21 @@ export default function FinalAccountsPage() {
         </div>
       </div>
 
-      {view === "rp" && <StatementSheet society={data.society} statement={statements.rp} onOpen={openLedger} />}
+      {view === "rp" && (
+        <StatementSheet society={society} statement={statements.rp} auditor={auditor} onOpen={openLedger}>
+          {auditorNote}
+        </StatementSheet>
+      )}
 
       {view === "ie" && (
-        <StatementSheet society={data.society} statement={statements.ie} onOpen={openLedger}>
+        <StatementSheet society={society} statement={statements.ie} auditor={auditor} onOpen={openLedger}>
           {(lastYearTyped || !lastYearInApp) && (
             <p className="no-print mt-3 text-sm text-slate-600">
               {lastYearTyped
                 ? `The figures of ${lastYear} were typed in from its printed account. `
-                : `The ${lastYear} column is empty because that year's entries aren't in the app. `}
+                : leftOut
+                  ? `The ${lastYear} column is empty${data.year?.lock ? ", as it was when this year was locked" : ": that year closes with other figures than this year starts with"}. `
+                  : `The ${lastYear} column is empty because that year's entries aren't in the app. `}
               {canEdit && (
                 <button type="button" className="link" onClick={() => setTypingLastYear(true)}>
                   {lastYearTyped ? "Change them" : `Enter the figures of ${lastYear}`}
@@ -589,17 +724,23 @@ export default function FinalAccountsPage() {
               </Link>
             </p>
           )}
+          {auditorNote}
           <PrintHint className="mt-3" />
         </StatementSheet>
       )}
 
       {view === "bs" && (
-        <StatementSheet society={data.society} statement={statements.bs} onOpen={openLedger}>
+        <StatementSheet society={society} statement={statements.bs} auditor={auditor} onOpen={openLedger}>
           <p className={`no-print mt-3 text-sm ${Math.abs(difference) < 0.01 ? "text-emerald-700" : "text-red-600"}`}>
             {Math.abs(difference) < 0.01
               ? "Both sides agree."
               : `The two sides differ by ${formatMoney(difference)}. Check the adjustments.`}
           </p>
+          {lastYearGap > 0.004 && (
+            <p className="no-print mt-1 text-sm text-red-600">
+              Last year&apos;s two totals differ by {formatMoney(lastYearGap)}. Compare the amounts with last year&apos;s printed balance sheet.
+            </p>
+          )}
           <p className="no-print mt-1 text-sm text-slate-600">
             The {statements.bs.previous} column is last year&apos;s balance sheet, entered in{" "}
             <Link href={`${base}/last-year`} className="link">
@@ -615,7 +756,9 @@ export default function FinalAccountsPage() {
             <p className="no-print mt-1 text-sm text-slate-600">
               {registerIsMore
                 ? `The fixed deposits aren't printed by receipt: the F.D. register comes to more than the ${formatMoney(inDeposits)} here. Compare the two in `
-                : `${formatMoney(notListed)} of the fixed deposits isn't listed by receipt. To print receipt numbers and dates, add each receipt in `}
+                : restIsInterest
+                  ? `${formatMoney(notListed)} of the fixed deposits is interest added to the ones listed. Nothing to do. You see them in `
+                  : `${formatMoney(notListed)} of the fixed deposits isn't listed by receipt. To print receipt numbers and dates, add each receipt in `}
               <Link href={`${base}/funds`} className="link">
                 Funds &amp; fixed deposits
               </Link>
@@ -632,8 +775,22 @@ export default function FinalAccountsPage() {
               and enter the new receipt number and dates; if the money came back, press “Closed” there.
             </p>
           )}
+          {auditorNote}
+          {canEdit && (
+            <p className="no-print mt-1 text-sm text-slate-600">
+              {notes.length ? "The notes to the accounts are printed after it. " : "Notes to the accounts (how they are kept, claims against the society) can be printed after it. "}
+              <button type="button" className="link" onClick={() => setWritingNotes(true)}>
+                {notes.length ? "Change them" : "Add them"}
+              </button>
+            </p>
+          )}
           <PrintHint className="mt-3" />
         </StatementSheet>
+      )}
+      {view === "bs" && notes.length > 0 && (
+        <div className="mt-6 print:mt-0">
+          <NotesSheet society={society} notes={notes} title={`Notes to the accounts · ${fy}`} auditor={auditor} />
+        </div>
       )}
 
       {view === "tb" && sheet("Trial balance", <TrialBalanceTable trial={accounts.trial} onOpen={openLedger} />)}
@@ -678,6 +835,35 @@ export default function FinalAccountsPage() {
         </>
       )}
 
+      {namingAuditor && (
+        <AuditorDialog
+          societyId={societyId}
+          yearId={yearId}
+          yearLabel={fy}
+          auditor={auditor}
+          lastYear={auditorDetails(data.previousYear?.auditor)}
+          onClose={() => setNamingAuditor(false)}
+          onSaved={() => {
+            setNamingAuditor(false);
+            data.reload();
+          }}
+        />
+      )}
+      {writingNotes && (
+        <AccountNotesDialog
+          societyId={societyId}
+          yearId={yearId}
+          yearLabel={fy}
+          notes={notes}
+          ready={readyNotes(accounts, chart, rates)}
+          lastYear={noteLines(data.previousYear?.accountNotes)}
+          onClose={() => setWritingNotes(false)}
+          onSaved={() => {
+            setWritingNotes(false);
+            data.reload();
+          }}
+        />
+      )}
       {typingLastYear && (
         <LastYearDialog
           societyId={societyId}

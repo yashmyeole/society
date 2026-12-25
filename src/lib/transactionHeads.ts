@@ -7,6 +7,19 @@ export const FD_INTEREST_HEAD = "F.D. Interest Received";
 /** Interest left in the deposit when it was renewed: income, but no money comes in (fdRenewal.ts). */
 export const FD_RENEWAL_HEAD = "F.D. Interest on Renewal";
 
+/** What interest on deposits was entered under before there were two heads for it; old entries still have it. */
+export const FD_INTEREST_OLD_HEAD = "F.D.R. Interest";
+/** Every head interest on fixed deposits can stand under. */
+export const FD_INTEREST_HEADS = [FD_INTEREST_HEAD, FD_RENEWAL_HEAD, FD_INTEREST_OLD_HEAD];
+
+/** Pay of the society's own staff. */
+export const isPay = (head: string) => /\b(salar(y|ies)|wages?|pagar)\b/i.test(head);
+/** Work that the society's own staff does, or a contractor's: the name alone doesn't say which. */
+export const isStaffWork = (head: string) =>
+  !isPay(head) &&
+  /\b(watch\s?m[ae]n|security|guards?|sweep(er|ing)s?|safai|house\s?-?keep\w*|cleaners?|cleaning|gardener|mali|lift\s?m[ae]n|care\s?taker)\b/i.test(head) &&
+  !/\btanks?\b|\bdeposits?\b/i.test(head);
+
 export const incomeTypeOptions = [
   { value: "Member Contribution A/C", label: "Member Contribution A/C" },
   { value: PREVIOUS_DUES_HEAD, label: PREVIOUS_DUES_HEAD },
@@ -20,7 +33,7 @@ export const incomeTypeOptions = [
   { value: "Other Income", label: "Other Income" },
   { value: FD_INTEREST_HEAD, label: FD_INTEREST_HEAD },
   { value: FD_RENEWAL_HEAD, label: FD_RENEWAL_HEAD },
-  { value: "F.D.R. Interest", label: "F.D.R. Interest" },
+  { value: FD_INTEREST_OLD_HEAD, label: FD_INTEREST_OLD_HEAD },
   { value: "F.D. Closed", label: "F.D. Closed" },
   { value: "Scrap Sale", label: "Scrap Sale" },
   { value: "Advance A/C", label: "Advance A/C" },
@@ -28,7 +41,7 @@ export const incomeTypeOptions = [
     value: "Conveyance Deed Contribution",
     label: "Conveyance Deed Contribution",
   },
-  { value: "Contra", label: "Contra" },
+  { value: "Contra", label: "Contra – money moved between cash and bank" },
 ];
 
 /** Heads a member can be billed and pay under: not the ones that say where the money came from. */
@@ -66,5 +79,5 @@ export const expenseTypeOptions = [
   { value: "Other Expenses", label: "Other Expenses" },
   { value: "Conveyance Deed Expenses", label: "Conveyance Deed Expenses" },
   { value: "TDS Paid", label: "TDS Paid (to the government)" },
-  { value: "Contra", label: "Contra" },
+  { value: "Contra", label: "Contra – money moved between cash and bank" },
 ];

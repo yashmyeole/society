@@ -8,8 +8,13 @@ import {
   flatOwnersLabel,
   formatDueBalance,
   formatMemberLocation,
+  lastDayToCome,
+  letOffWords,
   membershipLabel,
+  otherEntry,
 } from "@/lib/memberDues";
+
+const sentence = (words: string) => words[0].toUpperCase() + words.slice(1);
 
 const center: Partial<Alignment> = {
   horizontal: "center",
@@ -116,11 +121,13 @@ export function addMemberStatementSheet(
     societyName,
     yearLabel,
     statement,
+    now = Date.now(),
   }: {
     sheetName: string;
     societyName: string;
     yearLabel: string;
     statement: MemberStatement;
+    now?: number;
   },
 ) {
   const sheet = workbook.addWorksheet(sheetName);
@@ -151,8 +158,8 @@ export function addMemberStatementSheet(
     "Date",
     "Receipt No",
     "Particulars",
-    "Demand (₹)",
-    statement.writtenOff > 0 ? "Paid / written off (₹)" : "Paid (₹)",
+    "Charged (₹)",
+    statement.writtenOff > 0 ? `Paid / ${letOffWords([statement])} (₹)` : "Paid (₹)",
     "Balance (₹)",
     "Status",
   ]);
@@ -204,12 +211,12 @@ export function addMemberStatementSheet(
     ],
   ];
   const charged = statement.charges.filter((c) => c.demand > 0);
-  charged.forEach((c) => summary.push([`Demand – ${c.name}`, c.demand]));
+  charged.forEach((c) => summary.push([`Charged – ${c.name}`, c.demand]));
   summary.push(
-    [charged.length > 1 ? "Total demand" : "Demand", statement.demandTotal],
+    [charged.length > 1 ? "Total charged" : "Charged", statement.demandTotal],
     ["Paid (net of reversals/refunds)", statement.netPaid],
   );
-  if (statement.writtenOff > 0) summary.push(["Dues written off", statement.writtenOff]);
+  if (statement.writtenOff > 0) summary.push([sentence(letOffWords([statement]).replace(/^written/, "dues written")), statement.writtenOff]);
   if (statement.transferNet !== 0) {
     summary.push([
       "Balance moved on flat transfer",
@@ -217,8 +224,15 @@ export function addMemberStatementSheet(
       statement.transferNet > 0 ? "Taken over" : "Handed over",
     ]);
   }
+  if (statement.hasUpcomingDemand) {
+    summary.push([
+      `Balance today, ${formatDate(now)}`,
+      Math.abs(statement.dueAsOfToday),
+      balanceStatusLabel(statement.dueAsOfToday, statement.todayPaidUpTo),
+    ]);
+  }
   summary.push([
-    "Closing balance",
+    statement.hasUpcomingDemand ? "Closing balance, with bills to come" : "Closing balance",
     Math.abs(statement.closingDue),
     balanceStatusLabel(statement.closingDue, statement.closingPaidUpTo),
   ]);
@@ -240,11 +254,9 @@ export function addMemberStatementSheet(
       const row = sheet.addRow([
         formatDate(t.date),
         t.receiptNumber || "",
-        t.transactionType === "income"
-          ? `Received – ${t.incomeType || "Income"}`
-          : `Paid – ${t.expenseType || "Expense"}`,
+        otherEntry(t).text,
         "",
-        t.transactionType === "income" ? t.amount : -t.amount,
+        otherEntry(t).amount,
       ]);
       setMoneyFormat(row, [5]);
     });
@@ -263,10 +275,12 @@ export function addDuesSummarySheet(
     societyName,
     yearLabel,
     statements,
+    now = Date.now(),
   }: {
     societyName: string;
     yearLabel: string;
     statements: MemberStatement[];
+    now?: number;
   },
 ) {
   const sheet = workbook.addWorksheet("Dues Summary");
@@ -281,7 +295,10 @@ export function addDuesSummarySheet(
   const writtenOff = statements.reduce((sum, st) => sum + st.writtenOff, 0);
   const demandCol = 6 + headCols;
   const paidCol = demandCol + 1;
-  const closingCol = paidCol + (writtenOff ? 2 : 1);
+  // A year that isn't over: what is due today stands before the balance with the bills to come.
+  const lastDay = lastDayToCome(yearLabel, now);
+  const todayCol = paidCol + (writtenOff ? 2 : 1);
+  const closingCol = todayCol + (lastDay === null ? 0 : 2);
   const lastCol = closingCol + 1;
 
   sheet.columns = [
@@ -294,12 +311,13 @@ export function addDuesSummarySheet(
     { width: 14 },
     { width: 14 },
     ...(writtenOff ? [{ width: 14 }] : []),
+    ...(lastDay === null ? [] : [{ width: 14 }, { width: 20 }]),
     { width: 14 },
     { width: 20 },
   ];
   addTitle(
     sheet,
-    [societyName, "MEMBER-WISE DEMAND vs COLLECTION", `FINANCIAL YEAR: ${yearLabel}`],
+    [societyName, "MEMBER-WISE DEMAND vs COLLECTION", `FINANCIAL YEAR: ${yearLabel}${lastDay === null ? "" : `  |  AS ON ${formatDate(now)}`}`],
     lastCol,
   );
   addHeader(sheet, [
@@ -309,24 +327,28 @@ export function addDuesSummarySheet(
     "Opening (₹)",
     "Due/Adv",
     ...(showHeads ? heads.map((h) => `${h.name} (₹)`) : []),
-    showHeads ? "Total Demand (₹)" : "Demand (₹)",
+    showHeads ? "Total charged (₹)" : "Charged (₹)",
     "Paid (₹)",
-    ...(writtenOff ? ["Written off (₹)"] : []),
-    "Closing (₹)",
+    ...(writtenOff ? [`${sentence(letOffWords(statements))} (₹)`] : []),
+    ...(lastDay === null ? ["Closing (₹)"] : ["Due today (₹)", "Today", `On ${formatDate(lastDay)}, with bills to come (₹)`]),
     "Status",
   ]);
 
-  const moneyCols = [4, ...Array.from({ length: headCols }, (_, i) => 6 + i), demandCol, paidCol, ...(writtenOff ? [paidCol + 1] : []), closingCol];
+  const moneyCols = [4, ...Array.from({ length: headCols }, (_, i) => 6 + i), demandCol, paidCol, ...(writtenOff ? [paidCol + 1] : []), ...(lastDay === null ? [] : [todayCol]), closingCol];
   const headTotals = heads.map(() => 0);
   let demand = 0;
   let paid = 0;
   let totalDue = 0;
   let totalAdvance = 0;
+  let dueToday = 0;
+  let advanceToday = 0;
   statements.forEach((s) => {
     demand += s.demandTotal;
     paid += s.netPaid;
     if (s.closingDue > 0) totalDue += s.closingDue;
     else totalAdvance += -s.closingDue;
+    dueToday += Math.max(s.dueAsOfToday, 0);
+    advanceToday += Math.max(-s.dueAsOfToday, 0);
     const perHead = heads.map((h, i) => {
       const value = s.charges.find((c) => c.headId === h.id)?.demand || 0;
       headTotals[i] += value;
@@ -342,6 +364,7 @@ export function addDuesSummarySheet(
       s.demandTotal,
       s.netPaid,
       ...(writtenOff ? [s.writtenOff || ""] : []),
+      ...(lastDay === null ? [] : [Math.abs(s.dueAsOfToday), balanceStatusLabel(s.dueAsOfToday, s.todayPaidUpTo)]),
       Math.abs(s.closingDue),
       balanceStatusLabel(s.closingDue, s.closingPaidUpTo),
     ]);
@@ -361,13 +384,13 @@ export function addDuesSummarySheet(
     paid,
     ...(writtenOff ? [writtenOff] : []),
   ]);
-  setMoneyFormat(totalRow, moneyCols.slice(1, -1));
+  setMoneyFormat(totalRow, moneyCols.slice(1, lastDay === null ? -1 : -2));
   styleTotalRow(totalRow);
-  const dueRow = sheet.addRow(["", "Total dues receivable", ...blanks(closingCol - 3), totalDue, "Due"]);
-  setMoneyFormat(dueRow, [closingCol]);
+  const dueRow = sheet.addRow(["", "Total dues receivable", ...blanks(todayCol - 3), ...(lastDay === null ? [] : [dueToday, "Due"]), totalDue, "Due"]);
+  setMoneyFormat(dueRow, [todayCol, closingCol]);
   styleTotalRow(dueRow);
-  const advRow = sheet.addRow(["", "Total advance received", ...blanks(closingCol - 3), totalAdvance, "Advance"]);
-  setMoneyFormat(advRow, [closingCol]);
+  const advRow = sheet.addRow(["", "Total advance received", ...blanks(todayCol - 3), ...(lastDay === null ? [] : [advanceToday, "Advance"]), totalAdvance, "Advance"]);
+  setMoneyFormat(advRow, [todayCol, closingCol]);
   styleTotalRow(advRow);
   return sheet;
 }
@@ -412,8 +435,8 @@ export function addFlatStatementSheet(
     "Member",
     "Receipt No",
     "Particulars",
-    "Demand (₹)",
-    flat.writtenOff > 0 ? "Paid / written off (₹)" : "Paid (₹)",
+    "Charged (₹)",
+    flat.writtenOff > 0 ? `Paid / ${letOffWords([flat])} (₹)` : "Paid (₹)",
     "Balance (₹)",
     "Status",
   ]);
@@ -474,7 +497,7 @@ export function addFlatStatementSheet(
   if (charged.length > 1) {
     sheet.addRow([]);
     charged.forEach((c) => {
-      const row = sheet.addRow(["", "", "", `Demand – ${c.name}`, c.demand]);
+      const row = sheet.addRow(["", "", "", `Charged – ${c.name}`, c.demand]);
       row.getCell(4).font = { bold: true };
       setMoneyFormat(row, [5]);
     });
@@ -490,7 +513,7 @@ export function addFlatStatementSheet(
       "Member",
       "Period",
       "Opening",
-      "Demand (₹)",
+      "Charged (₹)",
       "Paid (₹)",
       "Closing (₹)",
       "Status",
@@ -527,11 +550,9 @@ export function addFlatStatementSheet(
         formatDate(t.date),
         memberName,
         t.receiptNumber || "",
-        t.transactionType === "income"
-          ? `Received – ${t.incomeType || "Income"}`
-          : `Paid – ${t.expenseType || "Expense"}`,
+        otherEntry(t).text,
         "",
-        t.transactionType === "income" ? t.amount : -t.amount,
+        otherEntry(t).amount,
       ]);
       setMoneyFormat(row, [6]);
     });
@@ -547,10 +568,12 @@ export function addFlatSummarySheet(
     societyName,
     yearLabel,
     flats,
+    now = Date.now(),
   }: {
     societyName: string;
     yearLabel: string;
     flats: FlatStatement[];
+    now?: number;
   },
 ) {
   const sheet = workbook.addWorksheet("Flat Summary");
@@ -563,7 +586,10 @@ export function addFlatSummarySheet(
   const writtenOff = flats.reduce((sum, f) => sum + f.writtenOff, 0);
   const demandCol = 5 + headCols;
   const paidCol = demandCol + 1;
-  const closingCol = paidCol + (writtenOff ? 2 : 1);
+  // A year that isn't over: what is due today stands before the balance with the bills to come.
+  const lastDay = lastDayToCome(yearLabel, now);
+  const todayCol = paidCol + (writtenOff ? 2 : 1);
+  const closingCol = todayCol + (lastDay === null ? 0 : 2);
   const lastCol = closingCol + 2;
 
   sheet.columns = [
@@ -575,13 +601,14 @@ export function addFlatSummarySheet(
     { width: 14 },
     { width: 14 },
     ...(writtenOff ? [{ width: 14 }] : []),
+    ...(lastDay === null ? [] : [{ width: 14 }, { width: 20 }]),
     { width: 14 },
     { width: 20 },
     { width: 44 },
   ];
   addTitle(
     sheet,
-    [societyName, "FLAT-WISE DEMAND vs COLLECTION", `FINANCIAL YEAR: ${yearLabel}`],
+    [societyName, "FLAT-WISE DEMAND vs COLLECTION", `FINANCIAL YEAR: ${yearLabel}${lastDay === null ? "" : `  |  AS ON ${formatDate(now)}`}`],
     lastCol,
   );
   addHeader(sheet, [
@@ -590,10 +617,10 @@ export function addFlatSummarySheet(
     "Opening (₹)",
     "Due/Adv",
     ...(showHeads ? heads.map((h) => `${h.name} (₹)`) : []),
-    showHeads ? "Total Demand (₹)" : "Demand (₹)",
+    showHeads ? "Total charged (₹)" : "Charged (₹)",
     "Paid (₹)",
-    ...(writtenOff ? ["Written off (₹)"] : []),
-    "Closing (₹)",
+    ...(writtenOff ? [`${sentence(letOffWords(flats))} (₹)`] : []),
+    ...(lastDay === null ? ["Closing (₹)"] : ["Due today (₹)", "Today", `On ${formatDate(lastDay)}, with bills to come (₹)`]),
     "Status",
     "Owner balances",
   ]);
@@ -604,6 +631,7 @@ export function addFlatSummarySheet(
     demandCol,
     paidCol,
     ...(writtenOff ? [paidCol + 1] : []),
+    ...(lastDay === null ? [] : [todayCol]),
     closingCol,
   ];
   const headTotals = heads.map(() => 0);
@@ -611,11 +639,15 @@ export function addFlatSummarySheet(
   let paid = 0;
   let totalDue = 0;
   let totalAdvance = 0;
+  let dueToday = 0;
+  let advanceToday = 0;
   flats.forEach((f) => {
     demand += f.demandTotal;
     paid += f.netPaid;
     if (f.closingDue > 0) totalDue += f.closingDue;
     else totalAdvance += -f.closingDue;
+    dueToday += Math.max(f.dueAsOfToday, 0);
+    advanceToday += Math.max(-f.dueAsOfToday, 0);
     const perHead = heads.map((h, i) => {
       const value = f.charges.find((c) => c.headId === h.id)?.demand || 0;
       headTotals[i] += value;
@@ -642,6 +674,7 @@ export function addFlatSummarySheet(
       f.demandTotal,
       f.netPaid,
       ...(writtenOff ? [f.writtenOff || ""] : []),
+      ...(lastDay === null ? [] : [Math.abs(f.dueAsOfToday), balanceStatusLabel(f.dueAsOfToday, f.todayPaidUpTo)]),
       Math.abs(f.closingDue),
       balanceStatusLabel(f.closingDue, f.closingPaidUpTo),
       ownerBalances,
@@ -662,13 +695,13 @@ export function addFlatSummarySheet(
     paid,
     ...(writtenOff ? [writtenOff] : []),
   ]);
-  setMoneyFormat(totalRow, moneyCols.slice(1, -1));
+  setMoneyFormat(totalRow, moneyCols.slice(1, lastDay === null ? -1 : -2));
   styleTotalRow(totalRow);
-  const dueRow = sheet.addRow(["", "Total dues receivable", ...blanks(closingCol - 3), totalDue, "Due"]);
-  setMoneyFormat(dueRow, [closingCol]);
+  const dueRow = sheet.addRow(["", "Total dues receivable", ...blanks(todayCol - 3), ...(lastDay === null ? [] : [dueToday, "Due"]), totalDue, "Due"]);
+  setMoneyFormat(dueRow, [todayCol, closingCol]);
   styleTotalRow(dueRow);
-  const advRow = sheet.addRow(["", "Total advance received", ...blanks(closingCol - 3), totalAdvance, "Advance"]);
-  setMoneyFormat(advRow, [closingCol]);
+  const advRow = sheet.addRow(["", "Total advance received", ...blanks(todayCol - 3), ...(lastDay === null ? [] : [advanceToday, "Advance"]), totalAdvance, "Advance"]);
+  setMoneyFormat(advRow, [todayCol, closingCol]);
   styleTotalRow(advRow);
   return sheet;
 }

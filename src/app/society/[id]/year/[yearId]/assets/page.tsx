@@ -1,6 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import { get, ref } from "firebase/database";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { DatePicker } from "@/components/DatePicker";
@@ -10,7 +11,9 @@ import { Modal } from "@/components/Modal";
 import { Alert, Badge, EmptyState, Field, PageHeader, PageLoader, Section } from "@/components/ui";
 import { useAuth } from "@/context/AuthContext";
 import { useYearAccess } from "@/context/SocietyAccess";
+import { db } from "@/lib/firebase";
 import { loadSocietyRecords } from "@/lib/access";
+import { type YearUse, hasFigures, headsOfYear } from "@/lib/accountUse";
 import { type OpeningBalanceItem, accountInfo } from "@/lib/accounts";
 import { hasLand, isLandOrBuilding, neverWearsOut } from "@/lib/assetNames";
 import {
@@ -18,6 +21,8 @@ import {
   DEPRECIATION,
   DEPRECIATION_JOURNAL,
   assetRegister,
+  costAtEnd,
+  costsOf,
   depreciationAt,
   depreciationByHand,
   depreciationJournal,
@@ -27,14 +32,16 @@ import {
   proposedRate,
   purchasesInExpenses,
   ratesOf,
+  saleJournal,
   usualRateFor,
   usualRates,
 } from "@/lib/assets";
 import { newKey, saveChanges, saveErrorMessage } from "@/lib/audit";
 import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
 import { formatMoney } from "@/lib/format";
-import { getFinancialYearRange } from "@/lib/memberDues";
-import { chartFor, useAccounts } from "@/lib/useAccounts";
+import { countedIncomeHeads, getFinancialYearRange } from "@/lib/memberDues";
+import { FD_INTEREST_HEADS } from "@/lib/transactionHeads";
+import { chartFor, useAccounts, usePreviousAccounts } from "@/lib/useAccounts";
 import { useYearData } from "@/lib/useYearData";
 
 const footerClass = "flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end";
@@ -52,6 +59,8 @@ interface AssetForm {
   rateChoice: string;
   rate: string;
   opening: string;
+  /** What was paid for it in all, up to the first day; "": not known. */
+  cost: string;
   /** The rate was chosen, not proposed. */
   ownRate?: boolean;
 }
@@ -65,6 +74,18 @@ interface BoughtForm {
   head: string;
   date: string;
   ownRate?: boolean;
+}
+
+interface SoldForm {
+  asset: AssetLine;
+  /** "": not chosen yet. */
+  what: "" | "all" | "part";
+  /** A part: what the books have for it. */
+  value: string;
+  /** The income head its money was entered under; "none": nothing was received; "": not chosen yet. */
+  head: string;
+  received: string;
+  date: string;
 }
 
 export default function AssetsPage() {
@@ -83,6 +104,9 @@ export default function AssetsPage() {
   const [error, setError] = useState("");
   const [assetForm, setAssetForm] = useState<AssetForm | null>(null);
   const [bought, setBought] = useState<BoughtForm | null>(null);
+  const [sold, setSold] = useState<SoldForm | null>(null);
+  /** Something was typed in the open form. */
+  const [touched, setTouched] = useState(false);
   /** Amounts typed over the worked-out depreciation, and rates typed over the year's (account → text). */
   const [typed, setTyped] = useState<Record<string, string>>({});
   const [typedRates, setTypedRates] = useState<Record<string, string>>({});
@@ -94,6 +118,11 @@ export default function AssetsPage() {
     return rate === undefined ? null : Number(rate) || 0;
   };
   const register = useMemo(() => (accounts ? assetRegister(accounts, chart, rates) : []), [accounts, chart, rates]);
+  const previousAccounts = usePreviousAccounts(data);
+  const costs = useMemo(
+    () => (accounts ? costsOf(accounts, register.map((a) => a.account), data.year, data.previousYear, previousAccounts) : null),
+    [accounts, register, data.year, data.previousYear, previousAccounts],
+  );
   const journals = data.year?.journals;
   const byHand = useMemo(() => depreciationByHand(journals), [journals]);
   const saved = useMemo(() => depreciationSaved(journals), [journals]);
@@ -117,6 +146,18 @@ export default function AssetsPage() {
         .sort((a, b) => a[0].localeCompare(b[0])),
     [paidUnder],
   );
+
+  // Money received that may be for an asset sold: not from members, and no interest.
+  const receivedUnder = useMemo(() => {
+    const dues = countedIncomeHeads(data.demands);
+    const charged = data.demands.map((h) => h.name);
+    return (accounts?.income || []).filter(
+      (l) =>
+        l.key.startsWith("inc:") &&
+        l.amount > 0.004 &&
+        ![...dues, ...charged, ...FD_INTEREST_HEADS, "Bank Interest"].includes(l.key.slice(4)),
+    );
+  }, [accounts, data.demands]);
 
   if (data.loading) return <div className="page"><PageLoader /></div>;
   if (data.error || !accounts || !range) {
@@ -168,8 +209,9 @@ export default function AssetsPage() {
   // ---- an asset ------------------------------------------------------------------
   const openAsset = (a?: AssetLine) => {
     setError("");
+    setTouched(false);
     if (!a) {
-      setAssetForm({ name: "", rateChoice: "", rate: "", opening: "" });
+      setAssetForm({ name: "", rateChoice: "", rate: "", opening: "", cost: "" });
       return;
     }
     const usual = a.rate === 0 || rateChoices.some((r) => r.rate === a.rate);
@@ -179,6 +221,7 @@ export default function AssetsPage() {
       rateChoice: usual ? String(a.rate) : "other",
       rate: usual ? "" : String(a.rate),
       opening: a.opening ? String(a.opening) : "",
+      cost: costs?.[a.account] ? String(costs[a.account]) : "",
     });
   };
 
@@ -209,6 +252,11 @@ export default function AssetsPage() {
       setError("The value can't be less than zero.");
       return;
     }
+    const cost = opening > 0 ? round2(Number(assetForm.cost) || 0) : 0;
+    if (cost < 0 || (cost > 0 && cost < opening - 0.004)) {
+      setError("The original cost can't be less than the value: that is what is left of it.");
+      return;
+    }
     const names = Object.entries(data.chart.custom || {}).filter(([id]) => `custom:${id}` !== assetForm.account);
     if (!lump && names.some(([, c]) => c.name.trim().toLowerCase() === name.toLowerCase())) {
       setError(`There is already an item called ${name}.`);
@@ -232,6 +280,8 @@ export default function AssetsPage() {
         createdAt: existing?.createdAt || Date.now(),
       };
     }
+    const costWas = costs?.[account] || 0;
+    if (Math.abs(costWas - cost) > 0.004) updates[`financialYears/${yearId}/assetCosts/${account}`] = cost || null;
     // The value on the first day is one of the year's opening balances.
     const before = Object.entries(data.year?.openingBalances || {}).filter(([, o]) => o.account === account);
     const had = round2(before.reduce((s, [, o]) => s + (Number(o.amount) || 0), 0));
@@ -255,9 +305,9 @@ export default function AssetsPage() {
         action: assetForm.account ? "update" : "create",
         entity: "accounts",
         entityId: lump ? LUMP : id,
-        summary: `${assetForm.account ? "Changed" : "Added"} asset ${name}: ${rate ? `${rate}% depreciation` : "no depreciation"}, ${formatMoney(opening)} on ${firstDay}`,
-        before: assetForm.account ? { name: existing?.name || name, rate: rates[account] || 0, opening: had } : null,
-        after: { name, rate, opening },
+        summary: `${assetForm.account ? "Changed" : "Added"} asset ${name}: ${rate ? `${rate}% depreciation` : "no depreciation"}, ${formatMoney(opening)} on ${firstDay}${cost ? `, original cost ${formatMoney(cost)}` : ""}`,
+        before: assetForm.account ? { name: existing?.name || name, rate: rates[account] || 0, opening: had, cost: costWas } : null,
+        after: { name, rate, opening, cost },
       });
       setAssetForm(null);
       setTypedRates((all) => Object.fromEntries(Object.entries(all).filter(([key]) => key !== account)));
@@ -278,19 +328,12 @@ export default function AssetsPage() {
     if (!where.length && ownerId) {
       // Another year's books may still carry it: there it would turn into "Account (removed)".
       try {
-        const years = await loadSocietyRecords<{
-          year?: string;
-          openingBalances?: Record<string, { account?: string }> | null;
-          journals?: Record<string, { lines?: Array<{ account?: string }> }> | null;
-        }>("financialYears", societyId, ownerId);
-        years
-          .filter(
-            (y) =>
-              y.id !== yearId &&
-              (Object.values(y.openingBalances || {}).some((o) => o?.account === a.account) ||
-                Object.values(y.journals || {}).some((j) => (j?.lines || []).some((l) => l?.account === a.account))),
-          )
-          .forEach((y) => where.push(`the books of FY ${y.year || "another year"}`));
+        const years = await loadSocietyRecords<Omit<YearUse, "id">>("financialYears", societyId, ownerId);
+        years.forEach((y) => {
+          const heads = headsOfYear(a.account, y);
+          if (heads.length) where.push(`Income & expense heads of FY ${y.year || "another year"} (${heads.join(", ")})`);
+          else if (y.id !== yearId && hasFigures(a.account, y)) where.push(`the books of FY ${y.year || "another year"}`);
+        });
       } catch (err) {
         alert(saveErrorMessage(err));
         return;
@@ -397,6 +440,100 @@ export default function AssetsPage() {
     }
   };
 
+  // ---- sold or scrapped ------------------------------------------------------------
+  /** What the books have for an asset before the year's depreciation saved here. */
+  const standsAt = (a: AssetLine) => round2(a.closing + (saved.get(a.account) || 0));
+  const saleOf = (form: SoldForm) => {
+    const value = form.what === "all" ? standsAt(form.asset) : round2(Number(form.value) || 0);
+    const received = form.head && form.head !== "none" ? round2(Number(form.received) || 0) : 0;
+    return { value, received, difference: round2(received - value) };
+  };
+  const openSold = (asset: AssetLine) => {
+    setError("");
+    setTouched(false);
+    setSold({ asset, what: "", value: "", head: "", received: "", date: formatDate(Math.min(range.end - 86400000, Date.now())) });
+  };
+  const saveSold = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!sold || !user) return;
+    const { asset } = sold;
+    const { value, received } = saleOf(sold);
+    const date = parseDDMMYYYY(sold.date);
+    const entered = receivedUnder.find((l) => l.key === sold.head)?.amount || 0;
+    const problem = !sold.what
+      ? "Choose whether all of it is gone, or a part."
+      : !(value > 0)
+        ? "Enter what the books have for the part that is gone."
+        : sold.what === "part" && value > asset.closing + 0.004
+          ? `The books have ${formatMoney(asset.closing)} for ${asset.name}: a part can't be more than that.`
+          : !sold.head
+            ? "Choose where the money was entered, or that nothing was received."
+            : sold.head !== "none" && !(received > 0)
+              ? "Enter the money received."
+              : received > entered + 0.004 && sold.head !== "none"
+                ? `Only ${formatMoney(entered)} is entered under ${sold.head.slice(4)} this year.`
+                : date === null || date < range.start || date >= range.end || date > Date.now()
+                  ? `Enter the day it went, within ${fy} and not after today.`
+                  : "";
+    if (problem || date === null) {
+      setError(problem);
+      return;
+    }
+    // All of it is gone: no depreciation is charged for the year on what isn't there on its last day.
+    const charged = sold.what === "all" ? saved.get(asset.account) || 0 : 0;
+    const depreciation = journals?.[DEPRECIATION_JOURNAL];
+    const rest = charged
+      ? depreciationJournal(
+          register
+            .filter((a) => a.account !== asset.account && saved.get(a.account))
+            .map((a) => ({ account: a.account, name: a.name, rate: a.rate, amount: saved.get(a.account) || 0 })),
+          range.end - 86400000,
+          fy,
+        )
+      : null;
+    if (
+      charged &&
+      !window.confirm(`${formatMoney(charged)} of depreciation is saved on ${asset.name} for ${fy}. As all of it is gone, that is taken out. Go on?`)
+    ) {
+      return;
+    }
+    const id = newKey(`financialYears/${yearId}/journals`);
+    const record = { ...saleJournal({ asset, value, received, head: sold.head, date }), createdAt: Date.now(), byEmail: user.email || "" };
+    setBusy(true);
+    setError("");
+    try {
+      await saveChanges(
+        {
+          [`financialYears/${yearId}/journals/${id}`]: record,
+          ...(charged && depreciation
+            ? {
+                [`financialYears/${yearId}/journals/${DEPRECIATION_JOURNAL}`]: rest
+                  ? { ...rest, createdAt: depreciation.createdAt || Date.now(), byEmail: user.email || "" }
+                  : null,
+              }
+            : {}),
+        },
+        {
+          societyId,
+          yearId,
+          action: "create",
+          entity: "journal",
+          entityId: id,
+          summary: `${record.narration}: ${formatMoney(value)} taken out of the assets${charged ? `, and its depreciation of ${formatMoney(charged)}` : ""}`,
+          before: charged ? depreciation : null,
+          after: record,
+        },
+      );
+      setSold(null);
+      setTyped(without(typed, asset.account));
+      data.reload();
+    } catch (err) {
+      setError(saveErrorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   // ---- depreciation -------------------------------------------------------------------
   const saveDepreciation = async (remove = false) => {
     if (!user) return;
@@ -423,11 +560,21 @@ export default function AssetsPage() {
     setBusy(true);
     setError("");
     try {
+      // The depreciation is one voucher: what someone else saved since the page was opened would be undone.
+      const text = (value: unknown) => JSON.stringify(value ?? null);
+      const [charged, stored] = await Promise.all([`journals/${DEPRECIATION_JOURNAL}`, "depreciationRates"].map((at) => get(ref(db, `financialYears/${yearId}/${at}`))));
+      if (text(charged.val()) !== text(before) || text(stored.val()) !== text(data.year?.depreciationRates)) {
+        setError("The depreciation was changed on another computer after you opened this page. Reload the page, then enter yours again.");
+        setBusy(false);
+        return;
+      }
       await saveChanges(
         {
           [`financialYears/${yearId}/journals/${DEPRECIATION_JOURNAL}`]: record,
           // The year keeps the rates it used; the next year starts with them.
           ...(remove ? {} : { [`financialYears/${yearId}/depreciationRates`]: Object.fromEntries(register.map((a) => [a.account, rateOf(a)])) }),
+          // The next year works its own costs out from these.
+          ...(remove || !costs ? {} : { [`financialYears/${yearId}/assetCosts`]: costs }),
         },
         {
           societyId,
@@ -491,6 +638,7 @@ export default function AssetsPage() {
 
   const openBought = (form: Partial<BoughtForm>) => {
     setError("");
+    setTouched(false);
     setBought({ account: "", name: "", rate: "", amount: "", head: "", date: lastDay, ...form });
   };
   const without = (all: Record<string, string>, account: string) => Object.fromEntries(Object.entries(all).filter(([key]) => key !== account));
@@ -525,7 +673,7 @@ export default function AssetsPage() {
             {r.label}
           </option>
         ))}
-        <option value="0">No depreciation – land, or kept at cost</option>
+        <option value="0">No depreciation – land, or a cost kept or carried forward</option>
         <option value="other">Another rate…</option>
       </select>
     );
@@ -540,6 +688,9 @@ export default function AssetsPage() {
         } The value left on the last day, and the rate, go to the next year.`}
         actions={
           <>
+            <Link href={`${base}/papers/property`} className="btn btn-secondary">
+              <Icon name="file" /> Property register
+            </Link>
             <Link href={`${base}/accounts?view=bs`} className="btn btn-secondary">
               <Icon name="chart" /> Balance sheet
             </Link>
@@ -552,7 +703,7 @@ export default function AssetsPage() {
         }
       />
       <div className="space-y-6">
-        {error && !assetForm && !bought && <Alert tone="danger">{error}</Alert>}
+        {error && !assetForm && !bought && !sold && <Alert tone="danger">{error}</Alert>}
         {!!data.year?.lock && (
           <Alert tone="info" title="This year is locked">
             Its assets and depreciation can be seen but not changed.
@@ -636,6 +787,12 @@ export default function AssetsPage() {
                               {a.name}
                             </Link>
                             {hint && <p className="max-w-xs text-xs text-slate-500">{hint}</p>}
+                            {!!costs?.[a.account] && costAtEnd(costs[a.account], a) > 0 && (
+                              <p className="text-xs text-slate-500">
+                                Original cost {formatMoney(costAtEnd(costs[a.account], a))}, depreciation so far{" "}
+                                {formatMoney(Math.max(round2(costAtEnd(costs[a.account], a) - (canEdit ? closingOf(a) : a.closing)), 0))}
+                              </p>
+                            )}
                           </td>
                           <td className="num">{amountOrDash(a.opening)}</td>
                           <td className="num">
@@ -679,6 +836,7 @@ export default function AssetsPage() {
                             ) : (
                               "—"
                             )}
+                            {rateOf(a) === 0 && amount === 0 && worthOf(a) > 0.004 && <span className="hint block">No depreciation</span>}
                             {lastRate(a.account) !== null && lastRate(a.account) !== rateOf(a) && (
                               <span className="hint block">
                                 Last year {lastRate(a.account)}%{" "}
@@ -740,6 +898,11 @@ export default function AssetsPage() {
                                 <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label={`Change ${a.name}`} onClick={() => openAsset(a)}>
                                   <Icon name="edit" />
                                 </button>
+                                {a.closing > 0.004 && (
+                                  <button type="button" className="btn btn-ghost btn-sm" aria-label={`${a.name}: sold or scrapped`} onClick={() => openSold(a)}>
+                                    Sold
+                                  </button>
+                                )}
                                 {/* Only an asset with nothing in it can go; one sold or scrapped stays at nil. */}
                                 {a.account !== LUMP && [a.opening, a.added, a.closing].every((n) => Math.abs(n) < 0.005) && (
                                   <button
@@ -758,7 +921,7 @@ export default function AssetsPage() {
                       );
                     })}
                   </tbody>
-                  <tfoot>
+                  <tfoot className="print:table-row-group">
                     <tr>
                       <td>Total</td>
                       <td className="num">{formatMoney(total((a) => a.opening))}</td>
@@ -909,6 +1072,7 @@ export default function AssetsPage() {
                           name: i.name,
                           rateChoice: "",
                           rate: "",
+                          cost: "",
                           opening: String(round2(accounts.balances.get(i.account)?.opening || 0) || ""),
                         });
                       }}
@@ -961,16 +1125,19 @@ export default function AssetsPage() {
               amount.
             </li>
             <li>
-              <span className="font-medium text-slate-900">Big repairs, painting, waterproofing</span> are not assets
-              either: they are an expense of the year, or are met from the repairs fund.
+              <span className="font-medium text-slate-900">Big repairs, painting, waterproofing</span> are usually an
+              expense of the year, or are met from the repairs fund. If your auditor carries a part of the cost forward, or a cost
+              that doesn&apos;t wear out (a water meter, say), add it here and choose “No depreciation”: it stays at its amount until
+              you take it off.
             </li>
             <li>
               <span className="font-medium text-slate-900">Bought this year:</span> record the payment in Money in &amp;
               out as usual, then press “Bought” on the asset&apos;s line. The cost moves out of the year&apos;s expenses and into the asset.
             </li>
             <li>
-              <span className="font-medium text-slate-900">Sold or scrapped:</span> ask the auditor for the entry and add it
-              in{" "}
+              <span className="font-medium text-slate-900">Sold or scrapped:</span> enter the money in Money in &amp; out (e.g.
+              under “Scrap Sale”), then press “Sold” on the asset&apos;s line. Its value goes out of the balance sheet, and only
+              the difference is the year&apos;s loss or profit. To undo it, delete the entry in{" "}
               <Link className="link" href={`${base}/adjustments`}>
                 Adjustments
               </Link>
@@ -990,9 +1157,10 @@ export default function AssetsPage() {
             ? "The one figure last year's balance sheet has for all the older assets."
             : "One line of the balance sheet. Choose its name, or write your own, with the depreciation charged on it every year."
         }
+        unsaved={touched}
       >
         {assetForm && (
-          <form onSubmit={saveAsset} className="space-y-4">
+          <form onSubmit={saveAsset} onChange={() => setTouched(true)} className="space-y-4">
             {assetForm.account !== LUMP && (
               <Field label="Name" htmlFor="asset-name" required>
                 {assetForm.account ? (
@@ -1059,6 +1227,28 @@ export default function AssetsPage() {
                 onChange={(e) => setAssetForm({ ...assetForm, opening: e.target.value })}
               />
             </Field>
+            {Number(assetForm.opening) > 0 && (
+              <Field
+                label="Original cost (₹)"
+                htmlFor="asset-cost"
+                hint={
+                  Number(assetForm.cost) >= Number(assetForm.opening)
+                    ? `Depreciation so far: ${formatMoney(Number(assetForm.cost) - Number(assetForm.opening))}. Both are printed in the schedule of fixed assets.`
+                    : `Only if you know it: all that was paid for it before ${firstDay}. The auditor's list then has the cost and the depreciation so far.`
+                }
+              >
+                <input
+                  id="asset-cost"
+                  className="input"
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  inputMode="decimal"
+                  value={assetForm.cost}
+                  onChange={(e) => setAssetForm({ ...assetForm, cost: e.target.value })}
+                />
+              </Field>
+            )}
             {error && <Alert tone="danger">{error}</Alert>}
             <div className={footerClass}>
               {assetForm.account?.startsWith("custom:") && data.chart.custom?.[assetForm.account.slice(7)]?.fixed && (
@@ -1082,12 +1272,107 @@ export default function AssetsPage() {
         )}
       </Modal>
 
+      {/* Sold or scrapped */}
+      <Modal
+        isOpen={sold !== null}
+        onClose={() => setSold(null)}
+        title={sold ? `${sold.asset.name}: sold or scrapped` : ""}
+        description="Takes it out of the balance sheet. Only the difference between its value and the money received is a loss or a profit."
+        unsaved={touched}
+      >
+        {sold && (
+          <form onSubmit={saveSold} onChange={() => setTouched(true)} className="space-y-4">
+            <Field label="What is gone?" htmlFor="sold-what" required>
+              <select id="sold-what" className="input" value={sold.what} onChange={(e) => setSold({ ...sold, what: e.target.value as SoldForm["what"] })}>
+                <option value="">Choose…</option>
+                <option value="all">All of it – {formatMoney(standsAt(sold.asset))} in the books</option>
+                <option value="part">A part of it</option>
+              </select>
+            </Field>
+            {sold.what === "part" && (
+              <Field
+                label="Value of that part in the books (₹)"
+                htmlFor="sold-value"
+                required
+                hint={`Its share of the ${formatMoney(sold.asset.closing)} the books have now, not what it was sold for.`}
+              >
+                <input
+                  id="sold-value"
+                  className="input"
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  inputMode="decimal"
+                  value={sold.value}
+                  onChange={(e) => setSold({ ...sold, value: e.target.value })}
+                />
+              </Field>
+            )}
+            <Field
+              label="The money received was entered under"
+              htmlFor="sold-head"
+              required
+              hint={receivedUnder.length ? undefined : "No such money is entered this year. If some was received, enter it in Money in & out first, e.g. under “Scrap Sale”."}
+            >
+              <select id="sold-head" className="input" value={sold.head} onChange={(e) => setSold({ ...sold, head: e.target.value })}>
+                <option value="">Choose…</option>
+                <option value="none">Nothing was received</option>
+                {receivedUnder.map((l) => (
+                  <option key={l.key} value={l.key}>
+                    {l.label} – {formatMoney(l.amount)} this year
+                  </option>
+                ))}
+              </select>
+            </Field>
+            {sold.head && sold.head !== "none" && (
+              <Field label="Money received for it (₹)" htmlFor="sold-received" required>
+                <input
+                  id="sold-received"
+                  className="input"
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  inputMode="decimal"
+                  value={sold.received}
+                  onChange={(e) => setSold({ ...sold, received: e.target.value })}
+                />
+              </Field>
+            )}
+            <Field label="Date" required>
+              <DatePicker value={sold.date} onChange={(date) => setSold({ ...sold, date })} required />
+            </Field>
+            {sold.what && sold.head && saleOf(sold).value > 0 && (sold.head === "none" || saleOf(sold).received > 0) && (
+              <Alert tone="success" title="This will be entered">
+                {formatMoney(saleOf(sold).value)} goes out of the fixed assets.{" "}
+                {saleOf(sold).difference < 0
+                  ? `${formatMoney(-saleOf(sold).difference)} is a loss of this year.`
+                  : saleOf(sold).difference > 0
+                    ? `${formatMoney(saleOf(sold).difference)} is a profit of this year.`
+                    : "There is no loss and no profit."}
+                {saleOf(sold).received > 0 && ` The ${formatMoney(saleOf(sold).received)} no longer counts as income by itself.`}
+                {sold.what === "all" && " No depreciation is charged on it this year."}
+              </Alert>
+            )}
+            {error && <Alert tone="danger">{error}</Alert>}
+            <div className={footerClass}>
+              <button type="button" className="btn btn-secondary" onClick={() => setSold(null)}>
+                Back
+              </button>
+              <button type="submit" className="btn btn-primary" disabled={busy}>
+                {busy ? "Saving…" : "Save"}
+              </button>
+            </div>
+          </form>
+        )}
+      </Modal>
+
       {/* Bought during the year */}
       <Modal
         isOpen={bought !== null}
         onClose={() => setBought(null)}
         title={bought?.account ? `${bought.name}: bought this year` : "Bought this year"}
         description="Moves the cost out of the year's expenses and adds it to the asset. The payment itself stays as recorded."
+        unsaved={touched}
       >
         {bought &&
           (expenseHeads.length === 0 ? (
@@ -1103,7 +1388,7 @@ export default function AssetsPage() {
               </div>
             </div>
           ) : (
-            <form onSubmit={saveBought} className="space-y-4">
+            <form onSubmit={saveBought} onChange={() => setTouched(true)} className="space-y-4">
               {!bought.account && (
                 <>
                   <Field label="What was bought" htmlFor="bought-name" required hint="The asset's name in the balance sheet.">
@@ -1120,7 +1405,7 @@ export default function AssetsPage() {
                       }
                     />
                   </Field>
-                  <Field label="Depreciation rate (% a year)" htmlFor="bought-rate" required>
+                  <Field label="Depreciation rate (% a year)" htmlFor="bought-rate" required hint="0 for a cost that is kept without depreciation.">
                     <input
                       id="bought-rate"
                       className="input"

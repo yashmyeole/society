@@ -13,7 +13,17 @@
  * They are told apart by name, so "Maintenance", "Maintenance dues" and the
  * charge "Maintenance" are one line.
  */
-import { type DemandHead, INTEREST_HEAD_ID, INTEREST_HEAD_NAME, type MemberStatement } from "@/lib/memberDues";
+import {
+  type DemandHead,
+  DUES_INCOME_TYPES,
+  INTEREST_HEAD_ID,
+  INTEREST_HEAD_NAME,
+  type MemberStatement,
+  type StatementRow,
+  paidViaForPurpose,
+  returnedPayments,
+} from "@/lib/memberDues";
+import { PREVIOUS_DUES_HEAD } from "@/lib/transactionHeads";
 
 const round2 = (n: number) => Math.round(n * 100) / 100 || 0;
 
@@ -52,8 +62,52 @@ export const duesKind = (name: string | null | undefined): string =>
     .replace(/[^\p{L}\p{N}]+/gu, " ")
     .trim();
 
+/** "Interest on dues", "Interest on arrears": it never earns interest itself. */
+export const isInterestKind = (name: string | null | undefined): boolean => /\binterest\b/.test(duesKind(name));
+
 /** As a line of the balance sheet: "Maintenance" → "Maintenance dues". */
 export const duesName = (name: string): string => (SAYS_DUES.test(name) ? name.trim() : `${name.trim()} dues`);
+
+/** Heads that say what the money was for. */
+const isOwnHead = (head: string | undefined): head is string => !!head && head !== PREVIOUS_DUES_HEAD && !DUES_INCOME_TYPES.includes(head);
+
+/** The usual head for dues of that name, also when it is shorter ("Conveyance", "Transfer dues"). */
+const usualHead = (name: string): string | undefined => [paidViaForPurpose(name), paidViaForPurpose(duesKind(name))].find(isOwnHead);
+
+/**
+ * The income heads of their own that dues of last year are paid under: the one
+ * of this year's charge of that kind, the usual head for it ("Conveyance Deed
+ * Contribution"), and those of that name, or with the same usual head, among
+ * the heads money came in under (`used`: "Conveyance"). None: they are paid
+ * under a general head only.
+ */
+export function ownHeadsOfKind(name: string, charges: Array<{ name: string; incomeHead?: string }>, used: Iterable<string>): string[] {
+  const kind = duesKind(name);
+  if (!kind) return [];
+  const usual = usualHead(name);
+  const heads = [charges.find((c) => duesKind(c.name) === kind)?.incomeHead, usual, ...Array.from(used).filter((head) => duesKind(head) === kind || (usual && usualHead(head) === usual))];
+  return Array.from(new Set(heads.filter(isOwnHead)));
+}
+
+/**
+ * The heads of their own under which members pay what they started the year
+ * owing: head → the kind of dues, and how many members started with it.
+ */
+export function headsOfOpeningDues(
+  records: Iterable<{ openingDue?: number | null; openingParts?: DuesPart[] | Record<string, DuesPart> | null } | null | undefined>,
+  charges: Array<{ name: string; incomeHead?: string }>,
+  used: Iterable<string>,
+): Map<string, { name: string; members: number }> {
+  const heads = new Set(used);
+  const out = new Map<string, { name: string; members: number }>();
+  for (const record of records) {
+    const own = openingParts(record?.openingParts, Number(record?.openingDue) || 0).flatMap((p) =>
+      isInterestKind(p.name) ? [] : ownHeadsOfKind(p.name, charges, heads).map((head) => [head, p.name] as const),
+    );
+    new Map(own).forEach((name, head) => out.set(head, { name: out.get(head)?.name || name, members: (out.get(head)?.members || 0) + 1 }));
+  }
+  return out;
+}
 
 /** The names to choose from for one kind: its own as it is written now, none of the kinds the others have. */
 export const duesChoices = (names: string[], own: string, others: string[]): string[] => {
@@ -71,6 +125,38 @@ export function openingParts(parts: DuesPart[] | Record<string, DuesPart> | null
   return openingDue > 0 && list.some((p) => p.name) && Math.abs(list.reduce((s, p) => s + p.amount, 0) - openingDue) < 0.01 ? list : [];
 }
 
+/**
+ * What an opening balance is made of, and how much of it is interest. The
+ * interest kept with the balance (openingInterest) counts; the kinds follow it
+ * where they say another amount. Without it, a kind that is interest says it.
+ */
+export function openingSplit(
+  saved: { openingInterest?: number | null; openingParts?: DuesPart[] | Record<string, DuesPart> | null } | null | undefined,
+  openingDue: number,
+): { parts: DuesPart[]; interest: number } {
+  const parts = openingParts(saved?.openingParts, openingDue);
+  if (!(openingDue > 0)) return { parts, interest: 0 };
+  const said = round2(parts.reduce((s, p) => (isInterestKind(p.name) ? s + p.amount : s), 0));
+  if (typeof saved?.openingInterest !== "number") return { parts, interest: said };
+  const interest = round2(Math.min(Math.max(saved.openingInterest, 0), openingDue));
+  if (Math.abs(said - interest) < 0.01) return { parts, interest };
+  const rest = parts.filter((p) => !isInterestKind(p.name)).map((p) => ({ ...p }));
+  // The bills make up the rest: what they were too much comes off the oldest, what was missing is added to the last.
+  let over = round2(rest.reduce((s, p) => s + p.amount, 0) - (openingDue - interest));
+  if (over < 0 || !rest.length) {
+    if (!rest.length) rest.push({ name: "", amount: 0 });
+    rest[rest.length - 1].amount = round2(rest[rest.length - 1].amount - over);
+    over = 0;
+  }
+  rest.forEach((p) => {
+    const off = Math.min(p.amount, over);
+    p.amount = round2(p.amount - off);
+    over = round2(over - off);
+  });
+  const name = parts.find((p) => isInterestKind(p.name))?.name || INTEREST_HEAD_NAME;
+  return { parts: [...rest, { name, amount: interest }].filter((p) => p.amount > 0), interest };
+}
+
 /** Dues that came from before the year, of no kind that is known, and dues no charge of the year explains. */
 export const EARLIER_DUES = "earlier";
 /** Arrears taken over with a flat that the seller's own charges don't account for. */
@@ -84,56 +170,209 @@ export interface DuesLot {
   amount: number;
   /** Owed since before the year. */
   before: boolean;
+  /** Interest, not a bill. */
+  interest?: boolean;
+  /** When it was charged; null: before the year. */
+  date: number | null;
+  /** Came with the flat. */
+  takenOver?: boolean;
 }
 
+/** Order of the entries of one day, as the interest is worked out (memberDues.ts): a month's interest comes after the day's payments. */
+const rankOf = (row: StatementRow): number =>
+  row.kind === "transfer-in"
+    ? 0
+    : row.headId === INTEREST_HEAD_ID
+      ? 4
+      : { demand: 1, reversal: 2, refund: 2, payment: 3, "write-off": 5, "transfer-out": 6 }[row.kind];
+
 /**
- * What each member still owes, by the charge it is for. Money received
- * settles the oldest charges first, and charges of one date in the order of
- * the heads (the rule the list of pending dues follows). Members who are in
- * advance owe nothing.
+ * What a member's charges leave unpaid. This is the one place that says what
+ * a payment was for; the total is always the balance of the ledger.
+ *
+ * - Bills or interest first: as the society has set it for the year, payment
+ *   by payment, the way the interest itself is worked out.
+ * - Of the bills, those with an income head of their own ("Conveyance Deed")
+ *   are settled first by the receipts under that head, then the arrears that
+ *   don't say what they are for. What is left over, and every receipt under
+ *   the general heads, goes to the oldest bill first;
+ *   bills of one date in the order of the heads.
+ * - A returned cheque or a refund takes back what had been paid; it is never
+ *   a new bill.
+ *
+ * `oldestFirst`: everything by date alone, as it was before; a year locked
+ * then stays as it was printed.
+ */
+export function unpaidOf(
+  s: MemberStatement,
+  {
+    counts,
+    sellerLots,
+    whenSold = false,
+    oldestFirst = false,
+  }: {
+    /** The rows to look at; all of them when left out. */
+    counts?: (row: StatementRow) => boolean;
+    /** What the seller left unpaid when the flat was handed over. */
+    sellerLots?: () => DuesLot[];
+    /** As it stood when the flat was handed over, for the buyer. */
+    whenSold?: boolean;
+    oldestFirst?: boolean;
+  } = {},
+): DuesLot[] {
+  const lots: DuesLot[] = [];
+  let rows = counts ? s.rows.filter(counts) : s.rows;
+  if (whenSold) {
+    const handedOver = rows.findIndex((r) => r.kind === "transfer-out");
+    // Before, what the seller paid or got back after the sale counted as well.
+    if (handedOver >= 0) rows = oldestFirst ? rows.filter((r) => r.kind !== "transfer-out") : rows.slice(0, handedOver);
+  }
+  const returned = returnedPayments(rows);
+  rows = rows.filter((r) => !returned.has(r.key)).sort((a, b) => (a.date ?? -Infinity) - (b.date ?? -Infinity) || rankOf(a) - rankOf(b) || 0);
+
+  let bills = 0;
+  let interest = 0;
+  let advance = 0;
+  const owe = (amount: number, isInterest = false) => {
+    const used = Math.min(advance, amount);
+    advance = round2(advance - used);
+    if (isInterest) interest = round2(interest + amount - used);
+    else bills = round2(bills + amount - used);
+  };
+  const add = (lot: DuesLot) => {
+    if (!(lot.amount > 0)) return;
+    lots.push(lot);
+    owe(lot.amount, !!lot.interest && !oldestFirst);
+  };
+  const pay = (amount: number, forInterest = 0) => {
+    const first = Math.min(interest, forInterest);
+    interest = round2(interest - first);
+    let left = round2(amount - first);
+    const onInterest = () => {
+      const used = Math.min(interest, left);
+      interest = round2(interest - used);
+      left = round2(left - used);
+    };
+    if (s.interestFirst) onInterest();
+    const used = Math.min(bills, left);
+    bills = round2(bills - used);
+    left = round2(left - used);
+    onInterest();
+    advance = round2(advance + left);
+  };
+
+  /** Charges with an income head of their own. */
+  const ownHeads = new Map<string, string>();
+  (s.charges || []).forEach((c) => {
+    if (!c.incomeHead || DUES_INCOME_TYPES.includes(c.incomeHead)) return;
+    ownHeads.set(c.headId, c.incomeHead);
+  });
+  /** Received under a charge's own head and not taken back. */
+  const received = new Map<string, number>();
+  const receive = (incomeHead: string | undefined, amount: number) => incomeHead && received.set(incomeHead, round2((received.get(incomeHead) || 0) + amount));
+  let takenBack: number | null = null;
+
+  if (s.openingDue > 0) {
+    (s.openingParts?.length ? s.openingParts : [{ name: "", amount: s.openingDue }]).forEach((p) =>
+      add({
+        headId: EARLIER_DUES,
+        ...(p.name ? { name: p.name } : {}),
+        amount: p.amount,
+        before: true,
+        ...(isInterestKind(p.name) ? { interest: true } : {}),
+        date: null,
+      }),
+    );
+  } else pay(-s.openingDue);
+  rows.forEach((row) => {
+    if (row.kind === "demand") {
+      add({ headId: row.headId || EARLIER_DUES, amount: row.debit, before: false, ...(row.headId === INTEREST_HEAD_ID ? { interest: true } : {}), date: row.date });
+    } else if (row.kind === "transfer-in" && row.debit > 0) {
+      // Arrears taken over with the flat: the seller's unpaid charges, when they add up to it.
+      const theirs = sellerLots?.() || [];
+      const explained = Math.abs(theirs.reduce((sum, lot) => sum + lot.amount, 0) - row.debit) < 0.01;
+      const part = oldestFirst ? 0 : Math.min(s.transferredIn?.interest || 0, row.debit);
+      (explained
+        ? theirs
+        : [
+            { headId: TAKEN_OVER_DUES, amount: round2(row.debit - part), before: false, date: row.date },
+            { headId: INTEREST_HEAD_ID, amount: part, before: false, interest: true, date: row.date },
+          ]
+      ).forEach((lot) => add({ ...lot, takenOver: true }));
+    } else {
+      if (row.debit > 0) {
+        owe(row.debit);
+        receive(row.incomeHead, -row.debit);
+        takenBack = row.date;
+      }
+      if (row.credit > 0) {
+        // Interest that was let off comes off the interest alone.
+        const letOff = row.writeOff?.interestOnly && !oldestFirst ? Math.min(interest, row.credit) : 0;
+        interest = round2(interest - letOff);
+        const forInterest = oldestFirst ? 0 : row.forInterest || 0;
+        pay(round2(row.credit - letOff), forInterest);
+        if (row.kind === "payment") receive(row.incomeHead, round2(row.credit - forInterest));
+      }
+    }
+  });
+
+  const left = new Map(lots.map((lot) => [lot, lot.amount]));
+  /** Takes at most `credit` off the lots, the oldest first, and says how much of it is left. */
+  const settle = (these: DuesLot[], credit: number): number => {
+    these.forEach((lot) => {
+      const used = Math.min(left.get(lot) || 0, Math.max(credit, 0));
+      left.set(lot, round2((left.get(lot) || 0) - used));
+      credit = round2(credit - used);
+    });
+    return credit;
+  };
+  const total = (these: DuesLot[]) => round2(these.reduce((sum, lot) => sum + lot.amount, 0));
+  const billed = oldestFirst ? lots : lots.filter((lot) => !lot.interest);
+  let credit = round2(total(billed) - bills);
+  if (!oldestFirst) {
+    const headsOf = (lot: DuesLot) => (lot.name ? ownHeadsOfKind(lot.name, s.charges || [], received.keys()) : [ownHeads.get(lot.headId) || ""]);
+    received.forEach((amount, incomeHead) => {
+      // Dues of one kind that are paid under several heads: under any of them all of that kind is paid, this year's charge too.
+      const heads = new Set([incomeHead, ...billed.filter((lot) => lot.name && headsOf(lot).includes(incomeHead)).flatMap(headsOf)]);
+      const own = billed.filter((lot) => headsOf(lot).some((head) => heads.has(head)));
+      const most = Math.min(Math.max(amount, 0), Math.max(credit, 0));
+      const noKind = billed.filter((lot) => lot.headId === EARLIER_DUES && !lot.name);
+      credit = round2(credit - most + settle(noKind, settle(own, most)));
+    });
+    settle(lots.filter((lot) => lot.interest), round2(total(lots.filter((lot) => lot.interest)) - interest));
+  }
+  settle(billed, credit);
+  const unpaid = lots.flatMap((lot) => ((left.get(lot) || 0) > 0 ? [{ ...lot, amount: left.get(lot) || 0 }] : []));
+  // More taken back than was ever paid; before, not among what the buyer took over.
+  if (credit < -0.004 && !(whenSold && oldestFirst)) unpaid.push({ headId: EARLIER_DUES, amount: -credit, before: true, date: takenBack });
+  return unpaid;
+}
+
+/** The interest within what is left unpaid. */
+export const interestIn = (lots: DuesLot[]): number => round2(lots.reduce((s, lot) => (lot.interest ? s + lot.amount : s), 0));
+
+/**
+ * What each member still owes, by the charge it is for (unpaidOf). Members
+ * who are in advance owe nothing.
  *
  * Arrears a buyer took over with a flat stay under the charges the seller
  * left unpaid: they are this year's maintenance as much as before the sale.
  *
  * `wholeYear`: a finished year (every row counts); otherwise as on today.
+ * `asPrinted`: a year locked before the kinds followed the interest setting
+ * stays as it was; the next year starts with the right ones.
  */
-export function unpaidLots(statements: Iterable<MemberStatement>, wholeYear: boolean): Map<MemberStatement, DuesLot[]> {
+export function unpaidLots(statements: Iterable<MemberStatement>, wholeYear: boolean, asPrinted = true): Map<MemberStatement, DuesLot[]> {
   const all = Array.from(statements);
   const byMember = new Map(all.flatMap((s) => (s.member?.id ? [[s.member.id, s] as const] : [])));
 
-  /**
-   * What a member's charges leave unpaid, the oldest settled first.
-   * `whenSold`: as it stood when the flat was handed over, for the buyer.
-   */
   const unpaid = (s: MemberStatement, whenSold: boolean, depth = 0): DuesLot[] => {
-    const lots: DuesLot[] = [];
-    let credit = 0;
-    if (s.openingDue > 0) {
-      const parts = s.openingParts?.length ? s.openingParts : [{ name: "", amount: s.openingDue }];
-      parts.forEach((p) => lots.push({ headId: EARLIER_DUES, ...(p.name ? { name: p.name } : {}), amount: p.amount, before: true }));
-    } else credit -= s.openingDue;
-    s.rows.forEach((row) => {
-      if (!wholeYear && row.upcoming) return;
-      if (whenSold && row.kind === "transfer-out") return;
-      if (row.kind === "demand") {
-        if (row.debit > 0) lots.push({ headId: row.headId || EARLIER_DUES, amount: row.debit, before: false });
-      } else if (row.kind === "transfer-in" && row.debit > 0) {
-        // Arrears taken over with the flat: the seller's unpaid charges, when they add up to it.
-        const seller = depth < 6 ? byMember.get(s.transferredIn?.fromMemberId || "") : undefined;
-        const theirs = seller ? unpaid(seller, true, depth + 1) : [];
-        const explained = Math.abs(theirs.reduce((sum, lot) => sum + lot.amount, 0) - row.debit) < 0.01;
-        lots.push(...(explained ? theirs : [{ headId: TAKEN_OVER_DUES, amount: row.debit, before: false }]));
-      } else {
-        // A returned cheque or a refund takes back what had been paid.
-        credit -= row.debit;
-      }
-      credit += row.credit;
-    });
-    return lots.flatMap((lot) => {
-      const paid = Math.min(lot.amount, Math.max(credit, 0));
-      credit = round2(credit - paid);
-      const left = round2(lot.amount - paid);
-      return left > 0 ? [{ ...lot, amount: left }] : [];
+    const seller = depth < 6 ? byMember.get(s.transferredIn?.fromMemberId || "") : undefined;
+    return unpaidOf(s, {
+      counts: wholeYear ? undefined : (row) => !row.upcoming,
+      sellerLots: seller && (() => unpaid(seller, true, depth + 1)),
+      whenSold,
+      oldestFirst: asPrinted && s.duesOldestFirst,
     });
   };
 
@@ -142,9 +381,8 @@ export function unpaidLots(statements: Iterable<MemberStatement>, wholeYear: boo
     const closing = wholeYear ? s.closingDue : s.dueAsOfToday;
     if (!(closing > 0.004)) continue;
     const lots = unpaid(s, false);
-    // Whatever the charges don't explain (more taken back than was paid).
     const rest = round2(closing - lots.reduce((sum, lot) => sum + lot.amount, 0));
-    if (Math.abs(rest) > 0.004) lots.push({ headId: EARLIER_DUES, amount: rest, before: true });
+    if (Math.abs(rest) > 0.004) lots.push({ headId: EARLIER_DUES, amount: rest, before: true, date: null });
     out.set(s, lots);
   }
   return out;
@@ -188,6 +426,7 @@ export function partsOf(lots: DuesLot[] | undefined, demands: DemandHead[]): Due
     const part = totals.get(known ? key : "") || { name: known ? name : "", amount: 0 };
     totals.set(known ? key : "", { ...part, amount: round2(part.amount + lot.amount) });
   });
-  const parts = Array.from(totals.values());
+  // The bills first, as the balance sheet has them.
+  const parts = Array.from(totals.values()).sort((a, b) => Number(isInterestKind(a.name)) - Number(isInterestKind(b.name)));
   return parts.some((p) => p.name) && parts.every((p) => p.amount > 0) ? parts : [];
 }

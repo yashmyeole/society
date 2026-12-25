@@ -7,7 +7,7 @@ import { ref, get } from "firebase/database";
 import { db } from "@/lib/firebase";
 import { useAuth } from "@/context/AuthContext";
 import { useSocietyAccess } from "@/context/SocietyAccess";
-import { ROLE_LABELS, loadSocietyRecords } from "@/lib/access";
+import { ROLE_LABELS, loadSocietyRecords, loadYearTransactions } from "@/lib/access";
 import { newKey, saveChanges, saveErrorMessage, under } from "@/lib/audit";
 import { removePublicCopies } from "@/lib/publicCopies";
 import { PAN_PATTERN, TAN_PATTERN } from "@/lib/tds";
@@ -25,10 +25,13 @@ import {
   type SocietyProfile,
   INDIAN_STATES,
   SOCIETY_PROFILE_FIELDS,
+  checkPaymentDetails,
   hasPaymentDetails,
   normaliseSociety,
 } from "@/lib/society";
 import { loadYearRecords } from "@/lib/useYearData";
+import type { EntryLike } from "@/lib/entries";
+import { namesYear, yearContents } from "@/lib/yearRecord";
 
 interface FinancialYear {
   id: string;
@@ -67,7 +70,7 @@ const DETAIL_GROUPS: Array<{
     fields: [
       { key: "bankAccountName", label: "Account name", placeholder: "As in the bank" },
       { key: "bankAccountNumber", label: "Account number" },
-      { key: "ifsc", label: "IFSC" },
+      { key: "ifsc", label: "IFSC", placeholder: "e.g. ABCD0123456" },
       { key: "bankName", label: "Bank and branch" },
       { key: "upiId", label: "UPI ID", placeholder: "e.g. society@okbank" },
       { key: "signatory", label: "Signed by", placeholder: "e.g. Hon. Treasurer" },
@@ -92,6 +95,10 @@ export default function SocietyPage() {
   const [deleting, setDeleting] = useState(false);
   const [addError, setAddError] = useState("");
   const [deleteError, setDeleteError] = useState("");
+  /** What the year to delete holds; null while it is being read. */
+  const [contents, setContents] = useState<{ yearId: string; lines: string[]; entries: number } | null>(null);
+  /** Its name, typed to delete a year that has entries. */
+  const [typedYear, setTypedYear] = useState("");
   const { user } = useAuth();
   const router = useRouter();
   const [detailsOpen, setDetailsOpen] = useState(false);
@@ -118,6 +125,11 @@ export default function SocietyPage() {
     }
     if (clean.tan && !TAN_PATTERN.test(clean.tan)) {
       setDetailsError("The TAN should look like MUMS12345A (4 letters, 5 digits, 1 letter).");
+      return;
+    }
+    const problem = checkPaymentDetails(clean);
+    if (problem) {
+      setDetailsError(problem);
       return;
     }
     setSavingDetails(true);
@@ -213,6 +225,7 @@ export default function SocietyPage() {
         userId: owner,
         createdAt: Date.now(),
         ...opening,
+        ...(filled ? { openingFrom: yearBefore?.id } : {}),
       };
       await saveChanges(
         { [`financialYears/${id}`]: record },
@@ -239,18 +252,42 @@ export default function SocietyPage() {
     }
   };
 
-  const confirmDelete = (id: string, yearStr: string) => {
+  const readYear = async (id: string) => {
+    const snap = await get(ref(db, `financialYears/${id}`));
+    if (!snap.exists()) throw new Error("This year is no longer there. Please reload the page.");
+    return snap.val() as Record<string, unknown>;
+  };
+
+  const confirmDelete = async (id: string, yearStr: string) => {
+    if (!ownerId) return;
     setDeleteError("");
+    setTypedYear("");
+    setContents(null);
     setYearToDelete({ id, year: yearStr });
     setIsDeleteConfirmOpen(true);
+    try {
+      const [record, entries] = await Promise.all([readYear(id), loadYearTransactions<EntryLike>([id], ownerId)]);
+      setContents({ yearId: id, lines: yearContents(record, entries), entries: entries.length });
+    } catch (error) {
+      console.error("Error reading the year to delete:", error);
+      setDeleteError("Couldn't read what is in this year, so it can't be deleted now. Please try again.");
+    }
   };
 
   const handleConfirmDelete = async () => {
-    if (!user || !yearToDelete) return;
+    if (!user || !yearToDelete || !toDelete) return;
+    if (toDelete.entries > 0 && !namesYear(typedYear, yearToDelete.year)) {
+      setDeleteError(`Type ${yearToDelete.year} in the box to delete this year.`);
+      return;
+    }
     setDeleting(true);
+    setDeleteError("");
     try {
       // Its statement links and member-portal copies go with it.
-      const copies = await removePublicCopies({ kind: "year", societyId, yearId: yearToDelete.id });
+      const [record, copies] = await Promise.all([
+        readYear(yearToDelete.id),
+        removePublicCopies({ kind: "year", societyId, yearId: yearToDelete.id }),
+      ]);
       await saveChanges(
         { [`financialYears/${yearToDelete.id}`]: null, ...copies },
         {
@@ -259,12 +296,13 @@ export default function SocietyPage() {
           action: "delete",
           entity: "year",
           entityId: yearToDelete.id,
-          summary: `Deleted financial year ${yearToDelete.year}`,
-          before: { year: yearToDelete.year },
+          summary: `Deleted financial year ${yearToDelete.year}${toDelete.lines.length ? `. It had: ${toDelete.lines.join("; ")}` : ""}`,
+          // Everything the year had, so that it can be put back (Activity).
+          before: record,
+          keepWhole: true,
         },
       );
-      setIsDeleteConfirmOpen(false);
-      setYearToDelete(null);
+      closeDelete();
       fetchSocietyAndYears();
     } catch (error) {
       console.error("Error deleting year:", error);
@@ -289,9 +327,12 @@ export default function SocietyPage() {
   const closeDelete = () => {
     setIsDeleteConfirmOpen(false);
     setYearToDelete(null);
+    setContents(null);
+    setTypedYear("");
     setDeleteError("");
   };
 
+  const toDelete = contents && contents.yearId === yearToDelete?.id ? contents : null;
   const yearLabels = useMemo(() => years.map((y) => y.year), [years]);
   const yearChoices = useMemo(() => financialYearChoices(yearLabels), [yearLabels]);
   const yearBefore = year ? findPreviousYear(years, { id: "", year }) : undefined;
@@ -359,7 +400,11 @@ export default function SocietyPage() {
             Financial years
           </h2>
 
-          {loading ? (
+          {!access.loading && !access.role ? (
+            <Alert tone="warning" title="No access">
+              {access.error || "This society hasn't been shared with you."}
+            </Alert>
+          ) : loading ? (
             <PageLoader />
           ) : years.length === 0 ? (
             <div className="card">
@@ -541,7 +586,8 @@ export default function SocietyPage() {
                     printed balance sheet once, in “Last year&apos;s figures”.
                   </>
                 )}
-                {yearAfter && ` FY ${yearAfter.year} is already here; its opening figures stay as they are.`}
+                {yearAfter &&
+                  ` FY ${yearAfter.year} is already here; its opening figures stay as they are. When this year is entered in full, it should close with them.`}
               </Alert>
             )}
             {addError && <Alert tone="danger">{addError}</Alert>}
@@ -640,32 +686,57 @@ export default function SocietyPage() {
         <Modal
           isOpen={isDeleteConfirmOpen}
           onClose={closeDelete}
-          title="Delete financial year?"
+          title={`Delete FY ${yearToDelete?.year || ""}?`}
+          unsaved={typedYear !== ""}
         >
-          <div className="space-y-4">
-            <p className="text-sm text-slate-700">
-              <span className="font-semibold">FY {yearToDelete?.year}</span>{" "}
-              and its settings (opening balances, demands) will be removed.
-              This can&apos;t be undone.
-            </p>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              handleConfirmDelete();
+            }}
+            className="space-y-4"
+          >
+            {!toDelete ? (
+              !deleteError && <PageLoader label="Looking at what is in it…" />
+            ) : toDelete.lines.length ? (
+              <div className="text-sm text-slate-700">
+                <p>This is taken out of the society&apos;s books:</p>
+                <ul className="mt-2 list-disc space-y-1 pl-5">
+                  {toDelete.lines.map((line) => (
+                    <li key={line}>{line}</li>
+                  ))}
+                </ul>
+              </div>
+            ) : (
+              <p className="text-sm text-slate-700">Nothing has been entered in this year yet.</p>
+            )}
+            {toDelete && (
+              <p className="text-sm text-slate-700">
+                If it was a mistake, you can put the year back from <strong>Activity</strong>. The links and copies members were
+                given stop working and have to be sent again.
+              </p>
+            )}
+            {toDelete && toDelete.entries > 0 && (
+              <Field label={`To delete it, type the year: ${yearToDelete?.year}`} htmlFor="delete-year" required>
+                <input
+                  id="delete-year"
+                  className="input"
+                  autoComplete="off"
+                  value={typedYear}
+                  onChange={(e) => setTypedYear(e.target.value)}
+                />
+              </Field>
+            )}
             {deleteError && <Alert tone="danger">{deleteError}</Alert>}
             <div className="flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end">
-              <button
-                onClick={closeDelete}
-                disabled={deleting}
-                className="btn btn-secondary"
-              >
+              <button type="button" onClick={closeDelete} disabled={deleting} className="btn btn-secondary">
                 Cancel
               </button>
-              <button
-                onClick={handleConfirmDelete}
-                disabled={deleting}
-                className="btn btn-danger"
-              >
+              <button type="submit" disabled={deleting || !toDelete} className="btn btn-danger">
                 {deleting ? "Deleting…" : "Delete year"}
               </button>
             </div>
-          </div>
+          </form>
         </Modal>
       </AppShell>
     </ProtectedRoute>

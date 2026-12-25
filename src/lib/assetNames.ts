@@ -42,7 +42,7 @@ const USUAL_ASSETS: Array<{ like: RegExp; kind: AssetKind }> = [
   { like: /\b(computers?|laptops?|printers?|software)\b/i, kind: "computer" },
   { like: /\b(fire\s?fighting|extinguishers?|intercoms?|epabx)\b/i, kind: "fittings" },
   {
-    like: /\b(pumps?|motors?|lifts?|elevators?|generators?|gensets?|d\.?g\.?\s?sets?|inverters?|batter(y|ies)|u\.?p\.?s|machines?|machinery|bore\s?wells?|tube\s?wells?|purifiers?|c\.?c\.?t\.?v|cameras?|dvr|monitors?)\b/i,
+    like: /\b(pumps?|motors?|lifts?|elevators?|generators?|gensets?|d\.?g\.?\s?sets?|inverters?|batter(y|ies)|u\.?p\.?s|machines?|machinery|bore\s?wells?|tube\s?wells?|purifiers?|c\.?c\.?t\.?v\.?['’]?s?|cameras?|dvrs?|monitors?|t\.?\s?v\.?['’]?s?|televisions?|fridges?|refrigerators?|(water\s+)?coolers?)\b/i,
     kind: "plant",
   },
   {
@@ -77,11 +77,27 @@ export const READY_ASSETS = [
   "Water pump",
 ];
 
-/** Work and running costs, though the name has the thing in it ("Lift Maintenance"). */
-const RUNNING_COST = /\b(maintenance|repairs?|repairing|salary|salaries|wages?|charges?|service|servicing|a\.?m\.?c|rent|bills?|fuel|diesel|expenses?|operators?|cleaning|electricity|refilling|insurance|hire)\b/i;
+/** Work and running costs, though the name has the thing in it ("Lift Maintenance", "Cable TV"). */
+const RUNNING_COST = /\b((cab(le|el)|dish|dth)[\s-]*t\.?\s?v|maintenance|repairs?|repairing|salary|salaries|wages?|charges?|service|servicing|a\.?m\.?c|rent|bills?|fuel|diesel|expenses?|operators?|cleaning|electricity|refilling|insurance|hire|winding|re-?winding|painting|replacements?|inspections?|testing|licen[cs]es?)\b/i;
 
 /** Money spent on upkeep ("Building repairs"), not a thing by itself. */
 export const isRunningCost = (name: string) => RUNNING_COST.test(name);
 
-/** An expense head named like something bought. */
-export const soundsBought = (head: string) => assetKind(head) !== null && !isRunningCost(head);
+/** Said before the thing itself, or after it: "Purchase of water pump". */
+export const BOUGHT = /^(?:purchase\s+of|purchased?|bought|buying(?:\s+of)?)\s+(?:a\s+|new\s+)?|\s+(?:purchased?|bought)$/gi;
+/** Said after it: "for B wing", "(3 nos.)", "2 HP". */
+const DETAILS = /\s*(?:[(,;:]|\s[-–]\s|\s\d|\b(?:for|of|in|at|on|from|with|near)\b).*$/i;
+const WHOLE = /\s+(?:systems?|sets?|units?|installation|items?)$/i;
+// Not every office or programme lasts: the office may be painted, the software is mostly paid by the year.
+const THINGS = USUAL_ASSETS.filter((a) => a.kind !== "solar").map((a) => new RegExp(`(?:${a.like.source.replace("|office", "").replace("|software", "")})\\W*$`, "i"));
+
+/**
+ * An expense head named like something bought: the thing is what the name
+ * ends with. "Office table" is one, "Office tea" and "Lift man" are not.
+ */
+export function soundsBought(head: string): boolean {
+  if (assetKind(head) === null || isRunningCost(head)) return false;
+  if (assetKind(head) === "solar") return true;
+  const thing = head.trim().replace(BOUGHT, "").replace(/^\d+\s*/, "").replace(DETAILS, "");
+  return [thing, thing.replace(WHOLE, "")].some((name) => THINGS.some((like) => like.test(name)));
+}

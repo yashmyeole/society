@@ -25,6 +25,10 @@ export interface ReceiptMessageInput {
   date: number;
   paymentMethod?: string;
   chequeNumber?: string;
+  /** A cheque's bank and date. */
+  drawnOn?: string | null;
+  /** Reference number of a UPI payment or bank transfer. */
+  paymentRef?: string | null;
   /** "Member Contribution A/C – May rent" */
   towards?: string;
   /** The member's balance after this payment, when known (negative: advance). */
@@ -47,7 +51,7 @@ export function receiptMessage(r: ReceiptMessageInput): string {
   return [
     `*${r.societyName || "Society"}* – Receipt no. ${r.receiptNumber || "—"}`,
     `Received with thanks from ${r.from}${r.location ? ` (${r.location})` : ""} ${formatMoney(r.amount)} on ${formatDate(r.date)} by ${method}${
-      isCheque && r.chequeNumber ? ` no. ${r.chequeNumber}` : ""
+      isCheque ? `${r.chequeNumber ? ` no. ${r.chequeNumber}` : ""}${r.drawnOn ? ` (${r.drawnOn})` : ""}` : r.paymentRef ? ` (ref. no. ${r.paymentRef})` : ""
     } towards ${r.towards || "Contribution"}.`,
     isCheque ? "Cheque subject to realisation." : "",
     balance !== undefined

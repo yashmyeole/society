@@ -30,10 +30,10 @@ describe("the names offered beside the usual heads", () => {
     assert.deepEqual(names({ "Provision Audit Fee": 10, "Prov. for lift bill": 5, "Transfer to Sinking fund": 20, Depreciation: 30, "Depreciation on pump": 3, "Excess of income over expenditure": 7, "Festival exp": 40 }), ["Festival exp"]);
   });
 
-  it("leave out a name whose payments the society books somewhere else", () => {
-    const chart = { funds: { f: { name: "Festival fund" } }, heads: { [headKey("expense", "Festival exp")]: "fund:f" } };
-    assert.deepEqual(names({ "Festival exp": 40, "Travelling exp": 90 }, [], chart), ["Travelling exp"]);
-    assert.deepEqual(names({ "Festival exp": 40 }, ["Festival exp"], chart), ["Festival exp"], "but an entry that has it keeps it");
+  it("have a name whose payments the society books somewhere else after the year's expenses, also when nothing was paid yet", () => {
+    const chart = { funds: { f: { name: "Festival fund" } }, heads: { [headKey("expense", "Festival exp")]: "fund:f", [headKey("expense", "Electric Bill")]: "fund:f", [headKey("income", "Hall rent")]: "fund:f" } };
+    assert.deepEqual(names({ "Festival exp": 40, "Travelling exp": 90 }, [], chart), ["Travelling exp", "Festival exp"]);
+    assert.deepEqual(names({}, ["festival exp"], chart), ["Festival exp"], "once");
   });
 
   it("have this year's own names besides, each once", () => {
@@ -71,7 +71,7 @@ describe("a payment under one of them", () => {
     assert.deepEqual(statements.rp.right.rows.filter((r) => r.label === "Travelling exp").map((r) => r.amount), [100]);
     assert.equal(accountLedger(accounts, "exp:Travelling exp").closing, 100);
     // The table behind the Excel and Word files.
-    const cells = JSON.stringify(statementTable(statements.ie, "Sample Society"));
+    const cells = JSON.stringify(statementTable(statements.ie, { name: "Sample Society" }));
     assert.match(cells, /To Travelling exp/);
   });
 

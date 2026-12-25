@@ -187,11 +187,12 @@ export function buildTallyBooks(input: {
       });
       const money = p.lines.find((l) => isBankLedger(l.account) || l.account === "cash");
       const type: TallyVoucherType = money ? (money.amount > 0 ? "Receipt" : "Payment") : "Journal";
-      const isReceipt = t && t.transactionType === "income" && t.type !== "debit";
+      // A payment's own number is its voucher's.
+      const numbered = t && (t.transactionType === "expense" || t.type !== "debit");
       vouchers.push({
         type,
         date: p.date,
-        number: isReceipt && t?.receiptNumber ? String(t.receiptNumber) : undefined,
+        number: numbered && t.receiptNumber ? String(t.receiptNumber) : undefined,
         party,
         narration: `${p.narration}${t?.chequeNumber ? ` · Cheque ${t.chequeNumber}` : ""}`,
         lines,

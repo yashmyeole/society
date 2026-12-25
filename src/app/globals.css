@@ -57,6 +57,8 @@ body {
     sans-serif;
   overflow-x: hidden;
   -webkit-font-smoothing: antialiased;
+  /* The font would draw "(c)", as in question 12 (c) of an audit form, as a copyright sign. */
+  font-variant-ligatures: no-common-ligatures;
 }
 
 * {
@@ -387,7 +389,7 @@ input[type="date"]::-webkit-outer-spin-button {
     font-weight: 600;
     color: #475569;
   }
-  .segmented > button[aria-pressed="true"] {
+  .segmented > button:is([aria-pressed="true"], [aria-selected="true"]) {
     background: var(--surface);
     color: var(--text);
     box-shadow: var(--shadow-sm);
@@ -471,6 +473,11 @@ input[type="date"]::-webkit-outer-spin-button {
   .table.report-table thead th {
     white-space: normal;
     vertical-align: bottom;
+  }
+  /* A line that heads the ones below it: bold, and on paper on the same page. */
+  .report-table tr.keep-next {
+    font-weight: 600;
+    break-after: avoid;
   }
 
   /*
@@ -623,6 +630,21 @@ input[type="date"]::-webkit-outer-spin-button {
   }
 }
 
+/* A letter or form (PaperView): its tables have lines, as some are filled in by hand. */
+.paper .table th,
+.paper .table td {
+  border: 1px solid var(--color-slate-300, #cbd5e1);
+  padding: 0.4rem 0.55rem;
+}
+.paper .table thead th {
+  text-transform: none;
+  letter-spacing: 0;
+  font-size: inherit;
+  color: #0f172a;
+  background: #f1f5f9;
+  vertical-align: bottom;
+}
+
 .print-only {
   display: none;
 }
@@ -657,6 +679,64 @@ input[type="date"]::-webkit-outer-spin-button {
   .print-sheet + .print-sheet {
     break-before: page;
   }
+  /* A letter or form (PaperView): readable for older eyes, and where a page may end. */
+  .paper {
+    max-width: none !important;
+    font-size: 11pt !important;
+    line-height: 1.45;
+  }
+  .paper .table,
+  .paper .paper-small,
+  .paper .paper-sign {
+    font-size: 9.5pt !important;
+  }
+  .paper .table {
+    /* A little narrower than the page, which would cut off the border. */
+    width: calc(100% - 2px);
+    margin-inline: 1px;
+  }
+  .paper .paper-sign,
+  .paper .table tr {
+    break-inside: avoid;
+  }
+  .paper .paper-heading {
+    break-after: avoid;
+  }
+  /* Neither the signatures nor a total stand alone on a page: what is signed goes along. */
+  .paper .paper-sign {
+    padding-top: 4mm;
+    break-before: avoid;
+  }
+  .paper .paper-facts {
+    break-inside: avoid;
+  }
+  .paper :has(+ .paper-sign),
+  .paper :has(+ * + .paper-sign),
+  .paper :has(+ * + * + .paper-sign) {
+    break-after: avoid;
+  }
+  .paper .table tr.closing,
+  .paper .table tr:has(+ tr.closing) {
+    break-before: avoid;
+  }
+  /* A payment voucher takes half an A4 page; a dotted line shows where to cut. */
+  .voucher {
+    box-shadow: none !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    max-width: none !important;
+    break-inside: avoid;
+    font-size: 12px !important;
+  }
+  .vouchers > .voucher {
+    min-height: 134mm;
+  }
+  .vouchers > .voucher:nth-child(even) {
+    border-top: 1px dashed #94a3b8 !important;
+    padding-top: 6mm !important;
+  }
   .table th,
   .table td {
     padding-top: 0.3rem !important;
@@ -670,6 +750,9 @@ input[type="date"]::-webkit-outer-spin-button {
     border: 0 !important;
     border-radius: 0 !important;
     box-shadow: none !important;
+  }
+  .print-new-page {
+    break-before: page;
   }
   /*
    * A statement printed on its own. Its margins are named, though empty:

@@ -29,9 +29,12 @@ import {
   openingsFromLastYear,
 } from "@/lib/banks";
 import { neverWearsOut } from "@/lib/assetNames";
+import type { LockedMembers } from "@/lib/lockedMembers";
+import type { KeptOutside } from "@/lib/lockedYear";
 import { formatDate } from "@/lib/dateFormat";
 import { isBadDebts } from "@/lib/badDebts";
-import { PREVIOUS_DUES_HEAD, expenseTypeOptions, incomeTypeOptions } from "@/lib/transactionHeads";
+import { movedOut, paidFor, withoutOtherSide } from "@/lib/entries";
+import { FD_INTEREST_HEAD, FD_INTEREST_HEADS, PREVIOUS_DUES_HEAD, expenseTypeOptions, incomeTypeOptions } from "@/lib/transactionHeads";
 import {
   ADVANCE_REFUND_EXPENSE_TYPE,
   INTEREST_HEAD_ID,
@@ -39,10 +42,15 @@ import {
   type DemandHead,
   type DuesTransaction,
   type MemberStatement,
+  DUES_INCOME_TYPES,
+  amountsInLedgers,
   countedIncomeHeads,
+  duesPartOf,
+  isDuesReceipt,
   entriesInLedgers,
   formatMemberLocation,
-  isDuesReceipt,
+  normaliseReceipt,
+  returnsOfEarlierYears,
 } from "@/lib/memberDues";
 import { isDuesInOneAmount, previousDuesReceived } from "@/lib/previousDues";
 
@@ -66,13 +74,15 @@ export const SYSTEM_ACCOUNTS: Record<string, Omit<AccountInfo, "id">> = {
   members: { name: "Members (dues and advances)", type: "asset", group: "Members" },
   bank: { name: "Bank balance", type: "asset", group: "Cash and bank" },
   cash: { name: "Cash in hand", type: "asset", group: "Cash and bank" },
-  contra: { name: "Contra (cash ↔ bank transfers)", type: "asset", group: "Suspense" },
+  contra: { name: "Transfers between cash and bank (contra)", type: "asset", group: "Suspense" },
   shareCapital: { name: "Share capital", type: "liability", group: "Capital" },
   reserveFund: { name: "Reserve fund (general)", type: "fund", group: "Reserve fund" },
   depositsReceived: { name: "Deposits received", type: "liability", group: "Deposits received" },
   payables: { name: "Outstanding expenses and creditors", type: "liability", group: "Current liabilities" },
   tdsPayable: { name: "TDS payable to the government", type: "liability", group: "Current liabilities" },
   incomeInAdvance: { name: "Income received in advance", type: "liability", group: "Current liabilities" },
+  // Brought forward only: what came in last year and is in no member's ledger (notLinkedForward).
+  notLinked: { name: "Receipts not linked to a member", type: "liability", group: "Current liabilities" },
   generalFund: { name: "Income & expenditure account", type: "equity", group: "Capital" },
   // Not entered: what the two sides of last year's balance sheet differ by (see openingGeneralFund).
   openingDifference: { name: "Difference in opening balances", type: "asset", group: "Suspense" },
@@ -149,23 +159,52 @@ export interface ChartConfig {
    * older ones keeps its audited figures. 1: before the Reserve Fund heads.
    * 2: last year's unpaid bills were taken off their expense on the first
    * day; since 3 they stay in the balance sheet until paid (unpaidOfLastYear).
+   * Since 4 the interest on deposits last year's accounts have already comes
+   * off the head it is received under, not only off its own.
    */
   defaults?: number;
+  /** Not part of the setup: meetings, the auditor's remarks and other papers (societyRecords.ts). */
+  records?: unknown;
+  /** In a locked year only: the deposits, shares and members its accounts were printed with (lockedMembers.ts), and what they read from outside the year (lockedYear.ts). */
+  audited?: { fds?: Record<string, Omit<FixedDeposit, "id">> | null; shares?: SharesHeld | null; members?: LockedMembers | null; outside?: KeptOutside | null } | null;
+}
+
+/** As the share register has them on a day (registers.ts). */
+export interface SharesHeld {
+  shares: number;
+  value: number;
+  /** null: not the same for all. The database leaves it out then. */
+  face?: number | null;
 }
 
 /** Today's defaults; stored with the setup a locked year keeps. */
-export const CHART_DEFAULTS = 3;
+export const CHART_DEFAULTS = 4;
 
 const NO_SETUP: ChartConfig = {};
 /** The same object for the same setup, so pages don't work the books out again on every draw. */
 const earlierDefaults = new WeakMap<ChartConfig, ChartConfig>();
 
-/** The setup a year's books use: frozen with the lock, else the society's. */
+/** Likewise for an open year with places of its own for some heads. */
+const withHeadPlaces = new WeakMap<object, { society: ChartConfig; chart: ChartConfig }>();
+function openChart(society: ChartConfig, places: Record<string, string> | null | undefined): ChartConfig {
+  if (!places || !Object.keys(places).length) return society;
+  const made = withHeadPlaces.get(places);
+  if (made?.society === society) return made.chart;
+  const chart = { ...society, heads: { ...society.heads, ...places } };
+  withHeadPlaces.set(places, { society, chart });
+  return chart;
+}
+
+/**
+ * The setup a year's books use: frozen with the lock, else the society's,
+ * with the places heads had in that year before they were changed from a
+ * later year on (headPlaces, see ownHeads.ts: headChange).
+ */
 export function chartOfYear(
-  year: { lock?: unknown; chartSnapshot?: ChartConfig | null } | null | undefined,
+  year: { lock?: unknown; chartSnapshot?: ChartConfig | null; headPlaces?: Record<string, string> | null } | null | undefined,
   society: ChartConfig | null | undefined,
 ): ChartConfig {
-  if (!year?.lock) return society || NO_SETUP;
+  if (!year?.lock) return openChart(society || NO_SETUP, year?.headPlaces);
   const frozen = year.chartSnapshot || society || NO_SETUP;
   if (year.chartSnapshot?.defaults !== undefined) return frozen;
   // Locked before the Reserve Fund heads existed: as it was audited.
@@ -177,11 +216,15 @@ export function chartOfYear(
   return chart;
 }
 
-/** What is stored with a lock (see chartOfYear). */
-export const chartSnapshot = (society: ChartConfig | null | undefined): ChartConfig => ({
-  ...(society || {}),
-  defaults: CHART_DEFAULTS,
-});
+/** A year locked before these defaults: its statements and ledgers print word for word as they did. */
+export const printsAsLocked = (chart: ChartConfig | null | undefined): boolean => (chart?.defaults ?? CHART_DEFAULTS) < 4;
+
+/** What is stored with a lock (see chartOfYear): the setup of the books, not the papers kept beside it. */
+export const chartSnapshot = (society: ChartConfig | null | undefined, audited?: ChartConfig["audited"]): ChartConfig => {
+  const setup = { ...(society || {}) };
+  delete setup.records;
+  return { ...setup, defaults: CHART_DEFAULTS, ...(audited ? { audited } : {}) };
+};
 
 /** financialYears/{id}/openingBalances/{itemId} */
 export interface OpeningBalanceItem {
@@ -191,6 +234,9 @@ export interface OpeningBalanceItem {
   /** Accruals: the income/expense head it belongs to (unpaidOfLastYear; the others are reversed on day one). */
   head?: string | null;
   note?: string;
+  /** Members' dues as one amount, of which part was entered member by member: what it was, and that part (openingDues.ts). */
+  was?: number | null;
+  toMembers?: number | null;
 }
 
 export interface JournalLine {
@@ -213,6 +259,8 @@ export interface Journal {
   preset?: string;
   /** Outstanding / prepaid / accrued items: carried into next year with their head, so they don't count again. */
   reverseNextYear?: boolean;
+  /** Interest or TDS of one fixed deposit: which (societies/{id}/fds). */
+  fdId?: string | null;
   createdAt?: number;
   byEmail?: string;
 }
@@ -223,12 +271,13 @@ export type HeadKind = "income" | "expense" | "demand";
 export const headKey = (kind: HeadKind, name: string) =>
   encodeURIComponent(`${kind}:${name}`).replace(/\./g, "%2E");
 
-const round2 = (n: number) => Math.round(n * 100) / 100;
+const round2 = (n: number) => Math.round(n * 100) / 100 || 0;
 
 export const FD_HEADS = { placed: "Fixed Deposit", closed: "F.D. Closed" };
 export const TDS_PAID_HEAD = "TDS Paid";
 /** Money a member pays for shares: share capital, not income. */
 export const SHARES_HEAD = "Shares Fee";
+const isFdInterest = (name?: string) => FD_INTEREST_HEADS.includes(name || "");
 const isSharesHead = (name: string) => name.trim().toLowerCase() === SHARES_HEAD.toLowerCase();
 
 /**
@@ -262,6 +311,12 @@ const RESERVE_HEADS = /^(entrance fees?|transfer fees?|transfer premium|premium 
 /** The order the bye-law names them in. */
 const RESERVE_ORDER = [/^entrance/i, /^transfer fee/i, /premium/i, /^donation/i];
 export const isReserveHead = (name: string) => RESERVE_HEADS.test(name.trim());
+
+/** What a fund is for, however it is written: "Sinking Fund A/c", "Contribution to sinking fund", "Major Repair Fund". */
+const fundWords = (name: string): string => {
+  const [, words = ""] = name.toLowerCase().match(/\b(sinking|(?:major )?repairs?|education|training|welfare|election)\b(?=.*\bfund\b)/) || [];
+  return words.replace(/^major /, "").replace(/s$/, "");
+};
 
 /** Default account of a head. */
 export function defaultHeadAccount(kind: HeadKind, name: string, chart?: ChartConfig | null): string {
@@ -332,6 +387,8 @@ export function accountInfo(id: string, chart?: ChartConfig): AccountInfo {
     return banks.length > 1 ? { ...info, name: bank.name } : info;
   }
   const s = SYSTEM_ACCOUNTS[id];
+  // The name it had when the year was printed.
+  if (id === "contra" && printsAsLocked(chart)) return { id, ...s, name: "Contra (cash ↔ bank transfers)" };
   return s ? { id, ...s } : { id, name: id, type: "asset", group: "Other assets" };
 }
 
@@ -352,12 +409,13 @@ export function reserveAccounts(chart?: ChartConfig | null, heads: string[] = []
 }
 
 /** Every account a head, adjustment or opening item can use. */
-export function accountChoices(chart?: ChartConfig, opts: { members?: boolean } = {}): AccountInfo[] {
+export function accountChoices(chart?: ChartConfig, opts: { members?: boolean; surplus?: boolean } = {}): AccountInfo[] {
   const list: AccountInfo[] = [];
   // A society with a reserve fund of its own keeps to that one.
   const ownReserve = Object.values(chart?.funds || {}).some(isOwnReserveFund);
   Object.keys(SYSTEM_ACCOUNTS).forEach((id) => {
-    if (id === "generalFund" || id === "openingDifference" || id === "bank" || id === "cash") return;
+    if (id === "openingDifference" || id === "bank" || id === "cash") return;
+    if (id === "generalFund" && !opts.surplus) return;
     if (id === "members" && !opts.members) return;
     if (id === "reserveFund") {
       if (!ownReserve) list.push(accountInfo(id, chart));
@@ -514,11 +572,17 @@ export interface Posting {
   head?: string;
   /** Write-offs: whose dues. */
   memberId?: string;
+  /** Money received that was given or taken back, such as a returned cheque: of a receipt of this year, or an earlier one. */
+  takenBack?: "year" | "earlier";
   lines: PostingLine[];
 }
 
 export interface AccountsTransaction extends DuesTransaction {
   tdsAmount?: number | null;
+  /** Entered when a fixed deposit ended (fdClosing.ts): which. */
+  endedFdId?: string | null;
+  /** Interest the bank paid out: of which fixed deposit, when it was said. */
+  interestOfFdId?: string | null;
 }
 
 export interface AccountsInput {
@@ -579,18 +643,50 @@ export interface AccountsResult {
   openingGeneralFund: number;
   /** As typed, it leaves the opening balances apart by this: + the liabilities are short, − the assets. */
   openingDifference: number;
-  members: { dues: number; advances: number; booksNet: number; statementsNet: number; unlinked: number };
+  members: {
+    dues: number;
+    advances: number;
+    booksNet: number;
+    statementsNet: number;
+    unlinked: number;
+    /** The entries `unlinked` comes from: members' money that is in nobody's account. */
+    notLinked: AccountsTransaction[];
+  };
   /** Last year's unpaid bills and provisions, and what became of them. */
   unpaid: UnpaidItem[];
   /** The Reserve Fund's parts, then the society's funds. `account`: its ledger. */
-  funds: Array<{ id: string; account: string; name: string; opening: number; added: number; used: number; closing: number }>;
+  funds: Array<{
+    id: string;
+    account: string;
+    name: string;
+    opening: number;
+    added: number;
+    used: number;
+    /** Of `used`: a receipt of an earlier year that was taken back, such as a returned cheque. Nothing was spent. One of this year isn't in `added` either. */
+    takenBack?: number;
+    closing: number;
+  }>;
   trial: Array<{ info: AccountInfo; debit: number; credit: number }>;
-  checks: Array<{ tone: "warning" | "info"; text: string }>;
+  checks: AccountsCheck[];
 }
+
+/** Something to put right, or to look at, before the accounts are printed. */
+export interface AccountsCheck {
+  tone: "warning" | "info";
+  /** In a few words, for a list. */
+  title: string;
+  text: string;
+  /** The page of the year where it is done. */
+  page?: "demands" | "transactions" | "last-year" | "adjustments" | "heads" | "vendors";
+}
+
+/** Heads whose receipts are members' dues, whoever paid them; a year locked under older rules keeps those (keepsOldDues). */
+export const duesHeadsOf = (demands: DemandHead[], chart?: ChartConfig | null): string[] =>
+  countedIncomeHeads(demands, (chart?.defaults ?? CHART_DEFAULTS) < 4);
 
 /** Account a member charge goes to (by the demand head that raised it). */
 export function chargeAccountOf(demands: DemandHead[], chart?: ChartConfig) {
-  const duesHeads = countedIncomeHeads(demands);
+  const duesHeads = duesHeadsOf(demands, chart);
   const headName = new Map(demands.map((h) => [h.id, h.name]));
   return (headId?: string) => {
     const name = headId === INTEREST_HEAD_ID ? INTEREST_HEAD_NAME : headName.get(headId || "") || "Maintenance";
@@ -598,17 +694,63 @@ export function chargeAccountOf(demands: DemandHead[], chart?: ChartConfig) {
   };
 }
 
+/** " · Vr. 12", from a ledger to the voucher and its bill. */
+const voucherNo = (typed?: string): string => {
+  const number = String(typed ?? "").trim();
+  return number && ` · ${/^v/i.test(number) ? "" : "Vr. "}${number}`;
+};
+
 export function buildAccounts(input: AccountsInput): AccountsResult {
   const { chart, demands } = input;
   const yearOver = input.now >= input.yearEnd;
-  const asOf = yearOver ? input.yearEnd - 1 : input.now;
-  const duesHeads = countedIncomeHeads(demands);
+  // A year that hasn't begun has its first day, not a day before it.
+  const asOf = yearOver ? input.yearEnd - 1 : Math.max(input.now, input.yearStart);
+  const duesHeads = duesHeadsOf(demands, chart);
   const postings: Posting[] = [];
   const opening = new Map<string, number>();
   const addOpening = (account: string, amount: number) =>
     opening.set(account, round2((opening.get(account) || 0) + amount));
 
+  const counted = yearOver ? input.transactions : input.transactions.filter((t) => t.date <= input.now);
+
   // Opening balances -----------------------------------------------------------
+  // Interest on deposits comes in under one of several heads: what last year
+  // counted already comes off the one it was received under.
+  const interestReceived = new Map<string, number>();
+  if ((chart?.defaults ?? CHART_DEFAULTS) >= 4) {
+    counted.forEach((t) => {
+      if (t.transactionType !== "income" || !isFdInterest(t.incomeType)) return;
+      const account = headAccount(chart, "income", t.incomeType || "", duesHeads);
+      interestReceived.set(account, round2((interestReceived.get(account) || 0) + (t.type === "debit" ? -1 : 1) * (Number(t.amount) || 0)));
+    });
+    // Interest that was added to a deposit came in too, though not as money: with a renewal, or at the end of the year.
+    const under = new Set(FD_INTEREST_HEADS.map((h) => headAccount(chart, "income", h, duesHeads)));
+    Object.values(input.journals || {}).forEach((j) => {
+      if (!(j.lines || []).some((l) => l.account === "investments" && Number(l.debit) > 0)) return;
+      (j.lines || []).forEach((l) => {
+        const amount = (Number(l.credit) || 0) - (Number(l.debit) || 0);
+        if (under.has(l.account)) interestReceived.set(l.account, round2((interestReceived.get(l.account) || 0) + amount));
+      });
+    });
+  }
+  const turnedAround = (head: string, amount: number): PostingLine[] => {
+    if (!isFdInterest(head.replace(/^inc:/, "")) || !(amount > 0)) return [{ account: head, amount }];
+    const lines: PostingLine[] = [];
+    let rest = amount;
+    [head, ...Array.from(interestReceived.keys()).filter((a) => a !== head)].forEach((account) => {
+      const part = round2(Math.min(rest, Math.max(interestReceived.get(account) || 0, 0)));
+      if (!part) return;
+      lines.push({ account, amount: part });
+      interestReceived.set(account, round2((interestReceived.get(account) || 0) - part));
+      rest = round2(rest - part);
+    });
+    if (rest) {
+      const own = lines.find((l) => l.account === head);
+      if (own) own.amount = round2(own.amount + rest);
+      else lines.push({ account: head, amount: rest });
+    }
+    return lines;
+  };
   addOpening("bank", Number(input.bankOpening) || 0);
   Object.entries(input.bankOpenings || {}).forEach(([id, amount]) => {
     if (Number(amount)) addOpening(bankLedger(id), Number(amount));
@@ -638,7 +780,7 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
         ref: id,
         narration: `Last year's ${info.name.toLowerCase()} turned around – ${accountInfo(item.head, chart).name}`,
         lines: [
-          { account: item.head, amount: sign * amount },
+          ...turnedAround(item.head, sign * amount),
           { account: item.account, amount: -sign * amount },
         ],
       });
@@ -655,9 +797,20 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
   const openingDifference = round2(-(opening.get("openingDifference") || 0)) || 0;
 
   // Entries --------------------------------------------------------------------
-  const counted = yearOver ? input.transactions : input.transactions.filter((t) => t.date <= input.now);
   const { items: unpaid, cleared } = unpaidOfLastYear({ chart, opening: input.opening, journals: input.journals, transactions: counted });
   const inLedgers = entriesInLedgers(input.statements.values());
+  const ledgerAmounts = amountsInLedgers(input.statements.values());
+  const everyone = Array.from(input.statements.values(), (s) => s.member);
+  const duesPart = (t: AccountsTransaction) => duesPartOf(t, duesHeads, ledgerAmounts, everyone);
+  const earlierReturns = returnsOfEarlierYears(counted);
+  /** Whether a receipt that was taken back came in this year: marked on the entry, or by its number and amount. */
+  const takenBackOf = (t: AccountsTransaction): Posting["takenBack"] => {
+    if (t.bounceOf) return earlierReturns.has(t) ? "earlier" : "year";
+    const number = normaliseReceipt(t.receiptNumber);
+    const inYear = (r: AccountsTransaction) =>
+      r.transactionType === "income" && r.type !== "debit" && r.date <= t.date && normaliseReceipt(r.receiptNumber) === number && Number(r.amount) === Number(t.amount);
+    return number && counted.some(inYear) ? "year" : "earlier";
+  };
   const forPreviousDues = previousDuesReceived({
     transactions: counted,
     inLedgers,
@@ -673,13 +826,15 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
     const bankId = bankIdOf(t);
     const money = bankId ? bankLedger(bankId) : "cash";
     if (t.transactionType === "income") {
-      const account =
-        isDuesReceipt(t, duesHeads) || inLedgers.has(t.id)
-          ? "members"
-          : headAccount(chart, "income", t.incomeType || "", duesHeads);
+      const dues = round2(duesPart(t));
+      // What was paid above a charge stays where the head belongs.
+      const parts: PostingLine[] = [
+        { account: "members", amount: dues },
+        { account: headAccount(chart, "income", t.incomeType || "", DUES_INCOME_TYPES), amount: round2(amount - dues) },
+      ].filter((l) => l.amount);
       const reversal = t.type === "debit";
       // A receipt of last year's dues: against them, and anything above them as income.
-      const towards = forPreviousDues.get(t) || [{ account, amount }];
+      const towards = forPreviousDues.get(t) || parts;
       postings.push({
         date: t.date,
         source: "entry",
@@ -688,6 +843,7 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
           t.memberName || t.incomeType || "income"
         }`,
         head: t.incomeType || "",
+        ...(reversal && !printsAsLocked(chart) ? { takenBack: takenBackOf(t) } : {}),
         lines: reversal
           ? [...towards, { account: money, amount: -amount }]
           : [{ account: money, amount }, ...towards.map((l) => ({ ...l, amount: -l.amount }))],
@@ -707,7 +863,7 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
         date: t.date,
         source: "entry",
         ref: t.id,
-        narration: `${t.expenseType || "Payment"}${t.reason ? ` – ${t.reason}` : ""}`,
+        narration: `${t.expenseType || "Payment"}${paidFor(t) ? ` – ${paidFor(t)}` : ""}${printsAsLocked(chart) ? "" : voucherNo(t.receiptNumber)}`,
         head: t.expenseType || "",
         lines,
       });
@@ -745,14 +901,14 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
   // Members' dues written off, as in their own ledgers: neither cash nor bank -------
   input.statements.forEach((st, memberId) => {
     st.rows.forEach((r) => {
-      if (r.kind !== "write-off" || !r.writeOff || r.date === null) return;
+      if (r.kind !== "write-off" || !r.writeOff || !r.credit || r.date === null) return;
       if (!yearOver && r.upcoming) return;
       postings.push({
         date: r.date,
         source: "write-off",
         ref: r.writeOff.id,
         memberId,
-        narration: `Dues written off – ${[formatMemberLocation(st.member), st.member.name].filter(Boolean).join(" ")}`,
+        narration: `${r.writeOff.interestOnly ? "Interest on dues taken off" : "Dues written off"} – ${[formatMemberLocation(st.member), st.member.name].filter(Boolean).join(" ")}`,
         lines: [...r.writeOff.lines.map((l) => ({ account: l.account, amount: round2(Number(l.amount)) })), { account: "members", amount: -r.credit }],
       });
     });
@@ -827,6 +983,12 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
   });
   const booksNet = round2(balances.get("members")?.closing || 0);
   const unlinked = round2(booksNet - statementsNet);
+  const notLinked = counted.filter(
+    (t) =>
+      Number(t.amount) &&
+      !inLedgers.has(t.id) &&
+      (t.transactionType === "income" ? duesPart(t) > 0 : headAccount(chart, "expense", t.expenseType || "", duesHeads) === "members"),
+  );
 
   // Balance sheet -----------------------------------------------------------------------------------
   const liabilities: StatementLineOut[] = [];
@@ -913,13 +1075,19 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
   // Funds ------------------------------------------------------------------------------------
   const fundLine = (id: string, account: string, name: string) => {
     const r = balances.get(account);
+    const back = (when: Posting["takenBack"]) =>
+      Math.max(round2(postings.reduce((sum, p) => (p.takenBack === when ? p.lines.reduce((s, l) => (l.account === account ? s + l.amount : s), sum) : sum), 0)), 0);
+    // A cheque of the year that came back is as if it had not come in.
+    const cameBack = Math.min(back("year"), r?.credit || 0);
+    const earlier = back("earlier");
     return {
       id,
       account,
       name,
       opening: round2(-(r?.opening || 0)),
-      added: round2(r?.credit || 0),
-      used: round2(r?.debit || 0),
+      added: round2((r?.credit || 0) - cameBack),
+      used: round2((r?.debit || 0) - cameBack),
+      ...(earlier > 0 ? { takenBack: earlier } : {}),
       closing: round2(-(r?.closing || 0)),
     };
   };
@@ -951,18 +1119,43 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
   if (Math.abs(openingDifference) > 0.004) {
     checks.push({
       tone: "warning",
+      title: "Last year's balance sheet doesn't agree",
       text: `The two sides of last year's balance sheet don't agree: its ${openingDifference > 0 ? "assets" : "liabilities"} are ${formatSigned(
         Math.abs(openingDifference),
       )} more. An amount is missing or wrong in “Last year's figures”; until it is put right, the balance sheet shows this as “Difference in opening balances”.`,
+      page: "last-year",
+    });
+  }
+  // Members' money is income through what they are charged. Without charges it is only an advance.
+  const paidByMembers = round2(
+    counted.reduce((sum, t) => (t.transactionType === "income" && isDuesReceipt(t, duesHeads) ? sum + (t.type === "debit" ? -1 : 1) * duesPart(t) : sum), 0),
+  );
+  if (!charged.size && paidByMembers > Math.max(membersOpening, 0) + 0.004) {
+    checks.push({
+      tone: "warning",
+      title: "Nothing is charged to the members",
+      text: `Members paid ${formatSigned(paidByMembers)} this year, but nothing is charged to them, so none of it counts as income: the balance sheet has it as an advance. Enter what they have to pay (maintenance and so on) in Bills → Charges & interest.`,
+      page: "demands",
     });
   }
   const contra = balances.get("contra")?.closing || 0;
   if (Math.abs(contra) > 0.004) {
+    const single = withoutOtherSide(counted);
+    const named = single.slice(0, 3).map((t) => {
+      const cash = !bankIdOf(t);
+      return `${formatSigned(Number(t.amount))} of ${formatDate(t.date)}, ${
+        movedOut(t) ? `taken out of ${cash ? "cash" : "the bank"}` : `put into ${cash ? "cash" : "the bank"}`
+      }`;
+    });
     checks.push({
       tone: "warning",
-      text: `Contra entries don't pair up: ${formatSigned(Math.abs(contra))} ${
-        contra > 0 ? "taken out of cash or bank" : "put into cash or bank"
-      } without its other half. Each transfer needs both entries (out of one, into the other).`,
+      title: "Money moved between cash and bank is entered only once",
+      text: named.length
+        ? `${named.join("; ")}${single.length > named.length ? `; and ${single.length - named.length} more` : ""}: the other side is missing. Enter it under Contra, with the same date and amount: ${
+            single.every(movedOut) ? "in Add income, where it was put in" : single.some(movedOut) ? "in Add income where it was put in, in Add expense where it came from" : "in Add expense, where it came from"
+          }.`
+        : `${formatSigned(Math.abs(contra))} was ${contra > 0 ? "taken out of" : "put into"} cash or bank without its other side. Look at the Contra entries: the two sides of a transfer have the same amount.`,
+      page: "transactions",
     });
   }
   balances.forEach((r, account) => {
@@ -970,19 +1163,60 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
     if (r.info.type !== "asset") return;
     checks.push({
       tone: "warning",
+      title: `${r.info.name} is less than nothing`,
       text:
         account === "investments"
-          ? `Investments come to ${formatSigned(r.closing)}: more was received from closed FDs than put into FDs. Enter the FDs held on the first day as investments in “Last year's figures”, and enter FD interest under “F.D.R. Interest”, not “F.D. Closed”.`
+          ? `Investments come to ${formatSigned(r.closing)}: more was received from closed FDs than put into FDs. Enter the FDs held on the first day as investments in “Last year's figures”, and enter the interest under “${FD_INTEREST_HEAD}”, not “F.D. Closed”.`
           : isBankLedger(account) && banks.length > 1
             ? `${r.info.name} comes to ${formatSigned(r.closing)}. Its opening balance may be missing (Cash & bank), or an entry may be in the wrong bank account.`
             : `${r.info.name} comes to ${formatSigned(r.closing)}. An opening balance is probably missing (Last year's figures).`,
+      page: "last-year",
+    });
+  });
+  // The same on the other side: more paid back, or taken out, than there was.
+  balances.forEach((r, account) => {
+    if (r.info.type !== "liability" || r.closing < 0.005) return;
+    checks.push({
+      tone: "warning",
+      ...(account === "tdsPayable"
+        ? {
+            title: "More TDS paid than taken off",
+            text: `${formatSigned(r.closing)} more TDS was paid than was taken off payments. Enter the TDS in the payment it was taken off (Add expense, TDS), or, if it was last year's, as an unpaid amount in “Last year's figures”. If it is interest or a late fee, enter that part as an expense of its own, not under “TDS Paid”.`,
+            page: "transactions" as const,
+          }
+        : {
+            title: `${r.info.name} is less than nothing`,
+            text: `“${r.info.name}” comes to ${formatSigned(-r.closing)}: more was paid back than the society owed. An opening balance is probably missing (Last year's figures).`,
+            page: "last-year" as const,
+          }),
     });
   });
   funds.forEach((f) => {
-    if (!isBadDebts(f.name) || f.closing > -0.005) return;
+    if (f.closing > -0.005) return;
     checks.push({
       tone: "warning",
-      text: `${formatSigned(-f.closing)} more was taken out of “${f.name}” than it holds. Enter that amount as a provision for bad and doubtful debts in Adjustments, or undo the write-off in the member's ledger and enter it again.`,
+      title: `${f.name} is less than nothing`,
+      text: `${formatSigned(-f.closing)} more was taken out of “${f.name}” than it holds. ${
+        isBadDebts(f.name)
+          ? "Enter that amount as a provision for bad and doubtful debts in Adjustments, or undo the write-off in the member's ledger and enter it again."
+          : "What a fund can't bear is an expense of the year: in Adjustments, meet less from the fund, or enter what it held on the first day in “Last year's figures”."
+      }`,
+      page: "adjustments",
+    });
+  });
+  // Collected for a fund the society has, but counted as income, and the year sets nothing aside for it.
+  const setAside = new Set(
+    postings.flatMap((p) => (p.source === "journal" ? p.lines.filter((l) => l.amount < 0 && accountInfo(l.account, chart).type === "fund").map((l) => l.account) : [])),
+  );
+  income.forEach((l) => {
+    const words = fundWords(l.label);
+    const fund = words && Object.entries(chart?.funds || {}).find(([, f]) => fundWords(f.name) === words);
+    if (!fund || l.amount < 0.005 || setAside.has(`fund:${fund[0]}`)) return;
+    checks.push({
+      tone: "info",
+      title: `“${l.label}” is counted as income, not in the fund`,
+      text: `${formatSigned(l.amount)} collected as “${l.label}” counts as this year's income. Money collected for a fund belongs to the fund: choose “${fund[1].name}” beside it in Income & expense heads. If your auditor shows it as income, leave it.`,
+      page: "heads",
     });
   });
   // A head that comes to less than nothing: usually last year's outstanding
@@ -996,19 +1230,23 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
       .filter((p) => p.source === "opening-reversal")
       .reduce((sum, p) => sum + p.lines.filter((l) => l.account === account).reduce((x, l) => x + l.amount, 0), 0);
     const broughtIn = round2(expense ? -turned : turned);
+    /** What it is entered under now. */
+    const under = isFdInterest(r.info.name) ? FD_INTEREST_HEAD : r.info.name;
     const shows = `“${r.info.name}” comes to ${formatSigned(amount)} ${yearOver ? "for the year" : "so far"}.`;
     checks.push(
       broughtIn > 0.004
         ? {
             tone: yearOver ? "warning" : "info",
+            title: `${r.info.name} is less than nothing`,
             text: `${shows} Last year's ${expense ? "unpaid" : "not yet received"} ${formatSigned(broughtIn)} was brought into this year, and less than that ${
               yearOver ? "was" : "has been"
-            } ${expense ? "paid" : "received"} under this head. Enter the ${expense ? "payment" : "receipt"} under “${r.info.name}”; if it is still ${
+            } ${expense ? "paid" : "received"} ${under === r.info.name ? "under this head" : "as interest on deposits"}. Enter the ${expense ? "payment" : "receipt"} under “${under}”; if it is still ${
               expense ? "unpaid" : "not received"
             } on the last day, add it again in Adjustments.`,
           }
         : {
             tone: "warning",
+            title: `${r.info.name} is less than nothing`,
             text: `${shows} More was taken off this head (a refund, a reversed entry or an adjustment) than was entered under it. Check its ledger.`,
           },
     );
@@ -1019,13 +1257,31 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
   if (notSplit) {
     checks.push({
       tone: "warning",
+      title: "Last year's unpaid expenses: what were they for?",
       text: `${formatSigned(notSplit.left)} of last year's outstanding expenses isn't for any expense. Choose what it was for in “Last year's figures”, or enter its payment under “${OTHER_UNPAID}”; under another head the payment would count as this year's expense. Until it is paid it stays in the balance sheet.`,
+      page: "last-year",
+    });
+  }
+  // The others turn around on the first day by the head they are for. Without one nothing takes them off.
+  const forNoHead = (["accruedIncome", "prepaid", "incomeInAdvance"] as const).flatMap((account) => {
+    const typed = Object.values(input.opening || {}).reduce((sum, o) => (o.account === account && !o.head ? sum + (Number(o.amount) || 0) : sum), 0);
+    const r = balances.get(account);
+    const left = Math.min(typed, isDebitNature(accountInfo(account, chart).type) ? r?.closing || 0 : -(r?.closing || 0));
+    return left > 0.004 ? [`${formatSigned(left)} of ${accountInfo(account, chart).name.toLowerCase()}`] : [];
+  });
+  if (forNoHead.length) {
+    checks.push({
+      tone: "warning",
+      title: "Amounts of last year: what were they for?",
+      text: `${forNoHead.join(", ")} in last year's balance sheet isn't for any income or expense. Choose what it was for in “Last year's figures”: otherwise it counts again this year, and stays in the balance sheet.`,
+      page: "last-year",
     });
   }
   const named = owed.filter((u) => u !== notSplit);
   if (yearOver && named.length) {
     checks.push({
       tone: "info",
+      title: "Still unpaid from last year",
       text: `Still unpaid from last year: ${named
         .map((u) => `${u.head} ${formatSigned(u.left)}`)
         .join("; ")}. It stays in the balance sheet and goes on into next year. If it was paid, enter the payment in “Add expense”; if it needn't be paid any more, press “Not payable” in “Last year's figures”.`,
@@ -1042,6 +1298,7 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
     if (now < 0.005) return;
     checks.push({
       tone: "info",
+      title: `“${u.head}” is unpaid for two years`,
       text: `“${u.head}” is unpaid twice: ${formatSigned(u.left)} from last year and ${formatSigned(now)} for this year (Adjustments). That is right when neither bill was paid. If it is the same bill, delete the adjustment: last year's amount stays in the balance sheet by itself.`,
     });
   });
@@ -1050,6 +1307,7 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
   if (toCome.length) {
     checks.push({
       tone: "info",
+      title: "Last year's dues still to come in",
       text: `${toCome.map((r) => `${formatSigned(r.closing)} of last year's “${r.info.name}”`).join(", ")} ${toCome.length > 1 ? "are" : "is"} still to come in. If it was received this year, enter it in “Add income” under “${PREVIOUS_DUES_HEAD}”: it is then taken off here and shown with the year's income.`,
     });
   }
@@ -1057,28 +1315,57 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
   if (notInLastYear > 0.004) {
     checks.push({
       tone: "info",
+      title: "Last year's dues that its balance sheet doesn't have",
       text: `${formatSigned(notInLastYear)} received under “${PREVIOUS_DUES_HEAD}” isn't in last year's balance sheet as members' dues, so it is counted as this year's income. If it should be there, enter it in “Last year's figures”.`,
     });
   }
   const cash = balances.get("cash")?.closing || 0;
-  if (cash < -0.004) checks.push({ tone: "warning", text: `Cash in hand is negative (${formatSigned(cash)}). Some cash entries are missing or recorded as cash by mistake.` });
-  if (Math.abs(unlinked) > 0.004) {
+  if (cash < -0.004) {
     checks.push({
-      tone: "info",
-      text: `${formatSigned(Math.abs(unlinked))} of member ${unlinked < 0 ? "receipts" : "debits"} isn't linked to any member (name not matching a member). It is shown separately in the balance sheet.`,
+      tone: "warning",
+      title: "Cash in hand is less than nothing",
+      text: `Cash in hand is negative (${formatSigned(cash)}). Some cash entries are missing or recorded as cash by mistake.`,
+      page: "transactions",
+    });
+  }
+  if (Math.abs(unlinked) > 0.004) {
+    const named = notLinked.slice(0, 3).map(
+      (t) =>
+        `${t.transactionType === "expense" ? "Payment" : t.receiptNumber ? `Receipt no. ${t.receiptNumber}` : "Receipt"} of ${formatDate(t.date)}, ${formatSigned(
+          Number(t.amount) || 0,
+        )}${t.memberName && t.transactionType === "income" ? ` (${t.memberName})` : ""}`,
+    );
+    checks.push({
+      tone: "warning",
+      title: "Members' money in no member's account",
+      text: named.length
+        ? `${named.join("; ")}${notLinked.length > named.length ? `; and ${notLinked.length - named.length} more` : ""}: ${
+            notLinked.length > 1 ? "these are" : "this is"
+          } members' money, but in no member's account. Open the ${notLinked.length > 1 ? "entries" : "entry"} and choose the member. Until then the balance sheet has ${formatSigned(Math.abs(unlinked))} on a line of its own.`
+        : `${formatSigned(Math.abs(unlinked))} of member ${unlinked < 0 ? "receipts" : "debits"} isn't in any member's account. It is shown separately in the balance sheet.`,
+      page: "transactions",
     });
   }
   const tdsPayable = -(balances.get("tdsPayable")?.closing || 0);
   if (tdsPayable > 0.004) {
-    checks.push({ tone: "warning", text: `TDS of ${formatSigned(tdsPayable)} deducted from payments hasn't been paid to the government yet.` });
+    checks.push({ tone: "warning", title: "TDS to be paid to the government", text: yearOver
+        ? `TDS of ${formatSigned(tdsPayable)} was still owed to the government on the last day of the year. “Vendors & TDS” shows if it has been paid since.`
+        : `TDS of ${formatSigned(tdsPayable)} deducted from payments hasn't been paid to the government yet.`, page: "vendors" });
   }
   if (Math.abs(unbalanced) > 0.004) {
-    checks.push({ tone: "warning", text: `Adjustments don't balance by ${formatSigned(Math.abs(unbalanced))}. Fix the adjustment whose debits and credits differ.` });
+    checks.push({
+      tone: "warning",
+      title: "An adjustment doesn't balance",
+      text: `Adjustments don't balance by ${formatSigned(Math.abs(unbalanced))}. Fix the adjustment whose debits and credits differ.`,
+      page: "adjustments",
+    });
   }
   if (!Object.keys(input.opening || {}).length) {
     checks.push({
       tone: "info",
+      title: "Last year's balance sheet isn't entered",
       text: "No opening balances entered besides cash, bank and members. Enter last year's balance sheet figures (funds, deposits, investments, assets) in “Last year's figures”.",
+      page: "last-year",
     });
   }
 
@@ -1098,12 +1385,23 @@ export function buildAccounts(input: AccountsInput): AccountsResult {
     totalAssets,
     openingGeneralFund,
     openingDifference,
-    members: { dues: round2(dues), advances: round2(advances), booksNet, statementsNet: round2(statementsNet), unlinked },
+    members: { dues: round2(dues), advances: round2(advances), booksNet, statementsNet: round2(statementsNet), unlinked, notLinked },
     unpaid,
     funds,
     trial,
     checks,
   };
+}
+
+/**
+ * Money of members that no member's ledger has: it can't be brought forward
+ * with the members' dues, so it goes over on a line of its own. Left out, it
+ * would turn into surplus.
+ */
+export function notLinkedForward(previous: AccountsResult): { account: string; amount: number } | null {
+  const { unlinked } = previous.members;
+  if (Math.abs(unlinked) < 0.005) return null;
+  return { account: unlinked < 0 ? "notLinked" : "otherReceivables", amount: round2(Math.abs(unlinked)) };
 }
 
 /**
@@ -1149,6 +1447,8 @@ export function closingAsOpening(
     }
     if (Math.abs(rest) >= 0.005) items.push({ account, amount: round2(rest), head: null, note: "" });
   });
+  const notLinked = notLinkedForward(previous);
+  if (notLinked) items.push({ ...notLinked, head: null, note: "" });
   return items;
 }
 
@@ -1207,7 +1507,8 @@ export function openingBookDifferences(
       account,
       name: account === "members" ? "Members' dues less advances" : accountInfo(account, chart).name,
       opening: current.balances.get(account)?.opening || 0,
-      lastClosing: previous.balances.get(account)?.closing || 0,
+      // What no member's ledger has comes as an item of its own (closingAsOpening).
+      lastClosing: round2((previous.balances.get(account)?.closing || 0) - (account === "members" ? previous.members.unlinked : 0)),
     }))
     .filter((d) => Math.abs(d.opening - d.lastClosing) > 0.004);
 }
@@ -1224,6 +1525,9 @@ export const hasBooks = (result: AccountsResult | null | undefined): result is A
 export const closingGeneralFund = (result: AccountsResult): number =>
   result.liabilities.find((l) => l.key === "generalFund")?.amount || 0;
 
+/** The total printed on both sides of the balance sheet: a deficit stands on the assets' side there. */
+export const balanceSheetTotal = (result: AccountsResult): number => round2(result.totalAssets + Math.max(-closingGeneralFund(result), 0));
+
 function formatSigned(n: number) {
   const value = Math.round(n * 100) / 100;
   return `${value < 0 ? "−" : ""}₹${Math.abs(value).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -1232,13 +1536,16 @@ function formatSigned(n: number) {
 /** Postings that touch `account`, with the running balance (debit-positive). */
 export function accountLedger(result: AccountsResult, account: string, chart?: ChartConfig) {
   const r = result.balances.get(account);
+  const asPrinted = printsAsLocked(chart);
   let balance = r?.opening || 0;
   const rows = result.postings
     .filter((p) => p.lines.some((l) => l.account === account))
     .map((p) => {
       const amount = round2(p.lines.filter((l) => l.account === account).reduce((s, l) => s + l.amount, 0));
       balance = round2(balance + amount);
-      const others = Array.from(new Set(p.lines.filter((l) => l.account !== account).map((l) => accountInfo(l.account, chart).name)));
+      // Only the other side of the entry: the depreciation of several assets stands in each one's ledger without the rest.
+      const facing = asPrinted ? [] : p.lines.filter((l) => l.account !== account && l.amount * amount < 0);
+      const others = Array.from(new Set((facing.length ? facing : p.lines.filter((l) => l.account !== account)).map((l) => accountInfo(l.account, chart).name)));
       return { posting: p, debit: amount > 0 ? amount : 0, credit: amount < 0 ? -amount : 0, balance, others };
     });
   return { opening: r?.opening || 0, rows, closing: r?.closing || 0 };
@@ -1260,11 +1567,24 @@ export interface FixedDeposit {
   maturityDate: number;
   /** cumulative: interest added to the deposit; payout: paid out to the bank account. */
   payout: "cumulative" | "payout";
+  /** The fund it is held for; RESERVE_FUND: the Reserve Fund, whose deposits' interest is the year's income. */
   fundId?: string | null;
   status: "active" | "closed";
   closedOn?: number | null;
+  /** What was entered when it ended or was renewed, to be taken out again if that was a mistake (fdReopen.ts). */
+  closedWith?: {
+    yearId: string;
+    entries?: string[] | null;
+    journals?: string[] | null;
+    renewedAs?: string | null;
+    /** Its interest that was in the books by then: the rest was entered with its end. */
+    counted?: number | null;
+  } | null;
   note?: string;
 }
+
+/** A deposit's `fundId` when it is held for the Reserve Fund. */
+export const RESERVE_FUND = "reserve";
 
 const DAY = 86400000;
 
@@ -1291,6 +1611,9 @@ export const fixedDeposits = (records: Record<string, Omit<FixedDeposit, "id">> 
       status: f.status === "closed" ? ("closed" as const) : ("active" as const),
     }))
     .sort((a, b) => a.maturityDate - b.maturityDate);
+
+/** The deposits a year's papers go by: a locked year keeps those it was locked with. */
+export const fdsOfBooks = (chart: ChartConfig, today: FixedDeposit[]): FixedDeposit[] => (chart.audited ? fixedDeposits(chart.audited.fds) : today);
 
 /** The deposits the society held on a date. */
 export const fdsHeldOn = (fds: FixedDeposit[], date: number): FixedDeposit[] =>
@@ -1326,6 +1649,50 @@ export function depositsInBooks(fds: FixedDeposit[], date: number, inBooks: numb
   const rest = round2(inBooks - total(at(false)));
   return rest > 0 ? { items: at(false), rest } : null;
 }
+
+/**
+ * Whether what the books hold beyond the amounts put into these deposits can
+ * be interest they added to them: not less than nothing, and not more than
+ * the deposits can have earned by that day (with some room, as banks count a
+ * little differently; without a rate, at 10%).
+ */
+export function canBeInterest(held: FixedDeposit[], date: number, more: number): boolean {
+  if (more < 0) return false;
+  const earned = held.reduce(
+    (sum, f) => (f.payout === "cumulative" ? sum + fdValue({ ...f, rate: f.rate || 10 }, date) - (Number(f.principal) || 0) : sum),
+    0,
+  );
+  return more <= earned * 1.2 + 1;
+}
+
+/**
+ * What the year's growing deposits earned, one by one: the account it goes to
+ * (the year's income, or the fund a deposit is held for) and the amount. A
+ * deposit that ended or was renewed in the year had its interest entered then.
+ */
+export function depositInterest(
+  fds: FixedDeposit[],
+  year: { start: number; end: number },
+  chart?: ChartConfig,
+): Array<{ fd: FixedDeposit; account: string; amount: number }> {
+  return fds.flatMap((fd) => {
+    if (fd.status === "closed" && (fd.closedOn || 0) < year.end) return [];
+    const amount = fdInterestBetween(fd, year.start, year.end);
+    if (!(amount > 0)) return [];
+    const account = fd.fundId && chart?.funds?.[fd.fundId] ? `fund:${fd.fundId}` : headAccount(chart, "income", FD_INTEREST_HEAD, []);
+    return [{ fd, account, amount }];
+  });
+}
+
+/** The same, added up for each account. */
+export function interestBuiltUp(fds: FixedDeposit[], year: { start: number; end: number }, chart?: ChartConfig): Array<[string, number]> {
+  const to = new Map<string, number>();
+  depositInterest(fds, year, chart).forEach(({ account, amount }) => to.set(account, round2((to.get(account) || 0) + amount)));
+  return Array.from(to.entries());
+}
+
+/** The adjustment that adds it. */
+export const FD_ACCRUAL_PRESET = "fd-interest";
 
 /** Interest that built up on a cumulative deposit between two dates. */
 export function fdInterestBetween(fd: FixedDeposit, from: number, to: number): number {

@@ -1,14 +1,7 @@
 import type { ReactNode } from "react";
-import { type Book, entryDetails, isMoneyOut } from "@/lib/books";
+import { type Book, entryDetails, entryNumber, isMoneyOut } from "@/lib/books";
 import { formatDate } from "@/lib/dateFormat";
 import { formatMoney } from "@/lib/format";
-
-/*
- * The Cash & bank page turns this table into a picture for its PDF
- * (html2canvas), which cannot read Tailwind's oklch colours (it throws). So
- * it only uses the design-system classes (.table, .text-in, .text-out),
- * which are plain hex, or hex values.
- */
 
 function Dash() {
   return <span className="text-[#94a3b8]">—</span>;
@@ -23,11 +16,14 @@ export function BookTable({
   book,
   emptyText,
   title,
+  signatures,
 }: {
   book: Book;
   emptyText: string;
   /** Name of the book, repeated on every page it takes in print. */
   title?: ReactNode;
+  /** Places to sign: the last line of the table, so that they never stand alone on a page. */
+  signatures?: ReactNode;
 }) {
   const { entries, opening, closing } = book;
   return (
@@ -52,7 +48,10 @@ export function BookTable({
           )}
           <tr>
             <th>Date</th>
-            <th>Receipt no.</th>
+            <th>
+              Receipt /<br />
+              voucher no.
+            </th>
             <th>Cheque no.</th>
             <th>Details</th>
             <th className="num">Paid</th>
@@ -81,7 +80,7 @@ export function BookTable({
                   <td className="whitespace-nowrap">
                     {formatDate(trans.date)}
                   </td>
-                  <td>{trans.receiptNumber || <Dash />}</td>
+                  <td>{entryNumber(trans) || <Dash />}</td>
                   <td>{trans.chequeNumber || <Dash />}</td>
                   <td>{entryDetails(trans) || <Dash />}</td>
                   <td className="num">
@@ -130,6 +129,11 @@ export function BookTable({
               {formatMoney(closing)}
             </td>
           </tr>
+          {signatures && (
+            <tr className="closing">
+              <td colSpan={7}>{signatures}</td>
+            </tr>
+          )}
         </tbody>
       </table>
     </div>

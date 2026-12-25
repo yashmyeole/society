@@ -4,17 +4,20 @@ import { type ReactNode, useLayoutEffect } from "react";
 import { BookTable } from "@/components/BookTable";
 import { DocumentHeader } from "@/components/DocumentHeader";
 import { type LedgerLine, LedgerTable, TrialBalanceTable, isMoneyAccount, ledgerOf } from "@/components/LedgerTable";
+import { PaperView } from "@/components/PaperView";
 import { ReportTable } from "@/components/ReportTable";
-import { StatementSheet } from "@/components/StatementSheet";
+import { NotesSheet, StatementSheet } from "@/components/StatementSheet";
 import type { AccountsResult, ChartConfig } from "@/lib/accounts";
+import type { AuditorDetails } from "@/lib/auditor";
 import { bankLedger } from "@/lib/banks";
 import { type MonthBooks, monthEnd, monthStart } from "@/lib/books";
 import { formatDate } from "@/lib/dateFormat";
 import { type Statement, type StatementId, accountsToPrint } from "@/lib/finalStatements";
 import { formatMoney, monthName } from "@/lib/format";
+import type { Paper } from "@/lib/paper";
 import type { SocietyProfile } from "@/lib/society";
 import type { ExcelTable } from "@/lib/tableExcel";
-import { type ReportOptions, pageFootText } from "@/lib/yearEndReport";
+import { type ReportOptions, pageFootText, pagesToPrint } from "@/lib/yearEndReport";
 
 /**
  * Up to this many lines a ledger, book or list stays in one piece when it
@@ -82,12 +85,15 @@ export function FullReport({
   accounts,
   chart,
   statements,
+  auditor,
+  notes,
   books,
   schedules,
   dues,
   contribution,
   duesKinds,
   memberAccounts,
+  front,
   options,
 }: {
   society: SocietyProfile;
@@ -95,6 +101,10 @@ export function FullReport({
   accounts: AccountsResult;
   chart: ChartConfig;
   statements: Record<StatementId, Statement>;
+  /** Printed under them, where the auditor signs. */
+  auditor: AuditorDetails | null;
+  /** Notes to the accounts, after the balance sheet. */
+  notes: string[];
   books: MonthBooks[];
   /** Fixed assets, fixed deposits, funds. */
   schedules: ExcelTable[];
@@ -103,6 +113,8 @@ export function FullReport({
   contribution: ExcelTable | null;
   duesKinds: ExcelTable | null;
   memberAccounts: ExcelTable[];
+  /** The lists for the auditor, on top. */
+  front: Paper[];
   options: ReportOptions;
 }) {
   // "Save as PDF" suggests the page's title as the file's name.
@@ -144,7 +156,9 @@ export function FullReport({
             ? `the total of each month; the entries are in the ${info.id === "cash" ? "cash" : "bank"} book`
             : info.id === "members"
               ? "money received is credited; the year's charges are entered once, on the last day"
-              : info.group,
+              : info.id === "contra"
+                ? "what went out of one came into the other"
+                : info.group,
           ledger: monthly ? { ...ledger, lines: monthTotals(info.id) } : ledger,
         };
       })
@@ -154,13 +168,39 @@ export function FullReport({
   const foot = pageFootText([society.name, `Year-end report ${fy}`].filter(Boolean).join(" · "));
   const footRule = `@bottom-left { content: "${foot}"; font-family: sans-serif; font-size: 8pt; color: #475569; }`;
 
+  const months = parts.books ? books.filter(hasEntries) : [];
+  const used = (m: MonthBooks) => [...m.banks.map((b) => b.book), m.cash].filter((b) => b.entries.length > 0);
+  const sizes = [
+    ...front.map((paper) => ({ pieces: [paper.lines.reduce((n, line) => n + (line.kind === "table" ? line.table.rows.length : 1), 0)] })),
+    ...(parts.statements ? [statements.rp, statements.ie, statements.bs].map((s) => ({ pieces: [Math.max(s.left.rows.length, s.right.rows.length)], perPage: 66 })) : []),
+    ...(parts.statements && notes.length ? [{ pieces: [notes.length] }] : []),
+    ...(parts.trial ? [{ pieces: [accounts.trial.length] }] : []),
+    ...(parts.schedules && schedules.length ? [{ pieces: schedules.map((t) => t.rows.length + 2) }] : []),
+    ...(parts.dues && (dues.rows.length || duesKinds) ? [{ pieces: [dues, duesKinds, contribution].flatMap((t) => (t?.rows.length ? [t.rows.length + 2] : [])) }] : []),
+    ...(parts.members && memberAccounts.length ? [{ pieces: memberAccounts.map((t) => t.rows.length + 1), paged: true }] : []),
+    ...(ledgers.length ? [{ pieces: ledgers.map((l) => l.ledger.lines.length + 2), paged: true }] : []),
+    ...months.map((m) => ({ pieces: used(m).map((b) => b.entries.length + 2), paged: true })),
+  ];
+  const pages = pagesToPrint(sizes, options.newPages);
+  const fewest = pagesToPrint(sizes, false);
+
   return (
     <div className={`report space-y-6 ${options.newPages ? "report-new-pages" : ""}`}>
+      <p className="no-print text-sm text-slate-600" role="status">
+        <span className="font-semibold text-slate-900">
+          About {pages} page{pages === 1 ? "" : "s"}
+        </span>
+        {pages - fewest > 4 ? `; about ${fewest} when the ledgers and books follow each other on a page.` : "."}
+      </p>
+      {front.map((paper) => (
+        <PaperView key={paper.title} paper={paper} />
+      ))}
       {parts.statements && (
         <>
-          <StatementSheet society={society} statement={statements.rp} />
-          <StatementSheet society={society} statement={statements.ie} />
-          <StatementSheet society={society} statement={statements.bs} />
+          {[statements.rp, statements.ie, statements.bs].map((statement) => (
+            <StatementSheet key={statement.name} society={society} statement={statement} auditor={auditor} />
+          ))}
+          {notes.length > 0 && <NotesSheet society={society} notes={notes} title={`Notes to the accounts · ${fy}`} auditor={auditor} />}
         </>
       )}
 
@@ -229,8 +269,7 @@ export function FullReport({
         </Part>
       )}
 
-      {parts.books &&
-        books.filter(hasEntries).map((m) => {
+      {months.map((m) => {
           const all = [
             ...m.banks.map(({ bank, book }) => ({ id: bank.id, title: several ? `Bank book – ${bank.name}` : "Bank book", book })),
             { id: "cash", title: "Cash book", book: m.cash },

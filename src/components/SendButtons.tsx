@@ -3,7 +3,7 @@
 import { Icon, type IconName } from "@/components/Icon";
 import { SEND_LABELS, type SendVia, sendTargets } from "@/lib/send";
 
-const ICONS: Record<SendVia, IconName> = { whatsapp: "message", sms: "phone", email: "mail" };
+const ICONS: Record<SendVia, IconName> = { whatsapp: "message", sms: "phone", email: "mail", letter: "file" };
 
 /**
  * WhatsApp, SMS and e-mail buttons for one message to one member. Each opens

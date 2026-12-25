@@ -8,7 +8,8 @@ import { Icon } from "@/components/Icon";
 import { LastYearDialog } from "@/components/LastYearDialog";
 import { LastYearSheetDialog } from "@/components/LastYearSheetDialog";
 import { Modal } from "@/components/Modal";
-import { type OpeningDue, type OwnDuesItem, OpeningDuesDialog } from "@/components/OpeningDuesDialog";
+import { OpeningsQuestion } from "@/components/OpeningsQuestion";
+import { type OpeningDue, OpeningDuesDialog } from "@/components/OpeningDuesDialog";
 import { Alert, Badge, Field, PageHeader, PageLoader, Section } from "@/components/ui";
 import { useAuth } from "@/context/AuthContext";
 import { useYearAccess } from "@/context/SocietyAccess";
@@ -21,15 +22,18 @@ import {
   WRITTEN_BACK_PRESET,
   accountChoices,
   accountInfo,
+  canBeInterest,
   closingAsOpening,
   depositLabel,
   depositsInBooks,
   hasBooks,
   isDebitNature,
   isFixedAsset,
-  openingBookDifferences,
-  openingDifferences,
+  fdsOfBooks,
 } from "@/lib/accounts";
+import { loadSocietyRecords, loadYearTransactions } from "@/lib/access";
+import { accountUse, whyKept } from "@/lib/accountUse";
+import { TYPED_OPENINGS, closesWithOpenings, notLinkedEntries, notLinkedText, openingAgainstClosing, openingsTyped, openingsUnsure } from "@/lib/carryForward";
 import { duesInOneAmount } from "@/lib/membersContribution";
 import { PREVIOUS_DUES_HEAD } from "@/lib/transactionHeads";
 import { assetRegister, fixedAssets, ratesChangedSince, ratesOf } from "@/lib/assets";
@@ -39,9 +43,19 @@ import { bankAccounts, bankAccountsOf, bankBalances, bankLedger, bankOpeningPath
 import { cashBalances } from "@/lib/cash";
 import { formatDate } from "@/lib/dateFormat";
 import { READY_DUES, duesKind } from "@/lib/duesKinds";
-import { type StatementsInput, lastYearHeads, typedLastYear, yearLabelBefore } from "@/lib/finalStatements";
-import { formatMoney, formatMoneyShort } from "@/lib/format";
-import { STANDARD_FUNDS, isSurplusName, lastYearSheet, savedSurplus, sheetTotals, surplusBalance } from "@/lib/lastYearSheet";
+import { type StatementsInput, lastYearHeads, typedLastYear } from "@/lib/finalStatements";
+import { formatMoney, formatMoneyShort, yearLabelBefore } from "@/lib/format";
+import {
+  type ListedDues,
+  STANDARD_FUNDS,
+  isSurplusName,
+  lastYearSheet,
+  listedDues,
+  resultsApart,
+  savedSurplus,
+  sheetTotals,
+  surplusBalance,
+} from "@/lib/lastYearSheet";
 import {
   formatMemberLocation,
   getFinancialYearRange,
@@ -50,26 +64,18 @@ import {
   membersOnFirstDay,
   orderMembersByFlat,
 } from "@/lib/memberDues";
-import { chartFor, useAccounts, usePreviousAccounts, usePreviousStatements } from "@/lib/useAccounts";
-import { useYearData } from "@/lib/useYearData";
+import { chartFor, useAccounts, usePreviousBooks, usePreviousStatements } from "@/lib/useAccounts";
+import { duesAsOneAmount, forwardUpdates, keptOut, lessKept, oneAmountsForward, oneAmountsForwardText, typedAgain } from "@/lib/openingDues";
+import { type YearData, useYearData } from "@/lib/useYearData";
 
 const footerClass = "flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end";
 const unique = (list: string[]) => Array.from(new Set(list.filter(Boolean)));
 
 /** "Maintenance ₹900.00, Shed ₹300.00": what the members' list says the dues are for. */
-function kindsInList(list: OpeningDue[]): string {
-  const totals = new Map<string, { name: string; amount: number }>();
-  list.forEach((m) => {
-    if (!(m.opening > 0)) return;
-    (m.parts.length ? m.parts : [{ name: "", amount: m.opening }]).forEach((p) => {
-      const kind = duesKind(p.name);
-      const total = totals.get(kind) || { name: p.name || "not said for what", amount: 0 };
-      totals.set(kind, { ...total, amount: total.amount + p.amount });
-    });
-  });
-  if (!Array.from(totals.keys()).some(Boolean)) return "";
-  return Array.from(totals.values(), (t) => `${t.name} ${formatMoney(t.amount)}`).join(", ");
-}
+const kindsInList = (listed: ListedDues[]): string =>
+  listed.some((l) => l.kind) ? listed.map((l) => `${l.name || "not said for what"} ${formatMoney(l.amount)}`).join(", ") : "";
+
+const resultText = (n: number) => `a ${n < 0 ? "deficit" : "surplus"} of ${formatMoney(Math.abs(n))}`;
 
 /**
  * Everything a year takes from the one before it: that year's balance sheet
@@ -86,7 +92,7 @@ export default function LastYearPage() {
   const { user } = useAuth();
   const { canEdit, canEditSociety, ownerId } = useYearAccess();
   const accounts = useAccounts(data);
-  const previous = usePreviousAccounts(data);
+  const previous = usePreviousBooks(data);
   const previousMembers = usePreviousStatements(data);
   const chart: ChartConfig = data.chart;
   const locked = !!data.year?.lock;
@@ -228,26 +234,28 @@ export default function LastYearPage() {
     }
   };
 
-  const usedIn = (account: string) => {
-    const where: string[] = [];
-    Object.values(chart.heads || {}).forEach((v) => v === account && where.push("a head"));
-    Object.values(data.year?.openingBalances || {}).forEach((o) => o.account === account && where.push("opening balances"));
-    Object.values(data.year?.journals || {}).forEach(
-      (j) => (j.lines || []).some((l) => l.account === account) && where.push("an adjustment"),
-    );
-    if ((accounts?.balances.get(account)?.closing || 0) !== 0) where.push("this year's books");
-    return unique(where);
-  };
-
   const removeAccount = async (kind: "fund" | "custom", id: string) => {
     const account = `${kind}:${id}`;
     const name = accountInfo(account, chart).name;
-    const where = usedIn(account);
-    if (where.length) {
-      alert(`${name} is used in ${where.join(", ")}. Move those to another account first.`);
+    if (!ownerId || busy) return;
+    // The list is the society's: every year is looked at, not only this one.
+    setBusy(true);
+    let kept: string;
+    try {
+      const years = await loadSocietyRecords<YearData>("financialYears", societyId, ownerId);
+      const entries = await loadYearTransactions<(typeof data.transactions)[number]>(years.map((y) => y.id), ownerId);
+      kept = whyKept(account, accountUse(account, { chart, years, entries, fds: data.fds }), chart);
+    } catch (err) {
+      alert(saveErrorMessage(err));
+      return;
+    } finally {
+      setBusy(false);
+    }
+    if (kept) {
+      alert(kept);
       return;
     }
-    if (!window.confirm(`Remove ${name}?`)) return;
+    if (!window.confirm(`Remove ${name}? No year has any figures under it.`)) return;
     try {
       await saveChanges(
         { [`societies/${societyId}/accounts/${kind === "fund" ? "funds" : "custom"}/${id}`]: null },
@@ -280,17 +288,37 @@ export default function LastYearPage() {
     });
   }, [chart, yearChart, data.year, data.previousYear, data.transactions]);
   const openingItems = sheet.filter((l) => l.itemId);
+  /** What members owe, added as one amount: the members' list takes its place. */
+  const oneAmounts = duesAsOneAmount(data.year?.openingBalances, chart);
+  const ownDues = oneAmounts.dues.filter((d) => d.amount);
+  /** Last year's own books closed with it too: it isn't in the members' accounts there, so it stays beside them. */
+  const lastClosing = (account: string) => previous?.balances.get(account)?.closing || 0;
+  /** Last year's own books have them as one amount too: the members' list doesn't take their place. */
+  const duesStay = ownDues.some((d) => Math.abs(lastClosing(d.account)) > 0.004);
   const [openingForm, setOpeningForm] = useState<{
     id?: string;
     account: string;
     amount: string;
     head: string;
     note: string;
+    /** A second line of the same account is what is wanted. */
+    second?: boolean;
   } | null>(null);
+  /** The one item that is there already for the account chosen in “Add one item”. */
+  const alreadyThere = (() => {
+    if (!openingForm || openingForm.id || openingForm.second || !openingForm.account) return undefined;
+    const accrual = (ACCRUAL_ACCOUNTS as readonly string[]).includes(openingForm.account);
+    const same = openingItems.filter((l) => l.account === openingForm.account && (!accrual || l.head === openingForm.head));
+    return same.length === 1 ? same[0] : undefined;
+  })();
 
   const saveOpening = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!openingForm) return;
+    if (alreadyThere) {
+      setError("Choose first: change the amount that is there, or add a second line.");
+      return;
+    }
     const amount = Number(openingForm.amount);
     if (!openingForm.account || !(Math.abs(amount) > 0)) {
       setError("Choose the account and enter the amount.");
@@ -298,13 +326,16 @@ export default function LastYearPage() {
     }
     const accrual = (ACCRUAL_ACCOUNTS as readonly string[]).includes(openingForm.account);
     const id = openingForm.id || newKey(`financialYears/${yearId}/openingBalances`);
-    const record: OpeningBalanceItem = {
-      account: openingForm.account,
-      amount: Math.round(amount * 100) / 100,
-      head: accrual && openingForm.head ? openingForm.head : null,
-      note: openingForm.note.trim(),
-    };
     const before = data.year?.openingBalances?.[id] || null;
+    const record: OpeningBalanceItem = typedAgain(
+      {
+        account: openingForm.account,
+        amount: Math.round(amount * 100) / 100,
+        head: accrual && openingForm.head ? openingForm.head : null,
+        note: openingForm.note.trim(),
+      },
+      before,
+    );
     setBusy(true);
     setError("");
     try {
@@ -446,7 +477,10 @@ export default function LastYearPage() {
     const members = all.filter(([id, d]) => Math.abs((data.statements.get(id)?.openingDue || 0) - (d.openingDue || 0)) > 0.004);
     // The same amount, but what it is for isn't known here yet.
     const kinds = all.filter((entry) => !members.includes(entry) && entry[1].openingParts && !data.statements.get(entry[0])?.openingParts);
-    return { items: closingAsOpening(previous, last.journals), money, members, kinds, carried };
+    // Entered out of last year's dues in one amount for members who aren't in that list: it stays with them.
+    const kept = keptOut(data.statements, carried?.dues || {});
+    const items = lessKept(closingAsOpening(previous, last.journals), duesAsOneAmount(data.year?.openingBalances, chart), kept);
+    return { items, money, members, kinds, carried };
   }, [previous, previousMembers, data.previousYear, data.previousTransactions, data.year, data.members, data.statements, chart, yearId]);
   /** Depreciation not charged yet last year: its assets would come forward at too high a value. */
   const undepreciated = useMemo(() => {
@@ -455,18 +489,23 @@ export default function LastYearPage() {
     return assetRegister(previous, lastChart, ratesOf(lastChart, data.previousYear)).filter((a) => a.worked > 0 && a.depreciation < 0.005);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the chart comes from these
   }, [previous, data.previousYear, data.chart]);
-  /** Accounts that didn't start the year with what last year's books closed with. */
-  const differences = useMemo(
-    // Only when last year's books are kept here and it is over: until then it has no closing balances.
-    () =>
-      hasBooks(previous) && previous.yearOver && accounts
-        ? [
-            ...openingBookDifferences(previous, accounts, chart).filter((d) => d.account !== "members"),
-            ...openingDifferences(previous, data.year?.openingBalances, chart),
-          ]
-        : [],
-    [previous, accounts, data.year, chart],
+  /** Last year's closing beside this year's opening. Only when its books are kept here and it is over: until then it has no closing balances. */
+  const compared = useMemo(
+    () => (hasBooks(previous) && previous.yearOver && accounts ? openingAgainstClosing(previous, accounts, chart) : []),
+    [previous, accounts, chart],
   );
+  const differences = compared.filter((d) => Math.abs(d.difference) > 0.004);
+  const agree = compared.length > 0 && closesWithOpenings(compared);
+  /** Typed from the audited balance sheet: it outranks the books of an older year added later. */
+  const typedHere = !!data.year && !!data.previousYear && openingsTyped(data.year);
+  /** Typed or brought forward: only the treasurer knows. */
+  const unsure = !!data.year && !!data.previousYear && openingsUnsure(data.year, data.previousYear);
+  /** Receipts of last year that are in no member's ledger. */
+  const notLinked = useMemo(
+    () => (previous && previousMembers ? notLinkedEntries(previous, previousMembers.statements, data.previousTransactions) : []),
+    [previous, previousMembers, data.previousTransactions],
+  );
+  const notLinkedTotal = Math.abs(previous?.members.unlinked || 0);
 
   const bringForward = async () => {
     if (!data.previousYear || !forward) return;
@@ -476,14 +515,24 @@ export default function LastYearPage() {
     const newRates = data.year?.journals?.depreciation ? [] : ratesChangedSince(yearChart, data.year, data.previousYear);
     // With them the Income & Expenditure A/c, if it was typed: last year's books give it.
     const entered = Object.keys(data.year?.openingBalances || {}).length;
+    const replaced = differences.map((d) => `${d.name}: ${formatMoney(d.opening)} → ${formatMoney(d.closing)}`);
     const questions = [
+      ...(typedHere && !agree
+        ? [
+            `The figures here were typed from the printed balance sheet. If it is the audited one and ${label} isn't entered in full yet, press Cancel and leave them.`,
+          ]
+        : []),
       ...(previous && !previous.yearOver
         ? [`${label} isn't over yet: its balances as on today are copied. Bring them forward again after its last day.`]
         : []),
-      ...(entered && items.length
-        ? [`Replace the ${entered} balance${entered === 1 ? "" : "s"} entered here with ${label}'s ${previous?.yearOver ? "closing " : ""}balances?`]
+      ...(entered
+        ? [
+            `Replace the ${entered} balance${entered === 1 ? "" : "s"} entered here with ${label}'s ${previous?.yearOver ? "closing " : ""}balances?${
+              replaced.length ? `\n${replaced.slice(0, 12).join("\n")}${replaced.length > 12 ? `\nand ${replaced.length - 12} more` : ""}` : ""
+            }`,
+          ]
         : []),
-      ...(money.some((m) => m.now)
+      ...(money.some((m) => m.now) && !(entered && replaced.length)
         ? [`These change too:\n${money.map((m) => `${m.name}: ${formatMoney(m.now)} → ${formatMoney(m.last)}`).join("\n")}`]
         : []),
       ...(owing.length && carried
@@ -491,25 +540,35 @@ export default function LastYearPage() {
             `What ${owing.length} member${owing.length === 1 ? "" : "s"} owed or had paid ahead changes too. All members then: owed ${formatMoney(carried.arrears)}, in advance ${formatMoney(carried.advance)}.`,
           ]
         : []),
+      ...(notLinked.length
+        ? [`Not linked to a member in ${label}: ${notLinkedText(notLinked)}. It goes over on a line of its own, “${accountInfo("notLinked").name}”.`]
+        : []),
       ...(newRates.length
         ? [`The depreciation rates become last year's too:\n${newRates.map((r) => `${r.name}: ${r.now}% → ${r.last}%`).join("\n")}`]
         : []),
     ];
+    // Typed ones stand before the books' own in the last-year column, which then wouldn't fit this balance sheet.
+    const typedIncome = typedLastYear(data.year?.lastYearFigures);
+    const typedGoes = hasBooks(previous) && typedIncome.income.length + typedIncome.expenditure.length > 0;
+    if (typedGoes) questions.push(`Last year's income and expenditure were typed here too. They are taken out: the books of ${label} give them from now on, as they fit this balance sheet.`);
     if (questions.length && !window.confirm(questions.join("\n\n"))) return;
     const updates: Record<string, unknown> = Object.fromEntries(money.map((m) => [m.path, m.last]));
     newRates.forEach((r) => {
       updates[`financialYears/${yearId}/depreciationRates/${r.account}`] = r.last;
     });
-    if (items.length) {
+    // All of them, also when last year has none: half typed and half brought forward, the two sides can't agree.
+    if (items.length || entered) {
       const path = `financialYears/${yearId}/openingBalances`;
-      updates[path] = Object.fromEntries(items.map((item) => [newKey(path), item]));
+      updates[path] = items.length ? Object.fromEntries(items.map((item) => [newKey(path), item])) : null;
     }
     [...owing, ...kinds].forEach(([memberId, d]) => {
       updates[`financialYears/${yearId}/memberDues/${memberId}/openingDue`] = d.openingDue;
       updates[`financialYears/${yearId}/memberDues/${memberId}/openingInterest`] = d.openingInterest;
       updates[`financialYears/${yearId}/memberDues/${memberId}/openingParts`] = d.openingParts || null;
     });
+    if (typedGoes) updates[`financialYears/${yearId}/lastYearFigures`] = null;
     if (!Object.keys(updates).length) return;
+    updates[`financialYears/${yearId}/openingFrom`] = data.previousYear.id;
     const names = (key: "now" | "last") => Object.fromEntries(money.map((m) => [m.name, m[key]]));
     setBusy(true);
     setError("");
@@ -523,7 +582,7 @@ export default function LastYearPage() {
         summary: `Balance sheet brought forward from ${label} (${items.length + money.length} balances${
           owing.length ? `, ${owing.length} member${owing.length === 1 ? "" : "s"}` : ""
         })`,
-        before: { openingBalances: data.year?.openingBalances || null, ...names("now") },
+        before: { openingBalances: data.year?.openingBalances || null, ...(typedGoes ? { lastYearFigures: data.year?.lastYearFigures } : {}), ...names("now") },
         after: { openingBalances: items, ...names("last") },
       });
       data.reload();
@@ -552,7 +611,7 @@ export default function LastYearPage() {
     if (!data.previousYear || !previousMembers) return;
     const label = `FY ${data.previousYear.year}`;
     if (!hasAnyDemand(previousMembers.demands)) {
-      alert(`No demands are set for ${label}. Add them there first (Bills → Charges & interest), otherwise every payment would look like an advance.`);
+      alert(`No charges are set for ${label}. Add them there first (Bills → Charges & interest), otherwise every payment would look like an advance.`);
       return;
     }
     const { dues, count, arrears, advance, interest } = membersCarriedForward(
@@ -565,18 +624,20 @@ export default function LastYearPage() {
       alert("No members to update.");
       return;
     }
+    // Last year's dues are in the balance sheet as one amount: the members' own take its place, unless
+    // last year's books closed with such an amount as well.
+    const ones = oneAmountsForward(oneAmounts, lastClosing, { arrears, advance }, keptOut(data.statements, dues));
+    const onesText = oneAmountsForwardText(ones, formatMoney);
+    const changedItems = [...ones.replaced, ...ones.back].flatMap((d) => d.itemIds);
     const ok = window.confirm(
       `Start this year with what each member's account closed with in ${label}?\n\n` +
         `${count} members\nOwed: ${formatMoney(arrears)}${interest > 0 ? ` (of which interest ${formatMoney(interest)})` : ""}\n` +
-        `Paid in advance: ${formatMoney(advance)}\n\nThis replaces what is entered for these members now.`,
+        `Paid in advance: ${formatMoney(advance)}\n\nThis replaces what is entered for these members now.${
+          onesText ? ` ${onesText}` : ""
+        }`,
     );
     if (!ok) return;
-    const updates: Record<string, unknown> = {};
-    Object.entries(dues).forEach(([memberId, d]) => {
-      updates[`financialYears/${yearId}/memberDues/${memberId}/openingDue`] = d.openingDue;
-      updates[`financialYears/${yearId}/memberDues/${memberId}/openingInterest`] = d.openingInterest;
-      updates[`financialYears/${yearId}/memberDues/${memberId}/openingParts`] = d.openingParts || null;
-    });
+    const updates = forwardUpdates(yearId, dues, ones, data.year?.openingBalances);
     setBusy(true);
     setError("");
     try {
@@ -585,7 +646,10 @@ export default function LastYearPage() {
         yearId,
         action: "update",
         entity: "opening",
-        summary: `Opening balances of ${count} members brought forward from ${label}: arrears ${formatMoney(arrears)}, advance ${formatMoney(advance)}`,
+        summary: `Opening balances of ${count} members brought forward from ${label}: arrears ${formatMoney(arrears)}, advance ${formatMoney(advance)}${
+          onesText ? `. ${onesText}` : ""
+        }`,
+        before: changedItems.length ? Object.fromEntries(changedItems.map((id) => [id, data.year?.openingBalances?.[id]])) : null,
       });
       data.reload();
     } catch (err) {
@@ -604,10 +668,12 @@ export default function LastYearPage() {
     );
   }
 
+  const listed = listedDues(openingDues);
   const members = {
     dues: openingDues.reduce((s, m) => s + Math.max(m.opening, 0), 0),
     advances: openingDues.reduce((s, m) => s - Math.min(m.opening, 0), 0),
-    kinds: kindsInList(openingDues),
+    kinds: kindsInList(listed),
+    listed,
   };
   const owing = openingDues.filter((m) => m.opening > 0).length;
   const ahead = openingDues.filter((m) => m.opening < 0).length;
@@ -616,12 +682,6 @@ export default function LastYearPage() {
   const totals = sheetTotals(sheet, members, surplusTyped);
   /** Added as an item of its own when this account couldn't be typed: the form moves it. */
   const ownSurplus = surplusTyped === null ? sheet.find((l) => l.surplus && l.amount) : undefined;
-  /** What members owe, added as one amount: the members' list takes its place. */
-  const duesItems = sheet.filter((l) => l.dues && l.amount && l.itemId);
-  const ownDues: OwnDuesItem[] = Array.from(new Set(duesItems.map((l) => l.account)), (account) => {
-    const items = duesItems.filter((l) => l.account === account);
-    return { name: items[0].label, amount: items.reduce((s, l) => s + l.amount, 0), itemIds: items.map((l) => l.itemId as string) };
-  });
   /** Kinds of dues to choose from: this year's charges, then the usual ones. */
   const duesNames = [...data.demands.map((h) => h.name), ...READY_DUES].filter(
     (name, i, all) => duesKind(name) && all.findIndex((n) => duesKind(n) === duesKind(name)) === i,
@@ -637,9 +697,15 @@ export default function LastYearPage() {
   const typed = typedLastYear(data.year?.lastYearFigures);
   const lastYearTyped = typed.income.length + typed.expenditure.length;
   const typedTotal = (side: "income" | "expenditure") => formatMoney(typed[side].reduce((s, l) => s + l.amount, 0));
+  const lastResult = typed.income.reduce((s, l) => s + l.amount, 0) - typed.expenditure.reduce((s, l) => s + l.amount, 0);
   const sheetEntered = surplusTyped !== null || openingItems.length > 0 || sheet.some((l) => l.amount);
-  const lastMembers = previous?.balances.get("members")?.closing || 0;
-  const membersDiffer = lastYearInApp && previous.yearOver && Math.abs(lastMembers - (members.dues - members.advances)) > 0.004;
+  const membersDiffer = differences.find((d) => d.account === "members");
+  /** Typed figures that the older year doesn't close with (yet): they stay. */
+  const typedStays = typedHere && compared.length > 0 && !agree;
+  /** Its income and expenditure are in the “last year” column (usePreviousAccounts). */
+  const booksUsed = lastYearInApp && !typedStays;
+  /** The result of last year's income and expenditure against “Current year” of its balance sheet, both typed. */
+  const apart = resultsApart(typed, surplus);
   /** Heads an amount outstanding or paid in advance can be for. */
   const heads = lastYearHeads(statementsInput);
   const accrualHeads = {
@@ -660,8 +726,8 @@ export default function LastYearPage() {
     canEdit &&
     forward &&
     forward.items.length + forward.money.length + forward.members.length + forward.kinds.length > 0 && (
-      <button type="button" className={`btn btn-sm ${primary ? "btn-primary" : "btn-secondary"}`} disabled={busy} onClick={bringForward}>
-        <Icon name="swap" /> Bring forward from FY {data.previousYear?.year}
+      <button type="button" className={`btn btn-sm whitespace-normal text-left ${primary ? "btn-primary" : "btn-secondary"}`} disabled={busy} onClick={bringForward}>
+        <Icon name="swap" /> Bring forward the balance sheet and dues
       </button>
     );
   const openItem = (itemId: string) => {
@@ -737,7 +803,7 @@ export default function LastYearPage() {
   );
   /** The fixed deposits behind the investments, by receipt. */
   const deposits = depositsInBooks(
-    data.fds,
+    fdsOfBooks(yearChart, data.fds),
     range.start - 1,
     sheet.reduce((s, l) => (l.account === "investments" ? s + l.amount : s), 0),
   );
@@ -751,7 +817,14 @@ export default function LastYearPage() {
           l.account === "cash" || l.bankId
             ? "also the opening balance in Cash & bank"
             : l.account === "investments" && deposits
-              ? [...deposits.items.map((i) => depositLabel(i.fd)), deposits.rest ? `${formatMoney(deposits.rest)} not listed by receipt` : ""]
+              ? [
+                  ...deposits.items.map((i) => depositLabel(i.fd)),
+                  !deposits.rest
+                    ? ""
+                    : canBeInterest(deposits.items.map((i) => i.fd), range.start - 1, deposits.rest)
+                      ? `${formatMoney(deposits.rest)} of interest added`
+                      : `${formatMoney(deposits.rest)} not listed by receipt`,
+                ]
                   .filter(Boolean)
                   .join(" · ")
               : [l.note, l.head && !l.named ? `for ${accountInfo(l.head, chart).name}` : ""].filter(Boolean).join(" · "),
@@ -784,7 +857,7 @@ export default function LastYearPage() {
       <PageHeader
         title="Last year's figures"
         description={
-          lastYearInApp
+          booksUsed
             ? `What this year takes from ${lastYear}. That year is kept in the app, so its figures are brought forward and needn't be typed. The society's share capital, funds and other items are here too.`
             : `What this year takes from ${lastYear}, copied once from that year's printed accounts. The society's share capital, funds and other items are here too.`
         }
@@ -809,7 +882,7 @@ export default function LastYearPage() {
           actions={
             canEdit && (
               <>
-                {forwardButton(lastYearInApp)}
+                {!typedStays && forwardButton(lastYearInApp && !agree)}
                 <button
                   type="button"
                   className="btn btn-secondary btn-sm"
@@ -822,10 +895,10 @@ export default function LastYearPage() {
                 </button>
                 <button
                   type="button"
-                  className={`btn btn-sm ${lastYearInApp ? "btn-secondary" : "btn-primary"}`}
+                  className={`btn btn-sm ${lastYearInApp && !typedStays ? "btn-secondary" : "btn-primary"}`}
                   onClick={openSheet}
                 >
-                  <Icon name="edit" /> {sheetEntered ? "Change the figures" : `Enter the figures of ${lastYear}`}
+                  <Icon name="edit" /> {sheetEntered ? "Change the balance sheet" : `Enter the balance sheet of ${lastYear}`}
                 </button>
               </>
             )
@@ -913,41 +986,125 @@ export default function LastYearPage() {
                   </Link>
                 }
               >
-                {undepreciated.map((a) => a.name).join(", ")}: save the depreciation there first, then press “Bring forward” here,
-                so that this year starts with the right value.
+                {undepreciated.map((a) => a.name).join(", ")}:{" "}
+                {typedHere
+                  ? "save the depreciation there, so that the year closes with the right value."
+                  : "save the depreciation there first, then bring forward here, so that this year starts with the right value."}
               </Alert>
             </div>
           )}
-          {differences.length > 0 && (
+          {typedStays ? (
+            <div className="px-4 pb-4 sm:px-5">
+              <Alert tone="info" title={`FY ${data.previousYear?.year} closes with other figures`}>
+                The figures here were typed from the printed balance sheet, so they stay. If that is the audited one, finish entering
+                FY {data.previousYear?.year}: when it is complete, it should close with these figures. What is still different is
+                listed below. Bring forward only if FY {data.previousYear?.year} is complete and right, and the figures here are not.
+                <div className="mt-2">{forwardButton(false)}</div>
+              </Alert>
+            </div>
+          ) : unsure && canEdit && data.year && data.previousYear && compared.length > 0 && !agree ? (
+            <div className="px-4 pb-4 sm:px-5">
+              <OpeningsQuestion societyId={societyId} year={data.year} previousYear={data.previousYear} onSaved={data.reload}>
+                What is different is listed below.
+              </OpeningsQuestion>
+            </div>
+          ) : (
+            !agree &&
+            differences.length > 0 && (
+              <div className="px-4 pb-4 sm:px-5">
+                <Alert
+                  tone="warning"
+                  title={
+                    openingItems.length
+                      ? `FY ${data.previousYear?.year} closes with other figures`
+                      : `FY ${data.previousYear?.year}'s closing balances aren't brought forward yet`
+                  }
+                >
+                  {openingItems.length ? (
+                    <>
+                      If the figures here are from the audited accounts, leave them and finish FY {data.previousYear?.year}. If you
+                      corrected FY {data.previousYear?.year} after this year was started, bring forward again. What is different is
+                      listed below.
+                    </>
+                  ) : (
+                    <>
+                      Last year closed with {differences.length} balance{differences.length === 1 ? "" : "s"} (cash, bank,
+                      funds, deposits …) that this year doesn&apos;t start with yet. “Bring forward” copies them here.
+                    </>
+                  )}
+                  <div className="mt-2">{forwardButton(false)}</div>
+                </Alert>
+              </div>
+            )
+          )}
+          {notLinked.length > 0 && (
             <div className="px-4 pb-4 sm:px-5">
               <Alert
-                tone="warning"
-                title={
-                  openingItems.length
-                    ? `Not the same as FY ${data.previousYear?.year}'s closing balances`
-                    : `FY ${data.previousYear?.year}'s closing balances aren't brought forward yet`
-                }
-                action={forwardButton(false)}
+                tone={agree ? "info" : "warning"}
+                title={`${formatMoney(notLinkedTotal)} of FY ${data.previousYear?.year} isn't linked to a member`}
               >
-                {openingItems.length ? (
+                In no member&apos;s account: {notLinkedText(notLinked)}.{" "}
+                {data.previousYear?.lock ? (
                   <>
-                    {differences
-                      .slice(0, 4)
-                      .map((d) => `${d.name}: ${formatMoney(d.opening)} here, ${formatMoney(d.lastClosing)} at the end of last year`)
-                      .join("; ")}
-                    {differences.length > 4 ? `; and ${differences.length - 4} more` : ""}. Bring them forward again if
-                    last year&apos;s books changed after this year was started.
+                    That year is locked, so it goes over as it is, on a line of its own: “{accountInfo("notLinked").name}”.
                   </>
                 ) : (
                   <>
-                    Last year closed with {differences.length} balance{differences.length === 1 ? "" : "s"} (cash, bank,
-                    funds, deposits …) that this year doesn&apos;t start with yet. “Bring forward” copies them here.
+                    Open {notLinked.length === 1 ? "that entry" : "those entries"} there, choose the member and save; then bring
+                    forward here. If you don&apos;t know whose money it is, bring forward all the same: it goes over on a line of
+                    its own, “{accountInfo("notLinked").name}”.
                   </>
                 )}
+                <div className="mt-2">
+                  <Link href={`/society/${societyId}/year/${data.previousYear?.id}/transactions`} className="btn btn-secondary btn-sm">
+                    Open its entries
+                  </Link>
+                </div>
               </Alert>
             </div>
           )}
         </Section>
+
+        {/* The auditor's first check of a year: it starts with what the one before it closed with */}
+        {compared.length > 0 && (sheetEntered || members.dues + members.advances > 0) && (
+          <Section
+            title="Last year's closing and this year's opening"
+            description={`What FY ${data.previousYear?.year} closed with in its own books, beside what this year starts with. The two should be the same.`}
+            flush
+          >
+            {agree && (
+              <div className="p-4 sm:px-5">
+                <Alert tone="success" title="All agree">
+                  This year starts with what FY {data.previousYear?.year} closed with.
+                </Alert>
+              </div>
+            )}
+            <div className="overflow-x-auto">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>Item</th>
+                    <th className="num">Closing, {lastDay}</th>
+                    <th className="num">Opening, {firstDay}</th>
+                    <th className="num">Difference</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {compared.map((d) => (
+                    <tr key={d.account}>
+                      <td className="min-w-[9.5rem]">{d.name}</td>
+                      <td className="num">{formatMoney(d.closing)}</td>
+                      <td className="num">{formatMoney(d.opening)}</td>
+                      <td className={`num ${Math.abs(d.difference) > 0.004 ? "font-semibold text-red-700" : ""}`}>
+                        {Math.abs(d.difference) > 0.004 ? formatMoney(d.difference) : "—"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </Section>
+        )}
 
         {/* What became of the unpaid bills and provisions in it */}
         {unpaid.length > 0 && (
@@ -1016,11 +1173,15 @@ export default function LastYearPage() {
             canEdit && (
               <button
                 type="button"
-                className={`btn btn-sm ${lastYearInApp && !lastYearTyped ? "btn-secondary" : "btn-primary"}`}
+                className={`btn btn-sm ${booksUsed && !lastYearTyped ? "btn-secondary" : "btn-primary"}`}
                 onClick={() => setTyping("income")}
               >
                 <Icon name="edit" />{" "}
-                {lastYearTyped ? "Change the figures" : lastYearInApp ? "Type the figures instead" : `Enter the figures of ${lastYear}`}
+                {lastYearTyped
+                  ? "Change the income & expenditure"
+                  : booksUsed
+                    ? "Type the income & expenditure instead"
+                    : `Enter the income & expenditure of ${lastYear}`}
               </button>
             )
           }
@@ -1028,14 +1189,30 @@ export default function LastYearPage() {
           <p className="text-sm text-slate-600">
             {lastYearTyped
               ? `Typed in from the printed account of ${lastYear}: income ${typedTotal("income")}, expenditure ${typedTotal("expenditure")}.${
-                  lastYearInApp
-                    ? ` These are used, not the books of FY ${data.previousYear?.year} kept in the app; remove them (in “Change the figures”) to use the books.`
+                  booksUsed
+                    ? ` These are used, not the books of FY ${data.previousYear?.year} kept in the app; remove them (in “Change the income & expenditure”) to use the books.`
                     : ""
                 }`
-              : lastYearInApp
+              : typedStays && lastYearInApp
+                ? `FY ${data.previousYear?.year} is in the app, but it doesn't close with this year's opening balances yet, so its figures aren't used. The column stays empty until it does, or until you copy the figures here from the printed Income & Expenditure account.`
+                : lastYearInApp
                 ? `Taken from the books of FY ${data.previousYear?.year}, which is kept in the app: nothing to type. Only if that year isn't entered here in full, type the figures of its printed account instead.`
                 : `${lastYear} isn't kept in the app, so its figures aren't known. Copy them once from its printed Income & Expenditure account, depreciation included; every head it had can be entered.`}
           </p>
+          {apart !== null && (
+            <div className="mt-4">
+              {apart ? (
+                <Alert tone="warning" title={`${formatMoney(apart)} apart: one figure is typed wrongly`}>
+                  Here {lastYear} ends with {resultText(lastResult)}. In its balance sheet above, “Current year” is{" "}
+                  {resultText(surplus.year || 0)}. The two should be the same; compare both with the printed accounts.
+                </Alert>
+              ) : (
+                <Alert tone="success">
+                  The result, {resultText(lastResult)}, is the same as “Current year” in the balance sheet above.
+                </Alert>
+              )}
+            </div>
+          )}
         </Section>
 
         {/* What each member owed */}
@@ -1047,13 +1224,18 @@ export default function LastYearPage() {
             openingDues.length > 0 && (
               <>
                 {lastYearInApp && (
-                  <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={bringMembersForward}>
-                    <Icon name="swap" /> Bring forward from FY {data.previousYear?.year}
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${typedStays || agree ? "btn-secondary" : "btn-primary"}`}
+                    disabled={busy}
+                    onClick={bringMembersForward}
+                  >
+                    <Icon name="swap" /> Bring forward members&apos; dues only
                   </button>
                 )}
                 <button
                   type="button"
-                  className={`btn btn-sm ${lastYearInApp ? "btn-secondary" : "btn-primary"}`}
+                  className={`btn btn-sm ${lastYearInApp && !typedStays ? "btn-secondary" : "btn-primary"}`}
                   onClick={() => setTypingDues(true)}
                 >
                   <Icon name="edit" /> {owing + ahead ? "Change the list" : "Enter the list"}
@@ -1097,11 +1279,16 @@ export default function LastYearPage() {
                           Enter money received
                         </Link>
                       )}
-                      {openingDues.length > 0 && (
-                        <button type="button" className="btn btn-secondary btn-sm" onClick={() => setTypingDues(true)}>
-                          Enter the list
-                        </button>
-                      )}
+                      {openingDues.length > 0 &&
+                        (duesStay ? (
+                          <Link href={`${base}/ledger`} className="btn btn-secondary btn-sm">
+                            Each member&apos;s account
+                          </Link>
+                        ) : (
+                          <button type="button" className="btn btn-secondary btn-sm" onClick={() => setTypingDues(true)}>
+                            Enter the list
+                          </button>
+                        ))}
                     </span>
                   )
                 }
@@ -1113,15 +1300,17 @@ export default function LastYearPage() {
                 year&apos;s income and taken off these dues.{" "}
                 {ownDuesNow && ownDuesNow.received > 0.004
                   ? ""
-                  : "If you know which members owed it, enter the list instead, so that each member's own account starts with it; the one amount is then taken out."}
+                  : duesStay
+                    ? "If you know which members owed it, enter it in each member's account: there it comes out of this one amount."
+                    : "If you know which members owed it, enter the list instead, so that each member's own account starts with it; the one amount is then taken out."}
               </Alert>
             </div>
           )}
           {membersDiffer && (
             <div className="mt-4">
-              <Alert tone="warning" title={`Not the same as FY ${data.previousYear?.year}'s closing balances`}>
-                Dues less advances come to {formatMoney(members.dues - members.advances)} here and{" "}
-                {formatMoney(lastMembers)} at the end of last year.
+              <Alert tone={typedStays ? "info" : "warning"} title={`FY ${data.previousYear?.year} closes with other dues`}>
+                Dues less advances come to {formatMoney(membersDiffer.opening)} here and {formatMoney(membersDiffer.closing)} at the
+                end of last year.
               </Alert>
             </div>
           )}
@@ -1429,6 +1618,7 @@ export default function LastYearPage() {
           fds={data.fds}
           lastDay={range.start - 1}
           duesNames={duesNames}
+          onlyTyped={!data.previousYear || data.year?.openingFrom === TYPED_OPENINGS}
           canAddReceipts={canEditSociety}
           onMembers={editDues}
           onAddBank={canEditSociety && ownerId ? () => setAddingBank(true) : undefined}
@@ -1459,7 +1649,7 @@ export default function LastYearPage() {
           label={lastYear}
           heads={heads}
           figures={data.year?.lastYearFigures}
-          booksLabel={lastYearInApp ? `FY ${data.previousYear?.year}` : undefined}
+          booksLabel={booksUsed ? `FY ${data.previousYear?.year}` : undefined}
           onClose={() => setTyping(null)}
           onSaved={saved}
         />
@@ -1471,7 +1661,8 @@ export default function LastYearPage() {
           label={lastYear}
           date={lastDay}
           members={openingDues}
-          replaces={ownDues}
+          oneAmounts={oneAmounts}
+          stays={[...oneAmounts.dues, ...oneAmounts.advances].filter((d) => Math.abs(lastClosing(d.account)) > 0.004)}
           duesNames={duesNames}
           onClose={() => setTypingDues(false)}
           onSaved={() => {
@@ -1495,7 +1686,10 @@ export default function LastYearPage() {
                 id="ob-account"
                 className="input"
                 value={openingForm.account}
-                onChange={(e) => setOpeningForm({ ...openingForm, account: e.target.value })}
+                onChange={(e) => {
+                  setError("");
+                  setOpeningForm({ ...openingForm, account: e.target.value, head: "", second: false });
+                }}
               >
                 <option value="">Choose…</option>
                 <optgroup label="Liabilities and funds">
@@ -1518,6 +1712,26 @@ export default function LastYearPage() {
                 </optgroup>
               </select>
             </Field>
+            {alreadyThere && (
+              <Alert tone="warning" title={`${alreadyThere.label} is already there: ${formatMoney(alreadyThere.amount)}`}>
+                <p>Change that amount, or add a second line?</p>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  <button type="button" className="btn btn-primary btn-sm" onClick={() => openItem(alreadyThere.itemId as string)}>
+                    Change that amount
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => {
+                      setError("");
+                      setOpeningForm({ ...openingForm, second: true });
+                    }}
+                  >
+                    Add a second line
+                  </button>
+                </div>
+              </Alert>
+            )}
             <Field label="Amount (₹)" htmlFor="ob-amount" required>
               <input
                 id="ob-amount"
@@ -1531,9 +1745,9 @@ export default function LastYearPage() {
             </Field>
             {(ACCRUAL_ACCOUNTS as readonly string[]).includes(openingForm.account) && (
               <Field
-                label="Which head is it for?"
+                label="What is it for?"
                 htmlFor="ob-head"
-                hint="Optional. When this year's payment or receipt of it is entered, it then doesn't count again in this year's income or expenditure."
+                hint="Which income or expense was it? Needed, so that it isn't counted again this year."
               >
                 <select
                   id="ob-head"
@@ -1541,7 +1755,7 @@ export default function LastYearPage() {
                   value={openingForm.head}
                   onChange={(e) => setOpeningForm({ ...openingForm, head: e.target.value })}
                 >
-                  <option value="">Not for one head</option>
+                  <option value="">Choose…</option>
                   {(openingForm.account === "payables" || openingForm.account === "prepaid"
                     ? accrualHeads.expenditure.map((h) => `exp:${h}`)
                     : accrualHeads.income.map((h) => `inc:${h}`)

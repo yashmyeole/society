@@ -6,6 +6,7 @@ import ExcelJS from "exceljs";
 import { buildAccounts, closingAsOpening } from "../../src/lib/accounts.ts";
 import { BAD_DEBTS_FUND } from "../../src/lib/badDebts.ts";
 import { buildFinalStatements } from "../../src/lib/finalStatements.ts";
+import { formatMoney } from "../../src/lib/format.ts";
 import { addDuesSummarySheet, addFlatSummarySheet, addMemberStatementSheet } from "../../src/lib/ledgerExcel.ts";
 import { duesSummaryTable, flatSummaryTable, memberStatementTable } from "../../src/lib/ledgerWord.ts";
 import { buildFlatStatements, buildYearStatements, membersCarriedForward } from "../../src/lib/memberDues.ts";
@@ -13,7 +14,7 @@ import { dueOn } from "../../src/lib/memberPortal.ts";
 import { buildPublicStatement } from "../../src/lib/publicStatement.ts";
 import { ageDues, buildBill, buildDemandRegister, buildDuesControl, duesByHead } from "../../src/lib/reports.ts";
 import { buildTallyBooks } from "../../src/lib/tally.ts";
-import { WRITE_OFF_EXPENSE, badDebtReserve, balanceOn, generalReserve, mostToWriteOff, writeOffLines, writeOffProblem } from "../../src/lib/writeOffs.ts";
+import { INTEREST_GIVEN_UP, WRITE_OFF_EXPENSE, badDebtReserve, balanceOn, generalReserve, mostToWriteOff, writeOffLines, writeOffProblem, writtenOffTooMuch } from "../../src/lib/writeOffs.ts";
 import { membersContributionTable, membersDuesTable } from "../../src/lib/yearEndReport.ts";
 
 const at = (d, m, y) => new Date(y, m - 1, d).getTime();
@@ -142,6 +143,18 @@ describe("how much can be written off", () => {
     const most = mostToWriteOff(statementsOf(input).get("a"), on);
     assert.ok(most > 3600 && most < 5300, String(most));
     assert.ok(statementsOf({ ...input, memberDues: dues(5000, { w: outOf(on, most) }) }).get("a").closingDue >= 0);
+  });
+
+  it("too much is noticed when the interest that was in it is lowered or turned off", () => {
+    const on = at(20, 8, 2020);
+    const all = mostToWriteOff(statementsOf({ memberDues: dues(5000), interest: INTEREST }).get("a"), on);
+    const memberDues = dues(5000, { w: outOf(on, all) });
+    const found = (interest) => writtenOffTooMuch(statementsOf({ memberDues, interest }).values());
+    assert.deepEqual(found(INTEREST), []);
+    assert.deepEqual(found(null), [`Member A: ${formatMoney(all)} was written off, only ${formatMoney(5000)} is owed by then`]);
+    assert.equal(found({ ...INTEREST, rate: 6 }).length, 1);
+    const off = { w: { ...outOf(on, 200, INTEREST_GIVEN_UP), interestOnly: true } };
+    assert.deepEqual(writtenOffTooMuch(statementsOf({ memberDues: dues(5000, off) }).values()), [], "interest let off is another question");
   });
 
   it("a seller who left still owing; with the flat's dues taken over, only the buyer's", () => {

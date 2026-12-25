@@ -224,7 +224,7 @@ export function BankAccountDialog({
         <Field
           label="Opening balance of the year (₹)"
           htmlFor="bank-opening"
-          hint="The balance on the first day of this financial year. Leave it empty if the account was opened later."
+          hint="Copy it from last year's balance sheet (31 March), not from the passbook. Cheques the bank had not passed by then are entered under Bank check. Leave it empty if the account was opened later."
         >
           <input
             id="bank-opening"

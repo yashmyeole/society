@@ -19,12 +19,16 @@ export interface ExcelTable {
   title: string[];
   columns: ExcelColumn[];
   rows: ExcelCell[][];
+  /** Which rows only head the ones after them: bold, and never the last on a page. */
+  headings?: number[];
   /** Bold row(s) at the end, e.g. totals. */
   footer?: ExcelCell[][];
   /** Notes below the table. */
   notes?: string[];
   /** Print sideways (otherwise only tables with more than 6 columns are). */
   landscape?: boolean;
+  /** Places to sign side by side under the notes, each with the lines above and below the signature. */
+  signatures?: Array<{ above: string[]; name: string; below: string[] }>;
 }
 
 const border = {
@@ -75,7 +79,7 @@ export async function downloadTables(tables: ExcelTable[], filename: string) {
     });
 
     const addRow = (values: ExcelCell[], bold = false) => {
-      const row = sheet.addRow(values.map((v) => (v === null ? "" : v)));
+      const row = sheet.addRow(values.map((v) => (v === null ? "" : typeof v === "number" && Math.abs(v) < 0.005 ? 0 : v)));
       t.columns.forEach((c, i) => {
         const cell = row.getCell(i + 1);
         cell.border = border;
@@ -88,7 +92,7 @@ export async function downloadTables(tables: ExcelTable[], filename: string) {
         }
       });
     };
-    t.rows.forEach((r) => addRow(r));
+    t.rows.forEach((r, i) => addRow(r, t.headings?.includes(i)));
     t.footer?.forEach((r) => addRow(r, true));
 
     if (t.notes?.length) {
@@ -100,8 +104,52 @@ export async function downloadTables(tables: ExcelTable[], filename: string) {
         row.getCell(1).alignment = { wrapText: true };
       });
     }
+    addSignatures(sheet, t);
   });
   await downloadWorkbook(workbook, filename);
+}
+
+/** The places to sign share the table's columns, about evenly by their widths. */
+export function signatureColumns(widths: number[], places: number): Array<[number, number]> {
+  const total = widths.reduce((s, w) => s + w, 0);
+  const out: Array<[number, number]> = [];
+  let from = 0;
+  let done = 0;
+  for (let i = 0; i < places; i++) {
+    let to = from;
+    done += widths[to] ?? 0;
+    // On to the next column while that comes nearer to an even share, leaving one for each place to come.
+    while (to + 1 < widths.length - (places - 1 - i) && done + widths[to + 1] / 2 <= (total * (i + 1)) / places) done += widths[++to];
+    if (i === places - 1) to = widths.length - 1;
+    out.push([from + 1, to + 1]);
+    from = to + 1;
+  }
+  return out;
+}
+
+function addSignatures(sheet: ExcelJS.Worksheet, t: ExcelTable) {
+  const places = t.signatures || [];
+  if (!places.length || places.length > t.columns.length) return;
+  const spans = signatureColumns(t.columns.map((c) => c.width ?? (c.money ? 15 : 20)), places.length);
+  const line = (texts: string[], look: { bold?: boolean; top?: boolean } = {}) => {
+    const row = sheet.addRow([]);
+    spans.forEach(([from, to], i) => {
+      if (to > from) sheet.mergeCells(row.number, from, row.number, to);
+      const cell = row.getCell(from);
+      cell.value = texts[i] || "";
+      cell.font = { size: 10, bold: look.bold };
+      cell.alignment = { horizontal: "center", vertical: "top", wrapText: true };
+    });
+    return row;
+  };
+  sheet.addRow([]);
+  const above = Math.max(...places.map((p) => p.above.length));
+  // The last lines above a signature stand right over it.
+  for (let i = 0; i < above; i++) line(places.map((p) => p.above[i - (above - p.above.length)] || ""));
+  sheet.addRow([]).height = 42;
+  line(places.map((p) => p.name), { bold: true });
+  const below = Math.max(...places.map((p) => p.below.length));
+  for (let i = 0; i < below; i++) line(places.map((p) => p.below[i] || ""));
 }
 
 /** "Sample Society - Defaulters - 2025-2026.xlsx" style names, safe for files. */

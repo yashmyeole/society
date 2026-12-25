@@ -3,7 +3,8 @@
  * expense account, as approved by the general body, compared with the
  * final accounts' figures.
  */
-import { type AccountsResult, type ChartConfig, accountInfo } from "@/lib/accounts";
+import { type AccountsResult, type ChartConfig, accountInfo, hasBooks } from "@/lib/accounts";
+import { type LastYearFigures, typedLastYear } from "@/lib/finalStatements";
 
 export interface YearBudget {
   /** budgetKey(account) → amount for the year. */
@@ -27,12 +28,31 @@ export interface BudgetRow {
   actual: number;
 }
 
+/** Last year's account: lines by head. */
+export interface LastYearLines {
+  income: Array<{ key: string; amount: number; account?: string }>;
+  expenditure: Array<{ key: string; amount: number; account?: string }>;
+}
+
+/** Last year's figures as the final accounts print them: those typed from its account, else its books. */
+export function lastYearLines(typed: LastYearFigures | null | undefined, previous: AccountsResult | null | undefined): LastYearLines | null {
+  const figures = typedLastYear(typed);
+  if (figures.income.length || figures.expenditure.length) return figures;
+  return hasBooks(previous) ? previous : null;
+}
+
+/** Money spent under a head the budget says nothing about (only once there is a budget). */
+export const outsideBudget = (row: BudgetRow, hasBudget: boolean): boolean =>
+  hasBudget && row.type === "expense" && row.budget === null && row.actual > 0.5;
+
+const sameName = (a: string, b: string) => a.trim().replace(/\s+/g, " ").toLowerCase() === b.trim().replace(/\s+/g, " ").toLowerCase();
+
 const r2 = (n: number) => Math.round(n * 100) / 100;
 
 export function budgetRows(input: {
   budget?: YearBudget | null;
   actual: AccountsResult | null;
-  previous?: AccountsResult | null;
+  previous?: LastYearLines | null;
   /** Accounts added in the editor (no figures yet). */
   extra?: string[];
   chart?: ChartConfig;
@@ -56,12 +76,12 @@ export function budgetRows(input: {
     const r = l.account && row(l.account);
     if (r) r.actual = r2(r.actual + l.amount);
   });
-  input.previous?.income.forEach((l) => {
-    const r = l.account && row(l.account);
-    if (r) r.lastYear = r2(r.lastYear + l.amount);
-  });
-  input.previous?.expenditure.forEach((l) => {
-    const r = l.account && row(l.account);
+  [...(input.previous?.income || []), ...(input.previous?.expenditure || [])].forEach((l) => {
+    const account = l.account || (/^(inc|exp):/.test(l.key) ? l.key : "");
+    if (!account) return;
+    // Typed in other capitals than this year's: the same head.
+    const same = Array.from(rows.values()).find((r) => sameName(r.account, account));
+    const r = same || row(account);
     if (r) r.lastYear = r2(r.lastYear + l.amount);
   });
   Object.entries(input.budget?.lines || {}).forEach(([key, amount]) => {

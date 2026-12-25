@@ -2,9 +2,9 @@
 // what it starts with (src/lib/carryForward.ts). Every name and amount is made up.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { closingGeneralFund, headKey, openingBookDifferences, openingDifferences } from "../../src/lib/accounts.ts";
+import { accountInfo, closingAsOpening, closingGeneralFund, headKey, openingBookDifferences, openingDifferences } from "../../src/lib/accounts.ts";
 import { assetRegister, ratesOf } from "../../src/lib/assets.ts";
-import { carriedFromRecords, openingFields } from "../../src/lib/carryForward.ts";
+import { TYPED_OPENINGS, carriedFromRecords, closesWithOpenings, notLinkedEntries, notLinkedText, openingAgainstClosing, openingFields, openingsApart, openingsTyped, openingsUnsure } from "../../src/lib/carryForward.ts";
 import { FIRST_FINANCIAL_YEAR, financialYearChoices, nextFinancialYearLabel } from "../../src/lib/format.ts";
 import { accountsOfYear, statementsOfYear } from "../../src/lib/yearBooks.ts";
 
@@ -139,5 +139,123 @@ describe("what a new year starts with", () => {
     const empty = carriedFromRecords({ chart: {}, year: { id: "e", year: "2023-2024" }, members: [], transactions: [], legacyOpening: {} }, "2024-2025", NOW);
     assert.deepEqual(openingFields(empty, () => "k"), {});
     assert.equal(carriedFromRecords({ ...records, year: { ...year, year: "Old books" } }, "2024-2025", NOW), null);
+  });
+
+  describe("a receipt linked to no member", () => {
+    const entries = [...transactions, pay("7", undefined, "12/03/2024", 700, { memberName: "Old Owner" })];
+    const books = booksOf(year, entries);
+    const start = openingFields(carriedFromRecords({ ...records, transactions: entries }, "2024-2025", NOW), () => `n${++n}`);
+    const after = { id: "two", year: "2024-2025", ...start };
+
+    it("goes over on a line of its own, not as surplus", () => {
+      assert.equal(books.members.unlinked, -700);
+      assert.deepEqual(Object.values(start.openingBalances).filter((o) => o.account === "notLinked"), [
+        { account: "notLinked", amount: 700, head: null, note: "" },
+      ]);
+      const now = booksOf(after, []);
+      assert.equal(now.openingGeneralFund, closingGeneralFund(books));
+      assert.deepEqual([...openingDifferences(books, start.openingBalances, chart), ...openingBookDifferences(books, now, chart)], []);
+      assert.ok(now.liabilities.some((l) => l.label === "Receipts not linked to a member" && l.amount === 700));
+    });
+    it("stays on that line in the years after", () => {
+      const now = booksOf({ ...after, demands: year.demands }, []);
+      const third = closingAsOpening(now).filter((o) => o.account === "notLinked");
+      assert.deepEqual(third.map((o) => o.amount), [700]);
+    });
+    it("is named, with its number, date, name and amount", () => {
+      const found = notLinkedEntries(books, statementsOfYear(year, members, entries).statements, entries);
+      assert.deepEqual(found.map((e) => [e.id, e.amount]), [["7", 700]]);
+      assert.equal(notLinkedText(found), "receipt no. 7 of 12/03/2024, Old Owner, ₹700.00");
+      assert.deepEqual(notLinkedEntries(last, statementsOfYear(year, members, transactions).statements, transactions), []);
+    });
+    it("money taken back from nobody in particular goes with the other receivables", () => {
+      const back = booksOf(year, [...transactions, pay("8", undefined, "13/03/2024", 300, { type: "debit", memberName: "Old Owner" })]);
+      assert.deepEqual(closingAsOpening(back).filter((o) => o.account === "otherReceivables").map((o) => o.amount), [300]);
+    });
+  });
+
+  describe("last year's closing beside this year's opening", () => {
+    it("agrees line by line when it was brought forward", () => {
+      const rows = openingAgainstClosing(last, booksOf(next, []), chart);
+      assert.ok(rows.every((r) => r.difference === 0), JSON.stringify(rows));
+      assert.deepEqual(rows.map((r) => r.name), [
+        "Share capital", "Sinking fund", "Outstanding expenses and creditors", "Pump set", "Land & building", "Members' dues less advances",
+        "Main account", "Second Bank", "Cash in hand", "Income & Expenditure A/c",
+      ].map((name) => (name === "Main account" ? accountInfo("bank", chart).name : name)));
+      assert.ok(closesWithOpenings(rows));
+    });
+    it("shows what differs, the Income & Expenditure A/c with it", () => {
+      const rows = openingAgainstClosing(last, booksOf({ ...next, cashOpeningBalance: 1300 }, []), chart).filter((r) => r.difference);
+      assert.deepEqual(rows.map((r) => [r.account, r.closing, r.opening, r.difference]), [
+        ["cash", 1500, 1300, -200],
+        ["generalFund", closingGeneralFund(last), closingGeneralFund(last) - 200, -200],
+      ]);
+      assert.ok(!closesWithOpenings(rows));
+    });
+    it("counts members' dues once, whether listed or as one amount", () => {
+      const own = { ...chart, custom: { ...chart.custom, md: { name: "Member dues", side: "asset", createdAt: 3 } } };
+      const lump = { ...next, memberDues: undefined, openingBalances: { ...next.openingBalances, md: { account: "custom:md", amount: 190 } } };
+      const now = accountsOfYear(lump, [], statementsOfYear(lump, members, []), own, NOW);
+      assert.ok(closesWithOpenings(openingAgainstClosing(last, now, own)));
+    });
+    it("counts what members paid ahead once too: some of the one amount entered for a member is no difference", () => {
+      const own = { ...chart, custom: { ...chart.custom, ad: { name: "Advances from members", side: "liability", createdAt: 3 } } };
+      const [id] = Object.keys(next.memberDues);
+      const start = (advance, due) =>
+        accountsOfYear(
+          { ...next, openingBalances: { ...next.openingBalances, ad: { account: "custom:ad", amount: advance } }, memberDues: { [id]: { openingDue: due } } },
+          [],
+          statementsOfYear({ ...next, memberDues: { [id]: { openingDue: due } } }, members, []),
+          own,
+          NOW,
+        );
+      const differ = (a, b) => openingAgainstClosing({ ...a, balances: new Map(Array.from(a.balances, ([k, r]) => [k, { ...r, closing: r.opening }])) }, b, own).filter((r) => Math.abs(r.difference) > 0.004 && r.account !== "generalFund").map((r) => [r.account, r.difference]);
+      assert.deepEqual(differ(start(3000, 0), start(1000, -2000)), []);
+      assert.deepEqual(differ(start(3000, 0), start(3000, -2000)), [["members", -2000]]);
+    });
+    it("isn't said to differ in Final accounts when a part of the one amount is in a member's own account", () => {
+      const own = { ...chart, custom: { ...chart.custom, md: { name: "Member dues", side: "asset", createdAt: 3 } } };
+      const [id, { openingDue }] = Object.entries(next.memberDues)[0];
+      const start = (amount, more) => {
+        const lump = { ...next, openingBalances: { ...next.openingBalances, md: { account: "custom:md", amount } }, memberDues: { ...next.memberDues, [id]: { openingDue: openingDue + more } } };
+        return { opening: lump.openingBalances, books: accountsOfYear(lump, [], statementsOfYear(lump, members, []), own, NOW) };
+      };
+      const lastBooks = start(7000, 0).books;
+      const owed = lastBooks.balances.get("members").closing;
+      const differ = (amount, more) => {
+        const now = start(amount, more);
+        const { items, books } = openingsApart(lastBooks, now.books, now.opening, own);
+        return [...items, ...books].map((d) => [d.account, d.opening, d.lastClosing]);
+      };
+      assert.deepEqual([differ(7000, 0), differ(6000, 1000)], [[], []]);
+      assert.deepEqual(differ(7000, 1000), [["members", owed + 1000, owed]], "counted twice");
+      assert.deepEqual(differ(5000, 0), [["custom:md", 5000, 7000]], "some of it is gone");
+      assert.deepEqual(differ(6000, 900).map(([account]) => account), ["custom:md", "members"], "not all of it is there");
+    });
+    it("lets paise go: printed balance sheets are often in whole rupees", () => {
+      const rows = openingAgainstClosing(last, booksOf({ ...next, cashOpeningBalance: 1500.4 }, []), chart);
+      assert.ok(closesWithOpenings(rows));
+    });
+  });
+});
+
+describe("whether the opening figures were typed", () => {
+  const older = { id: "one", year: "2023-2024", createdAt: 5 };
+  const items = { a: { account: "shareCapital", amount: 750 } };
+  const said = (year) => [openingsTyped(year), openingsUnsure(year, older)];
+  it("can't be known when the older year was added after them, until the treasurer says it", () => {
+    assert.deepEqual(said({ createdAt: 1, openingBalances: items }), [false, true]);
+    assert.deepEqual(said({ createdAt: 1, cashOpeningBalance: 10 }), [false, true]);
+    assert.deepEqual(said({ createdAt: 1, memberDues: { a: { openingDue: 5 } } }), [false, true]);
+    assert.deepEqual(said({ createdAt: 1, openingBalances: items, openingFrom: TYPED_OPENINGS }), [true, false]);
+    assert.deepEqual(said({ createdAt: 1, openingBalances: items, openingFrom: "one" }), [false, false]);
+  });
+  it("they weren't, when nothing is there or the year was added after the older one", () => {
+    assert.deepEqual(said({ createdAt: 1 }), [false, false]);
+    assert.deepEqual(said({ createdAt: 9, openingBalances: items }), [false, false], "a year added after it was filled in from it");
+  });
+  it("the Income & Expenditure A/c is only ever typed", () => {
+    const typed = { ...items, surplusLast: { account: "generalFund", amount: 100 } };
+    assert.deepEqual(said({ createdAt: 9, openingBalances: typed, openingFrom: "one" }), [true, false]);
   });
 });

@@ -131,12 +131,12 @@ export const rowAmount = (row: Pick<EntryRow, "amount">) => {
 /**
  * What is wrong with each entry, by key (fine entries aren't listed): an
  * amount, a receipt number or (paid by cheque) a cheque number missing, a
- * receipt number used already this year (`isUsed`) or twice here.
+ * receipt number used already (`usedIn`: "this year"; "" when it is free) or twice here.
  * Expenses: `numberLabel` "Voucher no.", and `needNumber` false (optional).
  */
 export function rowProblems(
   rows: EntryRow[],
-  isUsed: (receiptNumber: string) => boolean,
+  usedIn: (receiptNumber: string) => string,
   options: { needCheque?: boolean; needNumber?: boolean; numberLabel?: string } = {},
 ): Record<string, string> {
   const label = options.numberLabel || "Receipt no.";
@@ -153,7 +153,7 @@ export function rowProblems(
     if (!(amount > 0)) problems[r.key] = "Enter the amount.";
     else if (!key && options.needNumber !== false) problems[r.key] = `Enter the ${label.toLowerCase()}`;
     else if (key && (seen.get(key) || 0) > 1) problems[r.key] = `${label} ${r.receiptNumber.trim()} is used twice here.`;
-    else if (key && isUsed(r.receiptNumber)) problems[r.key] = `${label} ${r.receiptNumber.trim()} is already used this year.`;
+    else if (key && usedIn(r.receiptNumber)) problems[r.key] = `${label} ${r.receiptNumber.trim()} is already used ${usedIn(r.receiptNumber)}.`;
     else if (options.needCheque && !r.chequeNumber.trim()) problems[r.key] = "Enter the cheque no.";
   });
   return problems;

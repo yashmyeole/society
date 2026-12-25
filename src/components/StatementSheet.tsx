@@ -1,5 +1,6 @@
 import { Fragment, type ReactNode } from "react";
-import { AUDITOR, SIGNATORIES, type Statement, type StatementRow, pairedRows, shownFigures, tiedLines } from "@/lib/finalStatements";
+import { type AuditorDetails, auditorLines } from "@/lib/auditor";
+import { SIGNATORIES, type Statement, type StatementRow, pairedRows, shownFigures, societyLine, tiedLines } from "@/lib/finalStatements";
 import { formatAmount } from "@/lib/format";
 import type { SocietyProfile } from "@/lib/society";
 
@@ -38,19 +39,31 @@ function RowLabel({ row, onOpen }: { row: StatementRow; onOpen?: OpenAccount }) 
 }
 
 /** Where the auditor (on the left) and the office bearers (on the right) sign. */
-function Signatures({ society }: { society: SocietyProfile }) {
+function Signatures({ society, auditor }: { society: SocietyProfile; auditor: AuditorDetails | null }) {
+  const { above, name, below } = auditorLines(auditor);
   return (
-    <div className="signatures mt-8 flex items-end justify-between gap-6 text-center text-sm text-slate-900 sm:gap-10">
-      <span className="w-24 shrink-0 border-t border-slate-400 pt-1 sm:w-40">{AUDITOR}</span>
-      <div className="max-w-xl flex-1">
-        <p className="uppercase">For {society.name || "the society"}</p>
-        <div className="signature-space mt-14 grid grid-cols-3 gap-3 sm:gap-6">
-          {SIGNATORIES.map((post) => (
-            <span key={post} className="border-t border-slate-400 pt-1">
-              {post}
-            </span>
-          ))}
-        </div>
+    // The auditor's lines and the society's name end at one height, and so do the places to sign.
+    <div className="signatures mt-8 grid grid-cols-[minmax(5.5rem,1fr)_3fr] gap-x-5 text-center text-sm text-slate-900 sm:grid-cols-[minmax(11rem,1fr)_minmax(0,36rem)] sm:justify-between sm:gap-x-10">
+      <div className="self-end">
+        {above.map((line) => (
+          <p key={line}>{line}</p>
+        ))}
+      </div>
+      <p className="self-end uppercase">For {society.name || "the society"}</p>
+      <div className="signature-space mt-14 border-t border-slate-400 pt-1">
+        <p className={auditor ? "font-semibold" : ""}>{name}</p>
+        {below.map((line) => (
+          <p key={line} className="break-words">
+            {line}
+          </p>
+        ))}
+      </div>
+      <div className="signature-space mt-14 grid grid-cols-3 items-start gap-3 sm:gap-6">
+        {SIGNATORIES.map((post) => (
+          <span key={post} className="border-t border-slate-400 pt-1">
+            {post}
+          </span>
+        ))}
       </div>
     </div>
   );
@@ -175,6 +188,35 @@ function StackedTables({ statement: s, onOpen }: { statement: Statement; onOpen?
   );
 }
 
+/** The society's name and what the sheet is. */
+function SheetHead({ society, title }: { society: SocietyProfile; title: string }) {
+  const details = societyLine(society);
+  return (
+    <header className="statement-head mb-4 text-center text-slate-900">
+      <p className="text-lg font-bold uppercase leading-tight tracking-wide">{society.name || "Society"}</p>
+      {details && <p className="mt-0.5 text-xs text-slate-600">{details}</p>}
+      <h2 className="mt-2 font-bold uppercase tracking-wide">{title}</h2>
+    </header>
+  );
+}
+
+/** The notes to the accounts (accountNotes.ts), on a sheet of their own after the balance sheet. */
+export function NotesSheet({ society, notes, title, auditor = null }: { society: SocietyProfile; notes: string[]; title: string; auditor?: AuditorDetails | null }) {
+  return (
+    <article className="card print-part print-new-page p-4 sm:p-6">
+      <SheetHead society={society} title={title} />
+      <ol className="mx-auto max-w-3xl list-decimal space-y-2 pl-6 text-sm text-slate-900">
+        {notes.map((note, i) => (
+          <li key={i} className="break-inside-avoid pl-1">
+            {note}
+          </li>
+        ))}
+      </ol>
+      <Signatures society={society} auditor={auditor} />
+    </article>
+  );
+}
+
 /**
  * A year-end statement as the auditor and the general body know it: the
  * society's name on top, both sides in one table, and places to sign.
@@ -182,28 +224,24 @@ function StackedTables({ statement: s, onOpen }: { statement: Statement; onOpen?
 export function StatementSheet({
   society,
   statement,
+  auditor = null,
   onOpen,
   children,
 }: {
   society: SocietyProfile;
   statement: Statement;
+  /** Printed where the auditor signs. */
+  auditor?: AuditorDetails | null;
   /** Opens the ledger of an account (its name becomes a link). */
   onOpen?: OpenAccount;
   /** Remarks under the table. */
   children?: ReactNode;
 }) {
-  const details = [society.address.replace(/[\s,]*\n\s*/g, ", "), society.registrationNo && `Regd. No. ${society.registrationNo}`]
-    .filter(Boolean)
-    .join(" · ");
   return (
     <article className={`card print-part p-4 sm:p-6 ${statement.previous ? "print-wide" : ""}`}>
-      <header className="statement-head mb-4 text-center text-slate-900">
-        <p className="text-lg font-bold uppercase leading-tight tracking-wide">{society.name || "Society"}</p>
-        {details && <p className="mt-0.5 text-xs text-slate-600">{details}</p>}
-        <h2 className="mt-2 font-bold uppercase tracking-wide">{statement.title}</h2>
-      </header>
+      <SheetHead society={society} title={statement.title} />
       <div className={`print:block ${statement.inner ? "hidden lg:block" : "hidden md:block"}`}>
-        <TwoSidedTable statement={statement} onOpen={onOpen} signatures={<Signatures society={society} />} />
+        <TwoSidedTable statement={statement} onOpen={onOpen} signatures={<Signatures society={society} auditor={auditor} />} />
       </div>
       <div className={`print:hidden ${statement.inner ? "lg:hidden" : "md:hidden"}`}>
         <StackedTables statement={statement} onOpen={onOpen} />
@@ -211,7 +249,7 @@ export function StatementSheet({
       {children}
       {/* On the screen under the table (and its remarks); on paper they are the table's last line. */}
       <footer className="print:hidden">
-        <Signatures society={society} />
+        <Signatures society={society} auditor={auditor} />
       </footer>
     </article>
   );

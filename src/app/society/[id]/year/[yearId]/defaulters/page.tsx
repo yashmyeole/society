@@ -1,20 +1,26 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { Icon } from "@/components/Icon";
 import { DocumentHeader } from "@/components/DocumentHeader";
-import { Alert, Badge, EmptyState, PageHeader, PageLoader, StatCard } from "@/components/ui";
+import { Alert, Badge, EmptyState, Field, PageHeader, PageLoader, StatCard } from "@/components/ui";
 import { formatMoney } from "@/lib/format";
-import { formatDate } from "@/lib/dateFormat";
+import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
 import {
+  DUES_INCOME_TYPES,
   formatMemberLocation,
   hasAnyDemand,
+  isInterestOn,
   isStatementRelevant,
   orderMembersByFlat,
 } from "@/lib/memberDues";
-import { AGE_BUCKETS, type DuesAgeing, ageDues, reminderMessage, yearAsOf } from "@/lib/reports";
+import { AGE_BUCKETS, type DuesAgeing, ageAll, billedAhead, reminderMessage, unpaidSince, yearAsOf } from "@/lib/reports";
+import { DatePicker } from "@/components/DatePicker";
+import { LastYearDuesNotice } from "@/components/LastYearDuesNotice";
+import { Modal } from "@/components/Modal";
+import { ReminderLetter } from "@/components/ReminderLetter";
 import { SendButtons } from "@/components/SendButtons";
 import { useAuth } from "@/context/AuthContext";
 import { useYearAccess } from "@/context/SocietyAccess";
@@ -24,6 +30,7 @@ import { fileName } from "@/lib/tableExcel";
 import { type FileKind, saveTables } from "@/lib/reportFiles";
 import { AutoDownload } from "@/components/AutoDownload";
 import { useYearData } from "@/lib/useYearData";
+import { usePreviousStatements } from "@/lib/useAccounts";
 
 type Filter = "all" | "old";
 
@@ -45,16 +52,43 @@ export default function DefaultersPage() {
   const yearLabel = data.year?.year;
   const asOf = yearAsOf(yearLabel);
 
+  const last = usePreviousStatements(data);
   const ageing = useMemo(() => {
-    const list: DuesAgeing[] = [];
-    orderMembersByFlat(data.members).forEach((m) => {
+    const relevant = orderMembersByFlat(data.members).flatMap((m) => {
       const s = data.statements.get(m.id);
-      if (!s || !isStatementRelevant(s, yearLabel)) return;
-      const a = ageDues(s, yearLabel, asOf);
-      if (a) list.push(a);
+      return s && isStatementRelevant(s, yearLabel) ? [s] : [];
     });
-    return list.sort((a, b) => b.total - a.total);
-  }, [data.members, data.statements, yearLabel, asOf]);
+    return ageAll(relevant, yearLabel, asOf, last?.statements).sort((a, b) => b.total - a.total);
+  }, [data.members, data.statements, yearLabel, asOf, last]);
+
+  // A letter for one member: only the letter is on the page while the print window is open.
+  const [asking, setAsking] = useState<DuesAgeing | null>(null);
+  const [payByText, setPayByText] = useState("");
+  const [letter, setLetter] = useState<{ dues: DuesAgeing; payBy: number; written: number } | null>(null);
+  useEffect(() => {
+    if (!letter) return;
+    const done = () => setLetter(null);
+    window.addEventListener("afterprint", done);
+    const frame = window.requestAnimationFrame(() => window.print());
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener("afterprint", done);
+    };
+  }, [letter]);
+  const askLetter = (a: DuesAgeing) => {
+    setPayByText(formatDate(Date.now() + 15 * 86400000));
+    setAsking(a);
+  };
+  const printLetter = () => {
+    const payBy = parseDDMMYYYY(payByText);
+    if (!asking || payBy === null) {
+      alert("Please enter the date to pay by.");
+      return;
+    }
+    setLetter({ dues: asking, payBy, written: Date.now() });
+    recordReminder(asking, "letter");
+    setAsking(null);
+  };
 
   const contacts = useMemo(
     () => new Map(data.members.map((m) => [m.id, m.contactNumber])),
@@ -115,13 +149,29 @@ export default function DefaultersPage() {
   const hasBroughtForward = ageing.some((a) => a.buckets.broughtForward > 0);
   const buckets = AGE_BUCKETS.filter((b) => b.key !== "broughtForward" || hasBroughtForward);
 
+  /** What a payment clears first, as the interest setting has it (duesKinds.ts). */
+  const settled = `Payments clear ${
+    !isInterestOn(data.interest)
+      ? "the oldest dues first"
+      : data.interest.applyTo === "interest-first"
+        ? "interest first, then the oldest bills"
+        : "the oldest bills first, then interest"
+  }.${
+    data.demands.some((h) => h.incomeHead && !DUES_INCOME_TYPES.includes(h.incomeHead))
+      ? " A receipt under a charge's own income head clears that charge first."
+      : ""
+  } A returned cheque counts as not paid.`;
+  const undated = ageing.some((a) => a.undated > 0.004);
+  const later = billedAhead(Array.from(data.statements.values()), ageing, asOf);
+  const noCharges = !hasAnyDemand(data.demands);
+
   const exportExcel = async (kind: FileKind = "excel") => {
     setExporting(true);
     try {
       await saveTables(kind, 
         [
           {
-            sheet: "Defaulters",
+            sheet: "Pending dues",
             title: [
               data.society.name || "Society",
               `Outstanding dues as on ${formatDate(asOf)} – FY ${yearLabel || ""}`,
@@ -133,7 +183,7 @@ export default function DefaultersPage() {
               ...buckets.map((b) => ({ header: b.label, money: true })),
               { header: "Total", money: true },
               { header: "Of which interest", money: true },
-              { header: "Unpaid since", width: 13 },
+              { header: "Unpaid since", width: 16 },
               { header: "Reminders", width: 34 },
             ],
             rows: shown.map((a) => [
@@ -143,7 +193,7 @@ export default function DefaultersPage() {
               ...buckets.map((b) => a.buckets[b.key] || null),
               a.total,
               a.interest || null,
-              a.oldestDate ? formatDate(a.oldestDate) : "",
+              unpaidSince(a, formatDate).replace("Unpaid since ", ""),
               reminderNote(a.statement.member.id),
             ]),
             footer: [
@@ -159,12 +209,12 @@ export default function DefaultersPage() {
               ],
             ],
             notes: [
-              "Payments are set off against the oldest dues first. Brought forward = arrears from earlier years or taken over on a flat transfer.",
+              `${settled}${hasBroughtForward ? " From before, date not known = dues of earlier years, or taken over with a flat, whose bills aren't in the app." : ""}`,
               "Confidential – for the managing committee. Do not circulate in member groups.",
             ],
           },
         ],
-        fileName(data.society.name, "Defaulters", `FY ${yearLabel || ""}`),
+        fileName(data.society.name, "Pending dues", `FY ${yearLabel || ""}`),
       );
     } finally {
       setExporting(false);
@@ -182,9 +232,44 @@ export default function DefaultersPage() {
 
   return (
     <div className="page">
+      {letter && (
+        <div className="print-only">
+          <ReminderLetter
+            dues={letter.dues}
+            demands={data.demands}
+            interest={data.interest}
+            society={data.society}
+            asOf={asOf}
+            written={letter.written}
+            payBy={letter.payBy}
+          />
+        </div>
+      )}
+      {asking && (
+        <Modal
+          isOpen
+          onClose={() => setAsking(null)}
+          title={`Reminder letter – ${asking.statement.member.name}`}
+          description={`${formatMoney(asking.total)} is owed as on ${formatDate(asOf)}. The letter says for what and since when, and how to pay.`}
+        >
+          <div className="space-y-4">
+            <Field label="To be paid by" required>
+              <DatePicker value={payByText} onChange={setPayByText} />
+            </Field>
+            <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+              <button type="button" className="btn btn-secondary" onClick={() => setAsking(null)}>
+                Cancel
+              </button>
+              <button type="button" className="btn btn-primary" onClick={printLetter}>
+                <Icon name="printer" /> Print letter
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
       <div className="no-print">
         <PageHeader
-          title="Defaulters"
+          title="Pending dues"
           description={`Who owes the society and for how long, as on ${formatDate(asOf)}. Send a reminder in one tap.`}
           actions={
             ageing.length > 0 && (
@@ -205,21 +290,40 @@ export default function DefaultersPage() {
         />
       </div>
 
-      {!hasAnyDemand(data.demands) ? (
-        <div className="card">
-          <EmptyState
-            icon="receipt"
-            title="Set up demands first"
-            description="Dues are worked out from what each flat is charged."
-            action={
-              <Link href={`${base}/demands`} className="btn btn-primary">
-                Go to Demands
-              </Link>
-            }
-          />
+      {noCharges && ageing.length === 0 ? (
+        <div className="space-y-5">
+          <LastYearDuesNotice societyId={societyId} yearId={yearId} data={data} last={last} />
+          <div className="card">
+            <EmptyState
+              icon="receipt"
+              title="Enter the charges first"
+              description="Dues are worked out from what each flat is charged."
+              action={
+                <Link href={`${base}/demands`} className="btn btn-primary">
+                  Go to Charges &amp; interest
+                </Link>
+              }
+            />
+          </div>
         </div>
       ) : (
-        <div className="space-y-5">
+        <div className={`space-y-5 ${letter ? "no-print" : ""}`}>
+          {noCharges && (
+            <div className="no-print">
+              <Alert
+                tone="warning"
+                title="No charges are entered for this year yet"
+                action={
+                  <Link href={`${base}/demands`} className="btn btn-secondary btn-sm">
+                    Go to Charges &amp; interest
+                  </Link>
+                }
+              >
+                Below is only what was owed at the end of last year, less what was paid since.
+              </Alert>
+            </div>
+          )}
+          <LastYearDuesNotice societyId={societyId} yearId={yearId} data={data} last={last} />
           <div className="no-print grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
             <StatCard
               label="Outstanding"
@@ -230,10 +334,16 @@ export default function DefaultersPage() {
             />
             <StatCard
               label="Older than 3 months"
-              value={formatMoney(sum(old, (a) => a.total))}
-              tone={old.length ? "amber" : "default"}
+              value={formatMoney(sum(old, (a) => a.older))}
+              tone={old.length || undated ? "amber" : "default"}
               icon="clock"
-              hint={`${old.length} member${old.length === 1 ? "" : "s"}`}
+              hint={
+                old.length
+                  ? `${old.length === 1 ? "This member owes" : `These ${old.length} members owe`} ${formatMoney(sum(old, (a) => a.total))} in all`
+                  : undated
+                    ? `Not known for ${formatMoney(sum(ageing, (a) => a.undated))} from last year`
+                    : "Nobody"
+              }
             />
             <StatCard
               label="Of which interest"
@@ -260,7 +370,7 @@ export default function DefaultersPage() {
                 Everyone who owes ({ageing.length})
               </button>
               <button type="button" aria-pressed={filter === "old"} onClick={() => setFilter("old")}>
-                Over 3 months ({old.length})
+                Older than 3 months ({old.length})
               </button>
             </div>
             <div className="relative">
@@ -278,7 +388,7 @@ export default function DefaultersPage() {
             </div>
           </div>
 
-          <section className="card print-sheet overflow-hidden">
+          <section className="card print-part print-wide overflow-hidden">
             <div className="print-only p-4">
               <DocumentHeader
                 society={data.society}
@@ -297,8 +407,8 @@ export default function DefaultersPage() {
                 }
               />
             ) : (
-              <div className="overflow-x-auto">
-                <table className="table min-w-[52rem]">
+              <div className="relative overflow-x-auto print:overflow-visible">
+                <table className="table min-w-[52rem] print:min-w-0">
                   <thead>
                     <tr>
                       <th>Flat</th>
@@ -325,9 +435,14 @@ export default function DefaultersPage() {
                           </td>
                           <td>
                             <span className="text-slate-900">{m.name}</span>
+                            <span className="block text-sm font-bold text-red-600 sm:hidden print:hidden">Owes {formatMoney(a.total)}</span>
                             <span className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
-                              {a.oldestDate && <>Unpaid since {formatDate(a.oldestDate)}</>}
-                              {a.overThreeMonths && <Badge tone="amber">3+ months</Badge>}
+                              {unpaidSince(a, formatDate)}
+                              {a.overThreeMonths && (
+                                <Badge tone="amber">
+                                  {a.older < a.total - 0.004 ? `${formatMoney(a.older)} older than 3 months` : "Older than 3 months"}
+                                </Badge>
+                              )}
                               {a.interest > 0 && <span>· incl. interest {formatMoney(a.interest)}</span>}
                             </span>
                             {reminderNote(m.id) && (
@@ -345,31 +460,41 @@ export default function DefaultersPage() {
                           ))}
                           <td className="num font-bold text-red-600">{formatMoney(a.total)}</td>
                           <td className="no-print">
-                            <div className="flex justify-end gap-1">
+                            <div className="ml-auto flex w-36 flex-wrap justify-end gap-1">
                               <SendButtons
                                 compact
                                 action="Remind"
-                                text={reminderMessage(a, data.society, asOf, formatMoney, formatDate)}
-                                subject={`${data.society.name || "Society"} – Payment reminder${
+                                text={reminderMessage(a, data.societyNow, asOf, formatMoney, formatDate)}
+                                subject={`${data.societyNow.name || "Society"} – Payment reminder${
                                   formatMemberLocation(m) ? ` – ${formatMemberLocation(m)}` : ""
                                 }`}
                                 phone={phone}
                                 email={emails.get(m.id)}
                                 onSend={(via) => recordReminder(a, via)}
                               />
+                              {canEdit && (
+                                <button type="button" className="btn btn-ghost btn-sm" onClick={() => askLetter(a)}>
+                                  Letter
+                                </button>
+                              )}
                               <Link
                                 className="btn btn-ghost btn-sm"
                                 href={`${base}/ledger?member=${encodeURIComponent(m.id)}`}
                               >
                                 Ledger
                               </Link>
+                              {a.overThreeMonths && (
+                                <Link className="btn btn-ghost btn-sm" href={`${base}/papers/recovery?member=${encodeURIComponent(m.id)}`} title="Notices and papers to recover old dues">
+                                  Recover
+                                </Link>
+                              )}
                             </div>
                           </td>
                         </tr>
                       );
                     })}
                   </tbody>
-                  <tfoot>
+                  <tfoot className="print:table-row-group">
                     <tr>
                       <td colSpan={2}>
                         Total · {shown.length} member{shown.length === 1 ? "" : "s"}
@@ -390,13 +515,15 @@ export default function DefaultersPage() {
 
           <div className="no-print space-y-1 text-xs text-slate-500">
             <p>
-              Payments are set off against the oldest dues first; what is left is shown by age.
-              &ldquo;Brought forward&rdquo; is arrears from earlier years or taken over when a flat
-              was bought. Bills dated after today are not counted.
+              {settled} What is left is shown by age.
+              {hasBroughtForward &&
+                " “From before, date not known” is dues of earlier years, or taken over when a flat was bought, whose bills aren't in the app."}{" "}
+              Bills dated after today are not counted
+              {later > 0 && `, nor ${formatMoney(later)} for the months still to come of quarterly, half-yearly or yearly bills`}.
             </p>
             <p>
-              &ldquo;3+ months&rdquo; is a reminder, not a ruling – check your bye-laws before treating
-              a member as a defaulter. Send reminders one-to-one; don&apos;t share this list in group
+              Usually a member is called a defaulter only for dues older than 3 months – check your bye-laws before treating
+              anybody as one. Send reminders one-to-one; don&apos;t share this list in group
               chats (Digital Personal Data Protection Act, 2023).
             </p>
           </div>

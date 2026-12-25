@@ -107,6 +107,9 @@ test("bank reconciliation: clearing dates, BRS and statement import", () => {
   // Amount + Dr/Cr layout
   const one = b.readStatement([["Tran Date", "Particulars", "Amount", "Dr / Cr", "Bal"], ["01-04-2025", "X", "100", "DR", "900"], ["02-04-2025", "Y", "50", "CR", "950"]]);
   eq(one.lines.map((l) => [l.debit, l.credit, l.balance]), [[100, 0, 900], [0, 50, 950]], "dr/cr column");
+  // Co-operative banks' own names for the columns, and amounts as people write them.
+  const coop = b.readStatement([["Post Date", "Details", "Inst No", "Withdrawals", "Deposits", "Balance (Rs.)"], ["03-Apr-2025", "UPI", "", "", "Rs. 1,250.00", "(1,750.00)"], ["30-APR-25", "CHQ", "451", "₹ 4,000/-", "", "5,750.00 Dr"]]);
+  eq(coop.lines.map((l) => [l.reference, l.debit, l.credit, l.balance]), [["", 0, 1250, -1750], ["451", 4000, 0, -5750]], "co-operative bank's columns");
   const bad = b.readStatement([["foo", "bar"], ["1", "2"]]);
   ok(!!bad.error, "header not found error");
   // two equal amounts: nearest date wins, no double use

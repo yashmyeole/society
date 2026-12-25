@@ -37,8 +37,10 @@ import type { RatesOfYear } from "@/lib/assets";
 import { BAD_DEBTS_FUND } from "@/lib/badDebts";
 import { type BankAccount, bankLedger, bankOpeningPath } from "@/lib/banks";
 import { formatDate, parseDDMMYYYY } from "@/lib/dateFormat";
-import { duesKind, duesName } from "@/lib/duesKinds";
+import { type DuesPart, duesKind, duesName } from "@/lib/duesKinds";
+import { formatMoney } from "@/lib/format";
 import { type NewDeposit, isBlankDeposit, newDepositProblem, newDepositRecord } from "@/lib/newDeposit";
+import { typedAgain } from "@/lib/openingDues";
 import { isDuesInOneAmount } from "@/lib/previousDues";
 import { expenseTypeOptions } from "@/lib/transactionHeads";
 
@@ -73,6 +75,8 @@ export interface SheetLine {
   rate?: number;
   /** As saved now. */
   amount: number;
+  /** Members' dues as one amount: how much of it was entered member by member. */
+  toMembers?: number;
 }
 
 /** "Outstanding liabilities & provision" as auditors print it: unpaid amounts with a line of their own. */
@@ -172,9 +176,9 @@ export function lastYearSheet({
   const accounts = Array.from(new Set([...choices, ...saved.keys()])).filter(
     (id) =>
       saved.has(id) ||
-      // Not lines of a printed balance sheet: transfers under way, and the one figure for all
-      // assets once they are listed one by one.
-      (id !== "contra" && !(id === "fixedAssets" && ownAssets)),
+      // Not lines of a printed balance sheet: transfers under way, receipts of last year linked to
+      // no member, and the one figure for all assets once they are listed one by one.
+      (id !== "contra" && id !== "notLinked" && !(id === "fixedAssets" && ownAssets)),
   );
 
   const lineOf = (account: string, item?: [string, OpeningBalanceItem], provision?: (typeof provisions)[number]): SheetLine => {
@@ -196,6 +200,7 @@ export function lastYearSheet({
       ...(isDuesInOneAmount(info) ? { dues: true } : {}),
       ...(info.group === "Fixed assets" ? { rate: rates[account] || 0 } : {}),
       amount: round2(Number(item?.[1].amount) || 0),
+      ...(item?.[1].toMembers ? { toMembers: item[1].toMembers } : {}),
     };
   };
   /** Unpaid amounts: the audit fee and the education fund by name, then the others. */
@@ -263,6 +268,32 @@ export function savedSurplus(items: Record<string, OpeningBalanceItem> | null | 
 export const surplusBalance = ({ last, year }: Surplus): number | null =>
   last === null && year === null ? null : round2((last || 0) + (year || 0));
 
+/** One of its lines as the form holds it: the amount without a sign, and whether it is a deficit. */
+export interface SurplusEntry {
+  amount: string;
+  deficit: boolean;
+}
+/** What was typed in the amount box: a minus typed all the same means a deficit. */
+export const surplusTyped = (amount: string, deficit: boolean): SurplusEntry =>
+  /^\s*[-−]/.test(amount) ? { amount: amount.replace(/^\s*[-−]\s*/, ""), deficit: true } : { amount, deficit };
+export const surplusAmount = ({ amount, deficit }: SurplusEntry): number | null =>
+  amount.trim() === "" ? null : Math.abs(Number(amount) || 0) * (deficit ? -1 : 1) || 0;
+
+/**
+ * Last year's two typed statements against each other: what the result of
+ * its income and expenditure and the “Current year” of its balance sheet
+ * are apart by. 0: they agree (paise aside); null: not both are typed.
+ */
+export function resultsApart(
+  figures: { income: Array<{ amount: number }>; expenditure: Array<{ amount: number }> },
+  surplus: Surplus,
+): number | null {
+  if (surplus.year === null || !(figures.income.length + figures.expenditure.length)) return null;
+  const total = (list: Array<{ amount: number }>) => list.reduce((s, l) => s + l.amount, 0);
+  const apart = round2(Math.abs(total(figures.income) - total(figures.expenditure) - surplus.year));
+  return apart < 1 ? 0 : apart;
+}
+
 // ---- items the balance sheet has and the app doesn't yet ----------------------
 
 export interface NewItem {
@@ -297,9 +328,44 @@ export function rateProblem(lines: SheetLine[], typed: Record<string, TypedLine>
   return wrong === undefined ? "" : `${wrong || "The new asset"}: enter the depreciation as a percentage between 0 and 100.`;
 }
 
-/** What is wrong with the added items, in words; "" when they can be saved. */
-export function newItemProblem(added: NewItem[], lines: SheetLine[]): string {
-  const named: string[] = [];
+/** What the members' list says is owed, by kind; an empty kind when it wasn't said for what. */
+export interface ListedDues {
+  kind: string;
+  name: string;
+  amount: number;
+}
+export function listedDues(members: Array<{ opening: number; parts: DuesPart[] }>): ListedDues[] {
+  const totals = new Map<string, ListedDues>();
+  members.forEach((m) => {
+    if (!(m.opening > 0)) return;
+    (m.parts.length ? m.parts : [{ name: "", amount: m.opening }]).forEach((p) => {
+      const kind = duesKind(p.name);
+      const total = totals.get(kind) || { kind, name: p.name, amount: 0 };
+      totals.set(kind, { ...total, amount: round2(total.amount + p.amount) });
+    });
+  });
+  return Array.from(totals.values());
+}
+
+/** Why dues of that name can't be typed as one amount: the members' list has them; "" when it hasn't. */
+export function duesListedAlready(name: string, listed: ListedDues[]): string {
+  if (!name.trim() || !listed.length) return "";
+  const kind = duesKind(name);
+  const same = kind ? listed.filter((l) => l.kind === kind) : listed;
+  if (!same.length) return "";
+  return `The members' list already has ${kind ? duesName(same[0].name) : "members' dues"}: ${formatMoney(same.reduce((s, l) => s + l.amount, 0))}. Typed here as well, it would be counted twice. If the figure is wrong, change it in the list.`;
+}
+
+/** What is wrong with the added items, in words; "" when they can be saved. `listed`: what the members' list has. */
+export function newItemProblem(added: NewItem[], lines: SheetLine[], listed: ListedDues[] = [], typed: Record<string, TypedLine> = {}): string {
+  const twice = [
+    ...lines.filter((l) => l.dues && round2(typed[l.id]?.amount || 0) > l.amount).map((l) => l.label),
+    ...added.filter((a) => a.kind === "dues" && a.amount).map((a) => a.name),
+  ]
+    .map((name) => duesListedAlready(name, listed))
+    .find(Boolean);
+  if (twice) return twice;
+  const named: Array<{ side: SheetSide; name: string }> = [];
   const dues: string[] = [];
   for (const item of added) {
     const name = item.name.trim();
@@ -328,12 +394,14 @@ export function newItemProblem(added: NewItem[], lines: SheetLine[]): string {
       return `“${name}” is a head for other payments too. Write a fuller name, e.g. “${name}, unpaid bill”.`;
     }
     const reserve = item.kind === "reserve" ? reservePart(name) : "";
+    // The same name can stand on the other side: a building, and what the members gave for it.
+    const side: SheetSide = OWNED.includes(item.kind) ? "assets" : "liabilities";
     const taken =
-      lines.some((l) => same(l.label, name) || (reserve && same(l.account, reserve))) ||
-      named.some((n) => same(n, name)) ||
+      lines.some((l) => l.side === side && (same(l.label, name) || (reserve && same(l.account, reserve)))) ||
+      named.some((n) => n.side === side && same(n.name, name)) ||
       ((item.kind === "fund" || item.kind === "reserve") && RESERVE_FUND.test(name));
     if (taken) return `${name} is already in the list: enter its amount there.`;
-    named.push(name);
+    named.push({ side, name });
   }
   return "";
 }
@@ -454,7 +522,7 @@ export function sheetUpdates({
     if (line.bankId) updates[bankOpeningPath(yearId, line.bankId)] = amount;
     else if (line.account === "cash") updates[`financialYears/${yearId}/cashOpeningBalance`] = amount;
     else if (!line.itemId) create({ account: line.account, amount, head: head || null, note: "" });
-    else updates[`${itemsPath}/${line.itemId}`] = amount ? { account: line.account, amount, head: head || null, note: line.note } : null;
+    else updates[`${itemsPath}/${line.itemId}`] = amount || line.toMembers ? typedAgain({ account: line.account, amount, head: head || null, note: line.note }, line) : null;
   });
 
   (Object.keys(SURPLUS_ITEMS) as Array<keyof Surplus>).forEach((part) => {

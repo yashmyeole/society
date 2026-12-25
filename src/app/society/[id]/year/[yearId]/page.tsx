@@ -7,7 +7,7 @@ import { ref, get } from "firebase/database";
 import { db } from "@/lib/firebase";
 import { useYearAccess } from "@/context/SocietyAccess";
 import { loadSocietyRecords, loadYearTransactions } from "@/lib/access";
-import { activeEntries } from "@/lib/entries";
+import { activeEntries, moneyInAndOut } from "@/lib/entries";
 import { formatDate } from "@/lib/dateFormat";
 import { formatMoney } from "@/lib/format";
 import {
@@ -16,17 +16,23 @@ import {
   type MemberDuesRecord,
   buildYearStatements,
   decodeDbKey,
+  findPreviousYear,
   hasAnyDemand,
+  getFinancialYearRange,
   isMemberActiveInYear,
   isStatementRelevant,
+  keepsOldDues,
   normaliseDemands,
   normaliseInterest,
 } from "@/lib/memberDues";
 import { type ChartConfig, chartOfYear } from "@/lib/accounts";
+import { membersOfYear } from "@/lib/lockedMembers";
 import { type BankYear, bankAccountsOf, bankBalances, bankOpenings, bankTotal } from "@/lib/banks";
 import { cashEffect, isBankMethod } from "@/lib/cash";
+import { DatesCard } from "@/components/DatesCard";
 import { Icon, type IconName } from "@/components/Icon";
 import {
+  Alert,
   Badge,
   EmptyState,
   PageHeader,
@@ -38,6 +44,7 @@ import {
 interface YearRecord extends BankYear {
   year?: string;
   cashOpeningBalance?: number;
+  openingBalances?: Record<string, unknown> | null;
   lock?: unknown;
   chartSnapshot?: ChartConfig | null;
   demands?: Record<string, unknown>;
@@ -126,10 +133,13 @@ export default function YearOverviewPage() {
   const societyId = params.id as string;
   const yearId = params.yearId as string;
   const base = `/society/${societyId}/year/${yearId}`;
-  const { ownerId } = useYearAccess();
+  const { ownerId, canEdit } = useYearAccess();
 
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
   const [year, setYear] = useState<YearRecord | null>(null);
+  /** The year before, when it is in the app. */
+  const [yearBefore, setYearBefore] = useState("");
   /** The society's accounts setup, for the names of its bank accounts. */
   const [chart, setChart] = useState<ChartConfig | null>(null);
   const [members, setMembers] = useState<DuesMember[]>([]);
@@ -144,19 +154,25 @@ export default function YearOverviewPage() {
     (async () => {
       try {
         setLoading(true);
-        const [yearSnap, chartSnap, memberRecords, records] = await Promise.all([
+        setError("");
+        const [yearSnap, chartSnap, memberRecords, records, years] = await Promise.all([
           get(ref(db, `financialYears/${yearId}`)),
           get(ref(db, `societies/${societyId}/accounts`)),
           loadSocietyRecords<MemberRecord>("members", societyId, ownerId),
           loadYearTransactions<Omit<OverviewTransaction, "id">>([yearId], ownerId),
+          loadSocietyRecords<{ year?: string; createdAt?: number }>("financialYears", societyId, ownerId),
         ]);
         if (cancelled) return;
 
-        setYear(yearSnap.exists() ? (yearSnap.val() as YearRecord) : null);
+        const current = yearSnap.val() as YearRecord | null;
+        setYear(current);
+        const list = years.map((y) => ({ ...y, year: y.year || "" }));
+        const shown = list.find((y) => y.id === yearId);
+        setYearBefore((shown && findPreviousYear(list, shown)?.year) || "");
         setChart(chartSnap.exists() ? (chartSnap.val() as ChartConfig) : null);
 
         setMembers(
-          memberRecords.map((m) => ({
+          membersOfYear(current, memberRecords).map((m) => ({
             id: m.id,
             name: m.name || "",
             wing: m.wing || "",
@@ -169,13 +185,13 @@ export default function YearOverviewPage() {
           })),
         );
 
-        const list: OverviewTransaction[] = activeEntries(records).map((t) => ({
+        const entries: OverviewTransaction[] = activeEntries(records).map((t) => ({
           ...t,
           amount: Number(t.amount) || 0,
           date: t.date || 0,
         }));
-        list.sort((a, b) => a.date - b.date);
-        setTransactions(list);
+        entries.sort((a, b) => a.date - b.date);
+        setTransactions(entries);
 
         // Older opening balances (kept for members not yet re-saved)
         try {
@@ -196,6 +212,7 @@ export default function YearOverviewPage() {
         }
       } catch (error) {
         console.error("Error loading overview:", error);
+        if (!cancelled) setError("Couldn't load this financial year. Please refresh the page.");
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -208,26 +225,23 @@ export default function YearOverviewPage() {
   const yearLabel = year?.year || "";
   const demands = useMemo(() => normaliseDemands(year), [year]);
 
+  const [now] = useState(() => Date.now());
   const totals = useMemo(() => {
-    let income = 0;
-    let expense = 0;
+    // While the year runs, as on today, like its final accounts.
+    const running = now < (getFinancialYearRange(year?.year)?.end ?? 0);
+    const counted = running ? transactions.filter((t) => !(t.date > now)) : transactions;
     let cash = Number(year?.cashOpeningBalance) || 0;
-    transactions.forEach((t) => {
-      if (t.transactionType === "income") {
-        income += t.type === "debit" ? -t.amount : t.amount;
-      } else {
-        expense += t.amount;
-      }
+    counted.forEach((t) => {
       // Same rule as the Cashbook page (a reversed receipt takes money off)
       if (!isBankMethod(t.paymentMethod)) cash += cashEffect(t);
     });
-    const byBank = bankBalances(transactions, bankOpenings(year));
+    const byBank = bankBalances(counted, bankOpenings(year));
     const banks = bankAccountsOf(chartOfYear(year, chart), transactions, byBank).map((b) => ({
       ...b,
       balance: byBank[b.id] || 0,
     }));
-    return { income, expense, banks, bank: bankTotal(byBank), cash };
-  }, [transactions, year, chart]);
+    return { ...moneyInAndOut(counted), banks, bank: bankTotal(byBank), cash };
+  }, [transactions, year, chart, now]);
 
   const dues = useMemo(() => {
     const statements = buildYearStatements({
@@ -238,6 +252,7 @@ export default function YearOverviewPage() {
       legacyOpeningByName: legacyOpening,
       transactions,
       interest: normaliseInterest(year?.interest),
+      asLocked: keepsOldDues(year),
     });
     let due = 0;
     let advance = 0;
@@ -262,6 +277,11 @@ export default function YearOverviewPage() {
     typeof year?.bankOpeningBalance === "number" ||
     typeof year?.cashOpeningBalance === "number" ||
     !!year?.bankOpenings;
+  /** Anything of last year's balance sheet. */
+  const broughtForward =
+    openingSet ||
+    Object.keys(year?.openingBalances || {}).length > 0 ||
+    Object.values(year?.memberDues || {}).some((d) => Number(d?.openingDue));
 
   const steps: Array<{
     done: boolean;
@@ -279,22 +299,26 @@ export default function YearOverviewPage() {
     },
     {
       done: anyDemand,
-      title: "Set up demands",
-      description: "Maintenance and other charges per flat, so dues can be worked out.",
+      title: "Set up the charges",
+      description: "Maintenance and other charges for each flat, so dues can be worked out.",
       href: `${base}/demands`,
-      cta: "Add demands",
+      cta: "Open Charges & interest",
     },
     {
-      done: openingSet,
-      title: "Enter opening balances",
-      description: "Bank and cash balance at the start of the year.",
-      href: `${base}/cashbook`,
-      cta: "Open cashbook",
+      done: broughtForward,
+      title: yearBefore ? `Bring forward FY ${yearBefore}` : "Enter last year's balance sheet",
+      description: !yearBefore
+        ? "Cash, bank, funds, deposits, assets, unpaid bills and what members owe at the start of the year."
+        : broughtForward
+          ? `Cash, bank, funds, deposits, assets, unpaid bills and what members owe at the start of the year. “Last year's figures” shows what still differs from the end of FY ${yearBefore}.`
+          : `FY ${yearBefore} is in the app, but nothing has been brought forward from it yet: cash, bank, funds, deposits, assets, unpaid bills and what members owe.`,
+      href: `${base}/last-year`,
+      cta: "Open Last year's figures",
     },
     {
       done: transactions.length > 0,
       title: "Record your first entry",
-      description: "A receipt from a member or an expense.",
+      description: "Money received from a member, or money paid.",
       href: `${base}/transactions?add=income`,
       cta: "Add income",
     },
@@ -314,12 +338,20 @@ export default function YearOverviewPage() {
     );
   }
 
+  if (error) {
+    return (
+      <div className="page">
+        <Alert tone="danger">{error}</Alert>
+      </div>
+    );
+  }
+
   return (
     <div className="page">
       <PageHeader
         title={yearLabel ? `FY ${yearLabel}` : "Financial year"}
         description="Summary of this financial year and quick links to everything you need."
-        actions={
+        actions={canEdit && (
           <>
             <Link href={`${base}/transactions?add=income`} className="btn btn-primary">
               <Icon name="plus" /> Add income
@@ -328,14 +360,14 @@ export default function YearOverviewPage() {
               <Icon name="minus" /> Add expense
             </Link>
           </>
-        }
+        )}
       />
 
       <div className="space-y-6">
-        {stepsDone < steps.length && (
+        {canEdit && stepsDone < steps.length && (
           <Section
             title="Get started"
-            description={`${stepsDone} of ${steps.length} done. These steps make the cashbook and member dues correct.`}
+            description={`${stepsDone} of ${steps.length} done. These steps make the cash book and member dues correct.`}
           >
             <ol className="grid gap-3 sm:grid-cols-2">
               {steps.map((step, i) => (
@@ -373,18 +405,18 @@ export default function YearOverviewPage() {
 
         <div className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-3">
           <StatCard
-            label="Income"
-            value={formatMoney(totals.income)}
+            label="Received"
+            value={formatMoney(totals.received)}
             tone="green"
             icon="arrowDownIn"
-            hint="Received this year"
+            hint="Money that came in this year"
           />
           <StatCard
-            label="Expenses"
-            value={formatMoney(totals.expense)}
+            label="Paid out"
+            value={formatMoney(totals.paid)}
             tone="red"
             icon="arrowUpOut"
-            hint="Paid out this year"
+            hint="Money that went out this year"
           />
           <StatCard
             label="Bank balance"
@@ -415,18 +447,20 @@ export default function YearOverviewPage() {
           />
           <StatCard
             label="Dues to collect"
-            value={anyDemand ? formatMoney(dues.due) : "—"}
-            tone={anyDemand && dues.due > 0 ? "red" : "default"}
+            value={anyDemand || dues.due > 0 ? formatMoney(dues.due) : "—"}
+            tone={dues.due > 0 ? "red" : "default"}
             icon="wallet"
             hint={
               anyDemand
                 ? `${dues.membersDue} ${dues.membersDue === 1 ? "member owes" : "members owe"}, as of today`
-                : "Set up demands to see dues"
+                : dues.due > 0
+                  ? "From last year; this year's charges aren't entered yet"
+                  : "Set up the charges to see dues"
             }
           >
-            {anyDemand && dues.membersDue > 0 && (
+            {dues.membersDue > 0 && (
               <Link href={`${base}/defaulters`} className="link mt-2 inline-flex items-center gap-1 text-sm">
-                See defaulters <Icon name="arrowRight" className="h-4 w-4" />
+                See pending dues <Icon name="arrowRight" className="h-4 w-4" />
               </Link>
             )}
           </StatCard>
@@ -438,6 +472,8 @@ export default function YearOverviewPage() {
             hint="Paid ahead by members"
           />
         </div>
+
+        <DatesCard societyId={societyId} yearId={yearId} />
 
         <div className="grid gap-6 lg:grid-cols-5">
           <Section
@@ -458,9 +494,11 @@ export default function YearOverviewPage() {
                 title="No entries yet"
                 description="Income and expenses you record will show up here."
                 action={
-                  <Link href={`${base}/transactions?add=income`} className="btn btn-primary btn-sm">
-                    <Icon name="plus" /> Add income
-                  </Link>
+                  canEdit ? (
+                    <Link href={`${base}/transactions?add=income`} className="btn btn-primary btn-sm">
+                      <Icon name="plus" /> Add income
+                    </Link>
+                  ) : undefined
                 }
               />
             ) : (
@@ -508,7 +546,7 @@ export default function YearOverviewPage() {
                 <dd className="font-semibold text-slate-900">{activeMembers}</dd>
               </div>
               <div className="flex justify-between gap-3">
-                <dt className="text-slate-500">Demands</dt>
+                <dt className="text-slate-500">Charges</dt>
                 <dd className="text-right font-semibold text-slate-900">
                   {demands.length > 0 ? demands.map((d) => d.name).join(", ") : <Badge tone="amber">Not set</Badge>}
                 </dd>
@@ -518,13 +556,13 @@ export default function YearOverviewPage() {
                 <dd className="font-semibold text-slate-900">{transactions.length}</dd>
               </div>
               <div className="flex justify-between gap-3">
-                <dt className="text-slate-500">Net (income − expenses)</dt>
+                <dt className="text-slate-500">Received minus paid out</dt>
                 <dd
                   className={`tabular font-semibold ${
-                    totals.income - totals.expense >= 0 ? "text-in" : "text-out"
+                    totals.received - totals.paid >= 0 ? "text-in" : "text-out"
                   }`}
                 >
-                  {formatMoney(totals.income - totals.expense)}
+                  {formatMoney(totals.received - totals.paid)}
                 </dd>
               </div>
             </dl>

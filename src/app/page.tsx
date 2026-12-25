@@ -21,7 +21,7 @@ const FEATURES: Array<{ icon: IconName; title: string; text: string }> = [
   },
   {
     icon: "receipt",
-    title: "Demands",
+    title: "Charges and bills",
     text: "Maintenance, sinking fund, parking or one-time charges – the same for all flats or different per flat.",
   },
   {
@@ -47,7 +47,7 @@ const STEPS = [
     text: "Name, address and a financial year (April–March).",
   },
   {
-    title: "Add members and demands",
+    title: "Add members and charges",
     text: "Each flat, its owner and what it is charged.",
   },
   {

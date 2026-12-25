@@ -3,6 +3,7 @@
 import { useMemo, useState } from "react";
 import { type AccountsResult, type ChartConfig, chartOfYear } from "@/lib/accounts";
 import type { DemandHead, MemberStatement } from "@/lib/memberDues";
+import { lastYearShown } from "@/lib/lockedYear";
 import type { useYearData } from "@/lib/useYearData";
 import { accountsOfYear, statementsOfYear } from "@/lib/yearBooks";
 
@@ -31,13 +32,24 @@ export function usePreviousStatements(data: YearDataResult): { statements: Map<s
   );
 }
 
-/** Final accounts of the year before (for bringing balances forward). */
-export function usePreviousAccounts(data: YearDataResult): AccountsResult | null {
+/** The books of the year before as they are kept in the app, entered in full or not. */
+export function usePreviousBooks(data: YearDataResult): AccountsResult | null {
   const [now] = useState(() => Date.now());
   const chart = chartFor(data, "previous");
   const members = usePreviousStatements(data);
   return useMemo(
     () => (members ? accountsOfYear(data.previousYear, data.previousTransactions, members, chart, now) : null),
     [data.previousYear, data.previousTransactions, members, chart, now],
+  );
+}
+
+/** Final accounts of the year before, for the "last year" column; null when it has none (lastYearShown). */
+export function usePreviousAccounts(data: YearDataResult): AccountsResult | null {
+  const [now] = useState(() => Date.now());
+  const books = usePreviousBooks(data);
+  const chart = chartFor(data);
+  return useMemo(
+    () => lastYearShown({ year: data.year, previousYear: data.previousYear, books, statements: data.statements, chart, now }),
+    [books, data.year, data.previousYear, data.statements, chart, now],
   );
 }

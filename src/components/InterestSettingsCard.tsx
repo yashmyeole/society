@@ -3,7 +3,7 @@
 import { useMemo, useState } from "react";
 import Link from "next/link";
 import { useYearAccess } from "@/context/SocietyAccess";
-import { saveChanges, saveErrorMessage } from "@/lib/audit";
+import { isStored, saveChanges, saveErrorMessage } from "@/lib/audit";
 import { DatePicker } from "@/components/DatePicker";
 import { Icon } from "@/components/Icon";
 import { Alert, Badge, Field, Section, Spinner } from "@/components/ui";
@@ -13,17 +13,20 @@ import {
   type InterestSettings,
   type PaymentOrder,
   DEFAULT_GRACE_DAYS,
-  INTEREST_RATE_CAP_MAHARASHTRA,
   INTEREST_RATE_MAX,
   buildYearStatements,
   formatMemberLocation,
+  getFinancialYearRange,
+  interestRateCap,
   isInterestOn,
   isStatementRelevant,
   normaliseInterest,
   orderMembersByFlat,
 } from "@/lib/memberDues";
 import { isMaharashtra } from "@/lib/society";
+import { changedPaths } from "@/lib/updatePaths";
 import { useYearData } from "@/lib/useYearData";
+import { writtenOffTooMuch } from "@/lib/writeOffs";
 
 interface FormState {
   rate: string;
@@ -41,6 +44,18 @@ const toForm = (s: InterestSettings): FormState => ({
   resolution: s.resolution,
 });
 
+/** The members' accounts of the year with these settings; null: without interest. */
+const statementsWith = (data: ReturnType<typeof useYearData>, interest: InterestSettings | null) =>
+  buildYearStatements({
+    members: data.members,
+    yearLabel: data.year?.year,
+    demands: data.demands,
+    memberDues: data.year?.memberDues || {},
+    legacyOpeningByName: data.legacyOpening,
+    transactions: data.transactions,
+    interest,
+  });
+
 /**
  * Interest on late payment for one financial year (financialYears/{id}/interest),
  * with a preview of what each flat would be charged before saving.
@@ -48,9 +63,12 @@ const toForm = (s: InterestSettings): FormState => ({
 export function InterestSettingsCard({
   societyId,
   yearId,
+  offerLastYear = false,
 }: {
   societyId: string;
   yearId: string;
+  /** Open with last year's settings filled in, when this year has none. */
+  offerLastYear?: boolean;
 }) {
   const data = useYearData(societyId, yearId);
   const { canEdit } = useYearAccess();
@@ -62,6 +80,23 @@ export function InterestSettingsCard({
 
   const rateNumber = form.rate.trim() === "" ? 0 : Number(form.rate);
   const graceNumber = form.graceDays.trim() === "" ? DEFAULT_GRACE_DAYS : Number(form.graceDays);
+  const last = useMemo(() => normaliseInterest(data.previousYear?.interest), [data.previousYear]);
+  const canUseLast = !isInterestOn(saved) && isInterestOn(last);
+  const openLastYear = () => {
+    setMessage(null);
+    // The day it began is over; this year has it from the start.
+    setForm(toForm({ ...last, fromDate: null }));
+    setEditing(true);
+  };
+  const [offered, setOffered] = useState(!offerLastYear);
+  if (!offered && !data.loading) {
+    setOffered(true);
+    if (canUseLast && canEdit) openLastYear();
+  }
+
+  const yearLabel = data.year?.year;
+  const range = getFinancialYearRange(yearLabel);
+  const cap = interestRateCap(yearLabel);
   const fromMs = form.fromDate ? parseDDMMYYYY(form.fromDate) : null;
   const rateError =
     !Number.isFinite(rateNumber) || rateNumber < 0
@@ -73,7 +108,13 @@ export function InterestSettingsCard({
     !Number.isInteger(graceNumber) || graceNumber < 0 || graceNumber > 365
       ? "Enter whole days between 0 and 365."
       : "";
-  const dateError = form.fromDate && fromMs === null ? "Use dd/mm/yyyy." : "";
+  const dateError = !form.fromDate
+    ? ""
+    : fromMs === null
+      ? "Use dd/mm/yyyy."
+      : range && (fromMs < range.start || fromMs >= range.end)
+        ? `Choose a date in FY ${yearLabel}, or leave it empty for the whole year.`
+        : "";
   const valid = !rateError && !graceError && !dateError;
 
   const draft: InterestSettings = useMemo(
@@ -89,20 +130,12 @@ export function InterestSettingsCard({
   );
 
   const mh = isMaharashtra(data.society.state);
-  const overCap = draft.rate > INTEREST_RATE_CAP_MAHARASHTRA;
+  const overCap = draft.rate > cap;
 
   // Interest up to today for each flat with the settings in the form.
   const preview = useMemo(() => {
     if (!editing || !valid || !isInterestOn(draft) || data.loading) return null;
-    const statements = buildYearStatements({
-      members: data.members,
-      yearLabel: data.year?.year,
-      demands: data.demands,
-      memberDues: data.year?.memberDues || {},
-      legacyOpeningByName: data.legacyOpening,
-      transactions: data.transactions,
-      interest: draft,
-    });
+    const statements = statementsWith(data, draft);
     const rows = orderMembersByFlat(data.members)
       .map((m) => statements.get(m.id))
       .filter((s): s is NonNullable<typeof s> => !!s && isStatementRelevant(s, data.year?.year))
@@ -111,10 +144,46 @@ export function InterestSettingsCard({
     return {
       rows,
       total: rows.reduce((sum, s) => sum + s.interestTotal, 0),
+      /** Interest was taken off, and less than that is charged with these settings. */
+      lessThanOff: Array.from(statements.values()).flatMap((s) =>
+        s.rows.flatMap((r) => (r.enteredOff ? [`${s.member.name}: ${formatMoney(r.enteredOff)} was taken off, only ${formatMoney(r.credit)} is charged by then`] : [])),
+      ),
+      lessThanWrittenOff: writtenOffTooMuch(statements.values()),
     };
   }, [editing, valid, draft, data]);
 
   const save = async (settings: InterestSettings | null) => {
+    if (isInterestOn(saved) && !(settings && isInterestOn(settings))) {
+      const letOff = Array.from(data.statements.values()).filter((s) => s.rows.some((r) => r.writeOff?.interestOnly));
+      if (letOff.length) {
+        alert(`Interest was taken off for ${letOff.map((s) => s.member.name).join(", ")}. Undo that in their ledger first: there will be no interest to take it from.`);
+        return;
+      }
+      const charged = Array.from(data.statements.values()).reduce((sum, s) => sum + s.interestTotal, 0);
+      const tooMuch = writtenOffTooMuch(statementsWith(data, null).values());
+      const ok = window.confirm(
+        `Turn off interest on late payment for the whole of FY ${yearLabel}?${
+          charged > 0 ? ` The ${formatMoney(charged)} charged so far goes out of the ledgers, the bills and the accounts of this year.` : ""
+        }${
+          tooMuch.length
+            ? `\n\nWithout the interest more was written off than is owed:\n\n${tooMuch.join("\n")}\n\nThe rest would stand as an advance that nobody paid. After turning it off, undo the write-off in the member's ledger and write the dues off again.`
+            : ""
+        }\n\nTo take interest off for one member only, open that member's ledger instead.`,
+      );
+      if (!ok) return;
+    }
+    if (settings && isInterestOn(settings) && preview?.lessThanOff.length) {
+      const ok = window.confirm(
+        `With these settings less interest is left than was taken off:\n\n${preview.lessThanOff.join("\n")}\n\nOnly what is charged can stay taken off. The members' ledgers show it. Save?`,
+      );
+      if (!ok) return;
+    }
+    if (settings && preview?.lessThanWrittenOff.length) {
+      const ok = window.confirm(
+        `With these settings more was written off than is owed:\n\n${preview.lessThanWrittenOff.join("\n")}\n\nThe rest would stand as an advance that nobody paid. After saving, undo it in the member's ledger and write it off again. Save?`,
+      );
+      if (!ok) return;
+    }
     setSaving(true);
     setMessage(null);
     try {
@@ -127,8 +196,11 @@ export function InterestSettingsCard({
             resolution: settings.resolution,
           }
         : null;
+      const path = `financialYears/${yearId}/interest`;
+      const before = data.year?.interest as object | null | undefined;
       await saveChanges(
-        { [`financialYears/${yearId}/interest`]: value },
+        // What a newer version of the app keeps there too stays.
+        value && (await isStored(path)) ? changedPaths(path, before, { ...before, ...value }) : { [path]: value },
         {
           societyId,
           yearId,
@@ -137,7 +209,7 @@ export function InterestSettingsCard({
           summary: value && value.rate > 0
             ? `Interest on late payment set to ${value.rate}% a year, ${value.graceDays} days to pay`
             : "Interest on late payment turned off",
-          before: data.year?.interest || null,
+          before: before || null,
           after: value,
         },
       );
@@ -227,10 +299,18 @@ export function InterestSettingsCard({
                 </div>
               </dl>
             ) : (
-              <p className="text-sm text-slate-600">
-                No interest is charged in this year. Set it up when your general body has
-                fixed a rate{mh ? ` (Maharashtra: at most ${INTEREST_RATE_CAP_MAHARASHTRA}% a year)` : ""}.
-              </p>
+              <>
+                <p className="text-sm text-slate-600">
+                  No interest is charged in this year. Set it up when your general body has
+                  fixed a rate{mh ? ` (Maharashtra: at most ${cap}% a year)` : ""}.
+                </p>
+                {canUseLast && canEdit && (
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={openLastYear}>
+                    <Icon name="file" />
+                    Use last year&apos;s: {last.rate}% a year, {last.graceDays} days to pay
+                  </button>
+                )}
+              </>
             )}
           </div>
         ) : (
@@ -248,7 +328,9 @@ export function InterestSettingsCard({
                 error={rateError}
                 hint={
                   mh
-                    ? `Maharashtra rules (2026): at most ${INTEREST_RATE_CAP_MAHARASHTRA}% simple interest a year.`
+                    ? cap < INTEREST_RATE_MAX
+                      ? `Maharashtra rules since 22 June 2026: at most ${cap}% simple interest a year.`
+                      : `Model bye-laws, till 21 June 2026: at most ${cap}% simple interest a year.`
                     : "As fixed by your general body and bye-laws. 0 or empty = no interest."
                 }
               >
@@ -344,9 +426,9 @@ export function InterestSettingsCard({
             </div>
 
             {mh && overCap && (
-              <Alert tone="warning" title={`Above ${INTEREST_RATE_CAP_MAHARASHTRA}%`}>
-                The Maharashtra co-operative housing rules of 2026 cap interest on late payment
-                at {INTEREST_RATE_CAP_MAHARASHTRA}% simple a year. Please check before saving.
+              <Alert tone="warning" title={`Above ${cap}%`}>
+                Since 22 June 2026 the Maharashtra rules (rule 106C-12) allow at most {cap}% simple
+                interest a year on late payment. Please check before saving.
               </Alert>
             )}
             {!data.society.state && (
@@ -372,7 +454,7 @@ export function InterestSettingsCard({
                 </div>
                 {preview.rows.length === 0 ? (
                   <p className="px-4 py-3 text-sm text-slate-600">
-                    Nobody has paid late so far – no interest.
+                    With these settings no interest is charged up to today.
                   </p>
                 ) : (
                   <div className="max-h-64 overflow-auto">

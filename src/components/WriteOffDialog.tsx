@@ -26,6 +26,13 @@ import {
 const DAY = 86400000;
 const round2 = (n: number) => Math.round(n * 100) / 100;
 
+/** "2026-2027", for a date in it. */
+const yearOf = (date: number) => {
+  const d = new Date(date);
+  const start = d.getMonth() >= 3 ? d.getFullYear() : d.getFullYear() - 1;
+  return `${start}-${start + 1}`;
+};
+
 /** Gives up a member's dues that can never be recovered (writeOffs.ts). */
 export function WriteOffDialog({
   societyId,
@@ -82,7 +89,9 @@ export function WriteOffDialog({
     const meetingDate = parseDDMMYYYY(meeting);
     const lastDay = Math.min(range.end - DAY, now);
     const inYear = meetingDate !== null && meetingDate >= range.start && meetingDate <= lastDay;
-    const dateText = typedDate ?? formatDate(inYear ? meetingDate : lastDay);
+    /** The meeting was after the year: the debt was given up in the year of the meeting. */
+    const nextYear = meetingDate !== null && meetingDate >= range.end;
+    const dateText = typedDate ?? (nextYear ? "" : formatDate(inYear ? meetingDate : lastDay));
     const date = parseDDMMYYYY(dateText);
     const owed = date === null ? 0 : balanceOn(statement, date);
     const most = date === null ? 0 : mostToWriteOff(statement, date);
@@ -237,7 +246,13 @@ export function WriteOffDialog({
             </select>
           </Field>
         )}
-        {meetingDate !== null && date !== null && meetingDate > date && (
+        {nextYear && (
+          <Alert tone="warning">
+            Usually written off in FY {yearOf(meetingDate)}, the year of the meeting: do it there, in the member&apos;s ledger of that
+            year. Ask the auditor before putting it in FY {label}, and then type the date yourself.
+          </Alert>
+        )}
+        {!nextYear && meetingDate !== null && date !== null && meetingDate > date && (
           <Alert tone="warning">
             The general body met after this date. It has to agree before the dues are written off: check the date with the auditor.
           </Alert>

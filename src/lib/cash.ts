@@ -28,6 +28,15 @@ export function cashEffect(t: CashEntry): number {
   return -amount;
 }
 
+/** Notes and coins, for counting the cash in hand. */
+export const NOTES = [500, 200, 100, 50, 20, 10];
+export const COINS = [20, 10, 5, 2, 1];
+
+/** Total of a count: how many of each, as typed ("" for none). Keys: "note-500", "coin-5". */
+export function countedCash(count: Record<string, string>): number {
+  return Object.entries(count).reduce((sum, [key, typed]) => sum + (Number(key.split("-")[1]) || 0) * Math.max(Math.floor(Number(typed) || 0), 0), 0);
+}
+
 export function cashBalances(
   entries: CashEntry[],
   opening: { bank?: number; cash?: number } = {},

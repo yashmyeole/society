@@ -17,7 +17,7 @@ export const ROLE_LABELS: Record<Role, string> = {
 };
 
 export const ROLE_HINTS: Record<SharedRole, string> = {
-  editor: "Can add and change entries, members and settings. Can't share, lock years or delete.",
+  editor: "Can add, change and delete entries and members. Can't share, lock a year, or delete a year or the society.",
   viewer: "Can see everything and print or download reports. Can't change anything.",
 };
 

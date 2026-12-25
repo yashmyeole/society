@@ -86,7 +86,7 @@ test("accounts engine: postings, balances and final accounts", () => {
   const tb = r.trial.reduce((s, t) => [s[0] + t.debit, s[1] + t.credit], [0, 0]).map((x) => Math.round(x * 100) / 100);
   eq(tb[0], tb[1], "trial balance tallies");
   eq(r.funds, [{ id: "sf", account: "fund:sf", name: "Sinking fund", opening: 20000, added: 1200, used: 0, closing: 21200 }], "funds");
-  ok(r.checks.some((c) => c.text.includes("isn't linked")), "unlinked check");
+  ok(r.checks.some((c) => c.text.includes("₹700.00 (Unknown person)")), "unlinked check");
   ok(!r.checks.some((c) => c.text.includes("Contra")), "no contra warning");
   // ledger
   const led = a.accountLedger(r, "payables", chart);
@@ -129,7 +129,7 @@ test("Shares Fee: a member's money for shares is share capital, not income", () 
   const demands = [{ id: "s", name: "Shares fee", frequency: "one-time", mode: "same", amount: 500, memberAmounts: {}, dueDate: null, incomeHead: "Shares Fee", order: 0 }];
   const statements = new Map([["A", { openingDue: 0, closingDue: 0, dueAsOfToday: 0, rows: [
     { kind: "demand", headId: "s", debit: 500, credit: 0, upcoming: false },
-    { kind: "payment", debit: 0, credit: 500, upcoming: false },
+    { key: "t1", kind: "payment", debit: 0, credit: 500, upcoming: false },
   ] }]]);
   const c = a.buildAccounts({ ...base, demands, statements });
   assert.equal(c.balances.get("shareCapital").closing, -1500, "counted once");

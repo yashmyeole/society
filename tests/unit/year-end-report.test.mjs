@@ -256,26 +256,42 @@ describe("members' dues", () => {
 
   it("gives each member one line that adds up, and totals that are the balance sheet's", () => {
     assert.deepEqual(memberDuesLines(shown, true), [
-      { flat: "A - 2", name: "Asha Demo", opening: 0, charged: 13200, received: 13200, writtenOff: 0, moved: 0, closing: 0 },
-      { flat: "A - 10", name: "Bharat Demo", opening: 300, charged: 13200, received: 1500, writtenOff: 0, moved: 0, closing: 12000 },
-      { flat: "B - 1", name: "Chitra Demo", opening: -200, charged: 13200, received: 14000, writtenOff: 0, moved: 0, closing: -1000 },
+      { flat: "A - 2", name: "Asha Demo", opening: 0, charged: 13200, received: 13200, writtenOff: 0, moved: 0, closing: 0, older: 0 },
+      { flat: "A - 10", name: "Bharat Demo", opening: 300, charged: 13200, received: 1500, writtenOff: 0, moved: 0, closing: 12000, older: 0 },
+      { flat: "B - 1", name: "Chitra Demo", opening: -200, charged: 13200, received: 14000, writtenOff: 0, moved: 0, closing: -1000, older: 0 },
     ]);
     memberDuesLines(shown, true).forEach((l) => assert.equal(l.opening + l.charged - l.received + l.moved, l.closing, l.name));
 
     const table = membersDuesTable(shown, true, HEADING);
     assert.deepEqual(table.columns.map((c) => c.header), [
-      "Flat", "Member", "Due on 01/04/2025 (₹)", "Charged (₹)", "Received (₹)", "Due on 31/03/2026 (₹)", "Paid in advance (₹)",
+      "Flat", "Member", "Due on 01/04/2025 (₹)", "Paid in advance on 01/04/2025 (₹)", "Charged (₹)", "Received (₹)", "Due on 31/03/2026 (₹)",
+      "Paid in advance on 31/03/2026 (₹)",
     ]);
     assert.deepEqual(table.rows, [
-      ["A - 2", "Asha Demo", null, 13200, 13200, null, null],
-      ["A - 10", "Bharat Demo", 300, 13200, 1500, 12000, null],
-      ["B - 1", "Chitra Demo", -200, 13200, 14000, null, 1000],
+      ["A - 2", "Asha Demo", null, null, 13200, 13200, null, null],
+      ["A - 10", "Bharat Demo", 300, null, 13200, 1500, 12000, null],
+      ["B - 1", "Chitra Demo", null, 200, 13200, 14000, null, 1000],
     ]);
-    assert.deepEqual(table.footer, [["", "Total – 3 members", 100, 39600, 28700, 12000, 1000]]);
+    assert.deepEqual(table.footer, [["", "Total – 3 members", 300, 200, 39600, 28700, 12000, 1000]]);
     assert.ok(table.rows.every((r) => r.length === table.columns.length));
 
     const accounts = buildAccounts({ yearStart: START, yearEnd: END, now: NOW, bankOpening: 0, cashOpening: 0, transactions, statements, demands, chart: {} });
     assert.deepEqual([accounts.members.dues, accounts.members.advances], [12000, 1000], "the same figures as the balance sheet");
+  });
+
+  it("says how much of the dues is from before the year, and has a line for last year's dues that aren't split by member", () => {
+    const owing = buildYearStatements({ members, yearLabel: "2025-2026", demands: [], transactions: [], memberDues: { a: { openingDue: 90 }, b: { openingDue: 300 } }, now: NOW });
+    const list = membersOfYear(owing.values(), "2025-2026");
+    const table = membersDuesTable(list, true, HEADING);
+    const older = table.columns.findIndex((c) => c.header === "Of it, from before 01/04/2025 (₹)");
+    assert.deepEqual([table.footer[0][older - 1], table.footer[0][older]], [390, 390]);
+    assert.ok(!membersDuesTable(shown, true, HEADING).columns.some((c) => c.header.startsWith("Of it")), "nobody owes older dues: no column");
+
+    const one = { accounts: ["custom:d"], items: [], name: "Members' dues", opening: 700, received: 230, writtenOff: 0, left: 470, adjusted: 0 };
+    const withLine = membersDuesTable(list, true, HEADING, one);
+    assert.deepEqual(withLine.rows.at(-1), ["", "Last year's dues, not by member (Members' dues)", 700, null, 230, 470, 470, null]);
+    assert.deepEqual(withLine.footer, [["", `Total – ${list.length} members`, 1090, 0, 230, 860, 860, 0]]);
+    assert.deepEqual(membersDuesTable(list, true, HEADING, { ...one, opening: 0, received: 0, left: 0 }).rows, table.rows, "all of it was cleared before: no line");
   });
 
   it("works the year's contribution out from the money received, as an auditor does", () => {
@@ -296,7 +312,8 @@ describe("members' dues", () => {
     ]);
     assert.deepEqual(table.footer, [["Charged to members for the year", 39600]]);
     assert.equal(28400 + 300 + 12000 + 200 - 300 - 1000, 39600, "the lines add up to the total");
-    assert.equal(table.footer[0][1], membersDuesTable(shown, true, HEADING).footer[0][3], "the “Charged” total of the list of dues");
+    const dues = membersDuesTable(shown, true, HEADING);
+    assert.equal(table.footer[0][1], dues.footer[0][dues.columns.findIndex((c) => c.header === "Charged (₹)")], "the “Charged” total of the list of dues");
     assert.equal(table.notes[0], "Charged under: Maintenance ₹36,000.00; Sinking fund ₹3,600.00.");
 
     // Nothing owed or paid ahead on either day: only the money received.
@@ -420,6 +437,15 @@ describe("schedules", () => {
     assert.equal(table.footer[0][5], 65000);
     assert.equal(table.notes[0], "Agrees with the fixed deposits in the balance sheet.");
     assert.match(depositsTable(fds, accounts, HEADING).notes[0], /differ/);
+    // The bank's own interest is in the books: shown as they have it; a year locked before prints as it did.
+    const bankFigure = books({}, { opening: { ...OPENING, o9: { account: "investments", amount: 66700 } } });
+    const own = depositsTable(fds, bankFigure, HEADING, new Map());
+    assert.deepEqual([own.rows.map((r) => r[6]), own.footer[0][6], own.notes[0]], [[26700, 40000], 66700, "Agrees with the fixed deposits in the balance sheet."]);
+    assert.match(own.notes[1], /what the accounts have added/);
+    assert.match(depositsTable(fds, bankFigure, HEADING).notes[0], /differ/);
+    const schedule = (chart) => scheduleTables({ accounts: bankFigure, chart: { ...CHART, ...chart }, fds, fdInterest: new Map(), ...HEADING }).find((t) => t.sheet === "Fixed deposits").notes[0];
+    assert.match(schedule({}), /^Agrees/);
+    assert.match(schedule({ defaults: 3 }), /differ/);
     assert.equal(depositsTable([], accounts, HEADING), null);
 
     assert.deepEqual(scheduleTables({ accounts: withFds, chart: CHART, fds, ...HEADING }).map((t) => t.sheet), ["Funds", "Fixed assets", "Fixed deposits"]);
@@ -428,10 +454,10 @@ describe("schedules", () => {
 });
 
 describe("the choices of the full report", () => {
-  it("prints everything but each member's account, every book on a new page", () => {
+  it("prints everything but the auditor's lists and each member's account, every book on a new page", () => {
     const usual = defaultReportOptions();
     assert.deepEqual(Object.keys(usual.parts), REPORT_PARTS.map((p) => p.id));
-    assert.deepEqual(REPORT_PARTS.filter((p) => !usual.parts[p.id]).map((p) => p.id), ["members"]);
+    assert.deepEqual(REPORT_PARTS.filter((p) => !usual.parts[p.id]).map((p) => p.id), ["audit", "members"]);
     assert.equal(usual.newPages, true);
   });
 

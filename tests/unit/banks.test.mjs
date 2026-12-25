@@ -187,14 +187,11 @@ describe("opening balances against last year's closing", () => {
         formatMoney: String,
         formatDate: String,
       }).find((c) => c.id === "opening" && c.tone === "warning")?.detail;
-    assert.equal(text({ bank: 10, cash: 0 }), "Bank differs by 10, cash by 0.");
+    assert.equal(text(null), undefined);
+    const last = "If last year's books are right, correct this year's opening balance in Cash & bank → Cash book.";
     assert.equal(
-      text({ bank: 10, cash: 0, banks: [{ name: "Third Bank", amount: 10 }] }),
-      "Differences: Third Bank 10.",
-    );
-    assert.equal(
-      text({ bank: 10, cash: -5, banks: [{ name: "First Bank", amount: 10 }] }),
-      "Differences: First Bank 10, Cash -5.",
+      text([{ name: "First Bank", opening: 40, closing: 30 }, { name: "Cash", opening: 9, closing: 14 }]),
+      `First Bank: this year starts with 40, but last year ended with 30. Cash: this year starts with 9, but last year ended with 14. ${last}`,
     );
   });
 });

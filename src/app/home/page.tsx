@@ -8,7 +8,7 @@ import { newKey, saveChanges, under, saveErrorMessage } from "@/lib/audit";
 import { removePublicCopies } from "@/lib/publicCopies";
 import { Modal } from "@/components/Modal";
 import { type SharedSociety, SharedSocieties, useSharedSocieties } from "@/components/SharedSocieties";
-import { loadSocietyRecords, readWhere } from "@/lib/access";
+import { loadSocietyRecords, loadYearTransactions, readWhere } from "@/lib/access";
 import { useAdmin } from "@/lib/useAdmin";
 import { MemberFlats, VerifyEmailPrompt, useMemberPortal } from "@/components/MemberPortal";
 import { ProtectedRoute } from "@/components/ProtectedRoute";
@@ -65,6 +65,9 @@ export default function HomePage() {
   });
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState("");
+  /** The years of the society to delete; null while they are being read. */
+  const [yearsToDelete, setYearsToDelete] = useState<{ societyId: string; locked: string[]; withEntries: string[]; empty: string[] } | null>(null);
+  const [typedName, setTypedName] = useState("");
   const { user } = useAuth();
   const portal = useMemberPortal();
   const flats = portal.status === "ready" ? portal.flats : [];
@@ -213,16 +216,39 @@ export default function HomePage() {
     }
   };
 
-  const handleDeleteSociety = (societyId: string) => {
+  const handleDeleteSociety = async (societyId: string) => {
+    if (!user) return;
     setSubmitError("");
+    setTypedName("");
+    setYearsToDelete(null);
     setDeletingSocietyId(societyId);
     setIsDeleteConfirmOpen(true);
+    try {
+      const years = await loadSocietyRecords<{ year?: string; lock?: unknown }>("financialYears", societyId, user.uid);
+      const entries = await loadYearTransactions<{ yearId?: string }>(years.map((y) => y.id), user.uid);
+      const label = (y: { year?: string }) => y.year || "a year without a name";
+      const open = years.filter((y) => !y.lock);
+      setYearsToDelete({
+        societyId,
+        locked: years.filter((y) => y.lock).map(label).sort(),
+        withEntries: open.filter((y) => entries.some((t) => t.yearId === y.id)).map(label).sort(),
+        empty: open.filter((y) => !entries.some((t) => t.yearId === y.id)).map(label).sort(),
+      });
+    } catch (error) {
+      console.error("Error reading the society to delete:", error);
+      setSubmitError("Couldn't read what is in this society, so it can't be deleted now. Please try again.");
+    }
   };
 
   const confirmDeleteSociety = async () => {
-    if (!user || !deletingSocietyId) return;
+    if (!user || !deletingSocietyId || !toDelete || hasBooks) return;
+    if (!sameName(typedName, deletingSociety?.name || "")) {
+      setSubmitError("Type the name of the society in the box to delete it.");
+      return;
+    }
 
     setSubmitting(true);
+    setSubmitError("");
 
     try {
       const deleting = societies.find((x) => x.id === deletingSocietyId);
@@ -274,10 +300,15 @@ export default function HomePage() {
   const closeDelete = () => {
     setIsDeleteConfirmOpen(false);
     setDeletingSocietyId(null);
+    setYearsToDelete(null);
+    setTypedName("");
     setSubmitError("");
   };
 
   const deletingSociety = societies.find((s) => s.id === deletingSocietyId);
+  const toDelete = yearsToDelete && yearsToDelete.societyId === deletingSocietyId ? yearsToDelete : null;
+  const hasBooks = !!toDelete && toDelete.locked.length + toDelete.withEntries.length > 0;
+  const sameName = (a: string, b: string) => a.trim().replace(/\s+/g, " ").toLowerCase() === b.trim().replace(/\s+/g, " ").toLowerCase();
 
   const renderSocietyFields = () => (
     <>
@@ -573,33 +604,60 @@ export default function HomePage() {
         <Modal
           isOpen={isDeleteConfirmOpen}
           onClose={closeDelete}
-          title="Delete society?"
+          title={hasBooks ? "This society can't be deleted" : "Delete society?"}
+          unsaved={typedName !== ""}
         >
-          <div className="space-y-4">
-            <p className="text-sm text-slate-700">
-              <span className="font-semibold">
-                {deletingSociety?.name || "This society"}
-              </span>{" "}
-              will be removed from your list. This can&apos;t be undone.
-            </p>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              confirmDeleteSociety();
+            }}
+            className="space-y-4"
+          >
+            {!toDelete ? (
+              !submitError && <PageLoader label="Looking at what is in it…" />
+            ) : hasBooks ? (
+              <div className="space-y-2 text-sm text-slate-700">
+                <p>
+                  <span className="font-semibold">{deletingSociety?.name || "This society"}</span> has its books here.
+                </p>
+                <ul className="list-disc space-y-1 pl-5">
+                  {toDelete.locked.length > 0 && <li>Audited and locked: FY {toDelete.locked.join(", FY ")}</li>}
+                  {toDelete.withEntries.length > 0 && <li>With entries: FY {toDelete.withEntries.join(", FY ")}</li>}
+                </ul>
+                <p>If it really has to go, open the society and delete these years first. A locked year has to be unlocked before.</p>
+              </div>
+            ) : (
+              <>
+                <p className="text-sm text-slate-700">
+                  This erases <span className="font-semibold">{deletingSociety?.name || "this society"}</span>: its members,
+                  funds, bank accounts, deposits and vendors
+                  {toDelete.empty.length ? `, and FY ${toDelete.empty.join(", FY ")} (no entries)` : ""}. They can&apos;t be
+                  brought back.
+                </p>
+                <Field label={`To delete it, type its name: ${deletingSociety?.name || ""}`} htmlFor="delete-society" required>
+                  <input
+                    id="delete-society"
+                    className="input"
+                    autoComplete="off"
+                    value={typedName}
+                    onChange={(e) => setTypedName(e.target.value)}
+                  />
+                </Field>
+              </>
+            )}
             {submitError && <Alert tone="danger">{submitError}</Alert>}
             <div className="flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end">
-              <button
-                onClick={closeDelete}
-                disabled={submitting}
-                className="btn btn-secondary"
-              >
-                Cancel
+              <button type="button" onClick={closeDelete} disabled={submitting} className="btn btn-secondary">
+                {hasBooks ? "Close" : "Cancel"}
               </button>
-              <button
-                onClick={confirmDeleteSociety}
-                disabled={submitting}
-                className="btn btn-danger"
-              >
-                {submitting ? "Deleting…" : "Delete society"}
-              </button>
+              {!hasBooks && (
+                <button type="submit" disabled={submitting || !toDelete} className="btn btn-danger">
+                  {submitting ? "Deleting…" : "Delete society"}
+                </button>
+              )}
             </div>
-          </div>
+          </form>
         </Modal>
       </AppShell>
     </ProtectedRoute>

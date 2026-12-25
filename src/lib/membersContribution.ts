@@ -33,10 +33,10 @@ export interface EarlierDues {
 }
 
 /**
- * Last year's dues in the members' own ledgers. A payment clears the oldest
- * dues first (as duesByHead has it); dues handed over with a flat stay last
- * year's in the buyer's ledger. `wholeYear`: a finished year, otherwise as on
- * today.
+ * Last year's dues in the members' own ledgers. What is left of them is what
+ * unpaidLots has, so that the list by kind says the same; dues handed over
+ * with a flat stay last year's in the buyer's ledger. `wholeYear`: a finished
+ * year, otherwise as on today.
  */
 export function earlierDues(statements: Iterable<MemberStatement>, wholeYear: boolean): EarlierDues {
   const all = Array.from(statements);
@@ -83,6 +83,21 @@ export function earlierDues(statements: Iterable<MemberStatement>, wholeYear: bo
     total.writtenOff += w.writtenOff;
     total.left += w.left;
   });
+  // Interest of last year can still be unpaid while a bill of this year is paid (bills first), or
+  // money was for another charge: then less of last year's dues came in than by date alone.
+  // Not in a year locked before the kinds of dues followed that: it stays as printed.
+  let unpaid = total.left;
+  if (!all.some((s) => s.duesOldestFirst)) {
+    unpaid = 0;
+    unpaidLots(all, wholeYear).forEach((lots) => lots.forEach((lot) => (unpaid += lot.before && lot.date === null ? lot.amount : 0)));
+  }
+  const more = Math.min(round2(unpaid - total.left), round2(total.received + total.writtenOff));
+  if (Math.abs(more) > 0.004) {
+    const fromReceived = Math.min(more, total.received);
+    total.received -= fromReceived;
+    total.writtenOff -= more - fromReceived;
+    total.left += more;
+  }
   return { opening: round2(total.opening), received: round2(total.received), writtenOff: round2(total.writtenOff), left: round2(total.left) };
 }
 
@@ -204,7 +219,7 @@ export const signedLine = (label: string, amount: number): WorkingLine => ({ lab
 export function contributionLines(f: ContributionFigures, firstDay: string, lastDay: string): WorkingLine[] {
   const lines: WorkingLine[] = [
     { label: "Received from members", amount: round2(f.received - f.earlier) },
-    { label: "Previous year's dues received", amount: f.earlier },
+    f.earlier < 0 ? signedLine("Previous year's dues, whose cheques came back", f.earlier) : { label: "Previous year's dues received", amount: f.earlier },
     signedLine(`Dues on ${lastDay}`, f.closingDues),
     signedLine("Paid in advance last year", f.openingAdvances),
     signedLine(`Dues on ${firstDay}`, -f.openingDues),
@@ -243,7 +258,16 @@ export function membersContribution(accounts: AccountsResult, statements: Map<st
       charged += change;
       to.set(p.ref, round2((to.get(p.ref) || 0) + change));
     } else if (p.source === "entry") received -= change;
-    else if (p.source === "write-off") writtenOff -= change;
+    else if (p.source === "write-off") {
+      writtenOff -= change;
+      // Interest let off is income the year doesn't have after all: that much less was charged.
+      p.lines.forEach((l) => {
+        if (!l.account.startsWith("inc:")) return;
+        writtenOff -= l.amount;
+        charged -= l.amount;
+        to.set(l.account, round2((to.get(l.account) || 0) - l.amount));
+      });
+    }
     else adjusted += change;
   });
   let openingAdvances = 0;

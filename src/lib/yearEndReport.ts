@@ -1,19 +1,24 @@
 /**
  * What goes with the three statements in the year-end report: the list of
  * members' dues, each member's account, and the schedules an auditor asks
- * for (fixed assets and depreciation, fixed deposits, funds). Each is a
- * table, the same on paper, in Word and in Excel.
+ * for (members' shares, funds, fixed assets and depreciation, fixed
+ * deposits, bank reconciliation). Each is a table, the same on paper, in
+ * Word and in Excel.
  *
  * Also the choices of the full report: which parts to print, and whether
  * every ledger and book starts on a new page.
  */
-import { type AccountsResult, type ChartConfig, type FixedDeposit, accountInfo, fdValue, fdsHeldOn } from "@/lib/accounts";
+import { type AccountsResult, type ChartConfig, type FixedDeposit, accountInfo, fdValue, fdsHeldOn, printsAsLocked } from "@/lib/accounts";
+import { unpaidLots } from "@/lib/duesKinds";
 import { type KindOfDues, contributionLines, type duesInOneAmount, earlierDues, signedLine } from "@/lib/membersContribution";
-import { type RatesOfYear, assetRegister } from "@/lib/assets";
+import { type AssetCosts, type RatesOfYear, assetRegister, costAtEnd } from "@/lib/assets";
+import { type BankOnDay, reconciliationTable } from "@/lib/bankYear";
 import { formatDate } from "@/lib/dateFormat";
-import { formatAmount } from "@/lib/format";
+import { depositsHeld } from "@/lib/fdInterest";
+import { formatAmount, formatMoney } from "@/lib/format";
 import { memberStatementTable } from "@/lib/ledgerWord";
-import { type MemberStatement, formatMemberLocation, isStatementRelevant } from "@/lib/memberDues";
+import { type MemberStatement, formatMemberLocation, isStatementRelevant, letOffWords } from "@/lib/memberDues";
+import { type RegisterMember, isCurrent, sharesHeld, sharesStillHeld } from "@/lib/registers";
 import type { ExcelCell, ExcelTable } from "@/lib/tableExcel";
 
 const round2 = (n: number) => Math.round(n * 100) / 100 || 0;
@@ -21,12 +26,13 @@ const orNone = (n: number): number | null => (Math.abs(n) > 0.004 ? round2(n) : 
 
 // ---- the parts of the report ---------------------------------------------------
 
-export type ReportPart = "statements" | "trial" | "schedules" | "dues" | "members" | "ledgers" | "books";
+export type ReportPart = "audit" | "statements" | "trial" | "schedules" | "dues" | "members" | "ledgers" | "books";
 
 export const REPORT_PARTS: Array<{ id: ReportPart; label: string }> = [
-  { id: "statements", label: "Receipt & Payment, Income & Expenditure, Balance Sheet" },
+  { id: "audit", label: "In front, for the auditor: do the books agree, and the list of papers" },
+  { id: "statements", label: "Receipt & Payment, Income & Expenditure, Balance Sheet and its notes" },
   { id: "trial", label: "Trial balance" },
-  { id: "schedules", label: "Schedules: assets, deposits, funds" },
+  { id: "schedules", label: "Schedules: shares, funds, assets, deposits, bank reconciliation" },
   { id: "dues", label: "Members' dues" },
   { id: "members", label: "Each member's account" },
   { id: "ledgers", label: "Account ledgers" },
@@ -40,10 +46,27 @@ export interface ReportOptions {
 }
 
 export const defaultReportOptions = (): ReportOptions => ({
-  // Each member's account is a book of its own: only when asked for.
-  parts: { statements: true, trial: true, schedules: true, dues: true, members: false, ledgers: true, books: true },
+  // Each member's account is a book of its own, and the lists for the auditor are not for the members: only when asked for.
+  parts: { audit: false, statements: true, trial: true, schedules: true, dues: true, members: false, ledgers: true, books: true },
   newPages: true,
 });
+
+/** Lines an A4 page of the report holds, and what the heading of a ledger, book or list takes of them. */
+const PAGE_LINES = 36;
+const HEADING_LINES = 3;
+
+/**
+ * About how many pages the report takes, to choose by; the print window has
+ * the exact number. `pieces`: the lines of each ledger, book or list of a
+ * part. `paged`: each of them can start a page of its own.
+ */
+export function pagesToPrint(parts: Array<{ pieces: number[]; paged?: boolean; perPage?: number }>, newPages: boolean): number {
+  return parts.reduce((pages, { pieces, paged, perPage = PAGE_LINES }) => {
+    const sizes = pieces.map((lines) => lines + HEADING_LINES);
+    const all = sizes.reduce((sum, n) => sum + n, 0);
+    return pages + (paged && newPages ? sizes.reduce((sum, n) => sum + Math.ceil(n / perPage), 0) : Math.ceil(all / perPage));
+  }, 0);
+}
 
 /** The choices as kept in the browser; anything unreadable gives the usual ones. */
 export function readReportOptions(saved: string | null | undefined): ReportOptions {
@@ -89,6 +112,8 @@ export interface MemberDuesLine {
   moved: number;
   /** + owed, − paid ahead. */
   closing: number;
+  /** Of what is owed: from before this year. */
+  older: number;
 }
 
 /**
@@ -97,6 +122,7 @@ export interface MemberDuesLine {
  * as on today, like the balance sheet.
  */
 export function memberDuesLines(statements: MemberStatement[], wholeYear: boolean): MemberDuesLine[] {
+  const unpaid = unpaidLots(statements, wholeYear);
   return statements.map((s) => {
     let charged = 0;
     let received = 0;
@@ -118,6 +144,7 @@ export function memberDuesLines(statements: MemberStatement[], wholeYear: boolea
       writtenOff: round2(writtenOff),
       moved: round2(moved),
       closing: round2(wholeYear ? s.closingDue : s.dueAsOfToday),
+      older: round2((unpaid.get(s) || []).reduce((sum, lot) => (lot.before && lot.date === null ? sum + lot.amount : sum), 0)),
     };
   });
 }
@@ -130,23 +157,46 @@ interface Heading {
   asOf: number;
 }
 
-/** The list of members' dues: its totals are the members' figures of the balance sheet. */
-export function membersDuesTable(statements: MemberStatement[], wholeYear: boolean, h: Heading): ExcelTable {
+/**
+ * The list of members' dues: its totals are the members' figures of the
+ * balance sheet. `oneAmount`: last year's dues that aren't split by member
+ * have a line of their own.
+ */
+export function membersDuesTable(statements: MemberStatement[], wholeYear: boolean, h: Heading, oneAmount?: ReturnType<typeof duesInOneAmount>): ExcelTable {
   const lines = memberDuesLines(statements, wholeYear);
+  const members = lines.length;
+  if (oneAmount && [oneAmount.opening, oneAmount.received, oneAmount.left].some((n) => Math.abs(n) > 0.004)) {
+    lines.push({
+      flat: "",
+      name: `Last year's dues, not by member${oneAmount.name ? ` (${oneAmount.name})` : ""}`,
+      opening: oneAmount.opening,
+      charged: Math.max(oneAmount.adjusted, 0),
+      received: oneAmount.received,
+      writtenOff: Math.max(-oneAmount.adjusted, 0),
+      moved: 0,
+      closing: oneAmount.left,
+      older: Math.max(oneAmount.left, 0),
+    });
+  }
   const withMoved = lines.some((l) => Math.abs(l.moved) > 0.004);
   const withWrittenOff = lines.some((l) => l.writtenOff > 0.004);
+  const offWords = letOffWords(statements);
+  const withAhead = lines.some((l) => l.opening < -0.004);
+  const withOlder = lines.some((l) => l.older > 0.004);
   const sum = (pick: (l: MemberDuesLine) => number) => round2(lines.reduce((s, l) => s + pick(l), 0));
   const dues = (l: MemberDuesLine) => Math.max(l.closing, 0);
   const advance = (l: MemberDuesLine) => Math.max(-l.closing, 0);
   const cells = (l: MemberDuesLine): ExcelCell[] => [
     l.flat,
     l.name,
-    orNone(l.opening),
+    orNone(Math.max(l.opening, 0)),
+    ...(withAhead ? [orNone(Math.max(-l.opening, 0))] : []),
     orNone(l.charged),
     orNone(l.received),
     ...(withWrittenOff ? [orNone(l.writtenOff)] : []),
     ...(withMoved ? [orNone(l.moved)] : []),
     orNone(dues(l)),
+    ...(withOlder ? [orNone(l.older)] : []),
     orNone(advance(l)),
   ];
   return {
@@ -156,29 +206,34 @@ export function membersDuesTable(statements: MemberStatement[], wholeYear: boole
       { header: "Flat", width: 10, nowrap: true },
       { header: "Member", width: 28 },
       { header: `Due on ${formatDate(h.start)} (₹)`, money: true, width: 14 },
+      ...(withAhead ? [{ header: `Paid in advance on ${formatDate(h.start)} (₹)`, money: true, width: 14 }] : []),
       { header: "Charged (₹)", money: true, width: 13 },
       { header: "Received (₹)", money: true, width: 13 },
-      ...(withWrittenOff ? [{ header: "Written off (₹)", money: true, width: 13 }] : []),
+      ...(withWrittenOff ? [{ header: `${offWords[0].toUpperCase()}${offWords.slice(1)} (₹)`, money: true, width: 13 }] : []),
       ...(withMoved ? [{ header: "Taken over with the flat (₹)", money: true, width: 14 }] : []),
       { header: `Due on ${formatDate(h.asOf)} (₹)`, money: true, width: 14 },
-      { header: "Paid in advance (₹)", money: true, width: 14 },
+      ...(withOlder ? [{ header: `Of it, from before ${formatDate(h.start)} (₹)`, money: true, width: 14 }] : []),
+      { header: `Paid in advance on ${formatDate(h.asOf)} (₹)`, money: true, width: 14 },
     ],
     rows: lines.map(cells),
     footer: [
       [
         "",
-        `Total – ${lines.length} member${lines.length === 1 ? "" : "s"}`,
-        sum((l) => l.opening),
+        `Total – ${members} member${members === 1 ? "" : "s"}`,
+        sum((l) => Math.max(l.opening, 0)),
+        ...(withAhead ? [sum((l) => Math.max(-l.opening, 0))] : []),
         sum((l) => l.charged),
         sum((l) => l.received),
         ...(withWrittenOff ? [sum((l) => l.writtenOff)] : []),
         ...(withMoved ? [sum((l) => l.moved)] : []),
         sum(dues),
+        ...(withOlder ? [sum((l) => l.older)] : []),
         sum(advance),
       ],
     ],
     notes: [
-      "An amount with a minus sign on the first day was paid in advance. The totals of the last two columns are “Members' dues” and “Advances from members” in the balance sheet.",
+      `What was due and what was paid in advance on ${formatDate(h.asOf)} are “Members' dues” and “Advances from members” in the balance sheet.`,
+      ...(withOlder ? ["What is owed from before this year is what an auditor asks about first."] : []),
     ],
   };
 }
@@ -281,12 +336,30 @@ export const memberAccountTables = (statements: MemberStatement[], h: Pick<Headi
 
 // ---- schedules ----------------------------------------------------------------------
 
-/** Fixed assets: last year's value, what was bought and sold, the year's depreciation. */
-export function assetsTable(accounts: AccountsResult, chart: ChartConfig, h: Heading, rates?: RatesOfYear): ExcelTable | null {
+/**
+ * Fixed assets: last year's value, what was bought and sold, the year's
+ * depreciation; and the original cost with the depreciation so far where the
+ * society keeps it (assets.ts, costsOf). `saysNone`: an asset carried without
+ * depreciation says so.
+ */
+export function assetsTable(
+  accounts: AccountsResult,
+  chart: ChartConfig,
+  h: Heading,
+  rates?: RatesOfYear,
+  { costs, saysNone }: { costs?: AssetCosts | null; saysNone?: boolean } = {},
+): ExcelTable | null {
   const assets = assetRegister(accounts, chart, rates);
   if (!assets.length) return null;
   const withLess = assets.some((a) => a.less > 0.004);
   const sum = (pick: (a: (typeof assets)[number]) => number) => round2(assets.reduce((s, a) => s + pick(a), 0));
+  /** On the last day; null: not known. */
+  const costOf = (a: (typeof assets)[number]) => (costs?.[a.account] === undefined ? null : costAtEnd(costs[a.account], a));
+  const soFar = (a: (typeof assets)[number]) => {
+    const cost = costOf(a);
+    return cost === null || cost < a.closing - 0.004 ? null : round2(cost - a.closing);
+  };
+  const withCost = assets.some((a) => costOf(a));
   return {
     sheet: "Fixed assets",
     title: [h.society, "Fixed assets and depreciation", `Financial year ${h.yearLabel}`],
@@ -298,15 +371,22 @@ export function assetsTable(accounts: AccountsResult, chart: ChartConfig, h: Hea
       ...(withLess ? [{ header: "Sold or written off (₹)", money: true, width: 15 }] : []),
       { header: "Depreciation (₹)", money: true, width: 15 },
       { header: `As on ${formatDate(h.asOf)} (₹)`, money: true, width: 15 },
+      ...(withCost
+        ? [
+            { header: "Original cost (₹)", money: true, width: 15 },
+            { header: "Depreciation so far (₹)", money: true, width: 15 },
+          ]
+        : []),
     ],
     rows: assets.map((a) => [
       a.name,
-      a.rate ? `${a.rate}%` : "",
+      a.rate ? `${a.rate}%` : saysNone && !a.depreciation ? "None" : "",
       orNone(a.opening),
       orNone(a.added),
       ...(withLess ? [orNone(a.less)] : []),
       orNone(a.depreciation),
       a.closing,
+      ...(withCost ? [costOf(a), soFar(a)] : []),
     ]),
     footer: [
       [
@@ -317,17 +397,29 @@ export function assetsTable(accounts: AccountsResult, chart: ChartConfig, h: Hea
         ...(withLess ? [orNone(sum((a) => a.less))] : []),
         orNone(sum((a) => a.depreciation)),
         sum((a) => a.closing),
+        ...(withCost ? [sum((a) => costOf(a) || 0), sum((a) => soFar(a) || 0)] : []),
       ],
     ],
-    notes: ["Depreciation is on the written-down value: the rate on last year's value plus what was added in the year."],
+    notes: [
+      "Depreciation is on the written-down value: the rate on last year's value plus what was added in the year.",
+      ...(withCost && assets.some((a) => costOf(a) === null) ? ["The original cost is shown for the assets where it is known."] : []),
+    ],
   };
 }
 
 /** The fixed deposits held on the last day, and whether the books hold the same. */
-export function depositsTable(fds: FixedDeposit[], accounts: AccountsResult, h: Heading): ExcelTable | null {
+export function depositsTable(
+  fds: FixedDeposit[],
+  accounts: AccountsResult,
+  h: Heading,
+  /** interestAdded: the interest is then shown as the books have it. Without it, as years locked before print it. */
+  known?: Map<string, number>,
+): ExcelTable | null {
   const held = fdsHeldOn(fds, h.asOf);
   if (!held.length) return null;
-  const worth = (f: FixedDeposit) => (f.payout === "cumulative" ? fdValue(f, h.asOf) : round2(Number(f.principal) || 0));
+  const kept = known && depositsHeld(fds, { date: h.asOf, inBooks: round2(accounts.balances.get("investments")?.closing || 0), known });
+  const asInBooks = kept && kept.interest > 0.004 && !kept.rest ? new Map(kept.items.map((i) => [i.fd.id, i.amount])) : null;
+  const worth = (f: FixedDeposit) => asInBooks?.get(f.id) ?? (f.payout === "cumulative" ? fdValue(f, h.asOf) : round2(Number(f.principal) || 0));
   const cumulative = held.some((f) => f.payout === "cumulative");
   const principal = round2(held.reduce((s, f) => s + (Number(f.principal) || 0), 0));
   const value = round2(held.reduce((s, f) => s + worth(f), 0));
@@ -358,11 +450,68 @@ export function depositsTable(fds: FixedDeposit[], accounts: AccountsResult, h: 
     notes: [
       agrees
         ? "Agrees with the fixed deposits in the balance sheet."
-        : `The balance sheet shows ${inBooks.toFixed(2)} as investments: the register of deposits and the books differ.`,
-      ...(cumulative ? ["Interest added is worked out at the deposit's rate, compounded every quarter; the bank's certificate is final."] : []),
+        : `The balance sheet shows ₹${formatAmount(inBooks)} as investments: the register of deposits and the books differ.`,
+      ...(cumulative
+        ? [
+            asInBooks
+              ? "The interest is what the accounts have added so far; the bank's certificate is final."
+              : "Interest added is worked out at the deposit's rate, compounded every quarter; the bank's certificate is final.",
+          ]
+        : []),
     ],
   };
 }
+
+/**
+ * The members on the last day and the shares they hold, beside the share
+ * capital of the balance sheet. None while no shares are in the registers.
+ */
+export function sharesTable(members: RegisterMember[], accounts: AccountsResult, h: Heading, asLocked = false): ExcelTable | null {
+  const current = members
+    .filter((m) => isCurrent(m, h.asOf))
+    .sort((a, b) => formatMemberLocation(a).localeCompare(formatMemberLocation(b), "en", { numeric: true }) || a.name.localeCompare(b.name));
+  const held = sharesHeld(members, h.asOf, asLocked);
+  if (!held.shares) return null;
+  // Sold, but the shares aren't in the new owner's name yet.
+  const sellers = asLocked ? [] : members.filter((m) => sharesStillHeld(m, members, h.asOf));
+  const capital = round2(-(accounts.balances.get("shareCapital")?.closing || 0));
+  const without = current.filter((m) => !m.register?.shares).length;
+  return {
+    sheet: "Members shares",
+    title: [h.society, "Members and their shares", `As on ${formatDate(h.asOf)}`],
+    columns: [
+      { header: "Flat", width: 10, nowrap: true },
+      { header: "Member", width: 30 },
+      { header: "Certificate no.", width: 14 },
+      { header: "Share nos.", width: 14 },
+      { header: "Shares", width: 9 },
+      { header: "Paid (₹)", money: true, width: 14 },
+    ],
+    rows: [...current, ...sellers].map(({ name, register: r, ...m }) => [
+      formatMemberLocation({ ...m, name }),
+      sellers.some((s) => s.id === m.id) ? `${name} (sold the flat on ${formatDate(m.exitDate as number)})` : name,
+      r?.shareCertificateNo || "",
+      r?.shareFrom != null ? `${r.shareFrom} – ${r.shareTo ?? r.shareFrom}` : "",
+      r?.shares ? String(r.shares) : "",
+      r?.shareValue ?? null,
+    ]),
+    footer: [[`Total – ${current.length} member${current.length === 1 ? "" : "s"}`, "", "", "", String(held.shares), held.value]],
+    notes: [
+      ...(asLocked ? ["From the share register as it is today: this year was locked before a list of its own was kept with it."] : []),
+      Math.abs(capital - held.value) < 1
+        ? "Agrees with the share capital in the balance sheet."
+        : `The balance sheet has share capital of ₹${formatAmount(capital)}: ₹${formatAmount(Math.abs(capital - held.value))} ${capital > held.value ? "more" : "less"} than this list.`,
+      ...(without ? [`${without} member${without === 1 ? " has" : "s have"} no shares in the registers.`] : []),
+      ...(sellers.length ? ["Shares of a flat that was sold stay under the seller until they are entered for the new owner in Registers."] : []),
+    ],
+  };
+}
+
+/** Under a table of the funds: what of "used" was only taken back. */
+export const takenBackNotes = (funds: AccountsResult["funds"]): string[] =>
+  funds
+    .filter((f) => f.takenBack)
+    .map((f) => `${f.name}: ${formatMoney(f.takenBack || 0)} of what was used is a receipt that was taken back, such as a returned cheque.`);
 
 /** The Reserve Fund and the other funds: opening, added, used, closing. */
 export function fundsTable(accounts: AccountsResult, h: Heading): ExcelTable | null {
@@ -381,17 +530,34 @@ export function fundsTable(accounts: AccountsResult, h: Heading): ExcelTable | n
     ],
     rows: funds.map((f) => [f.name, orNone(f.opening), orNone(f.added), orNone(f.used), f.closing]),
     footer: [["Total", sum((f) => f.opening), orNone(sum((f) => f.added)), orNone(sum((f) => f.used)), sum((f) => f.closing)]],
+    notes: takenBackNotes(funds),
   };
 }
 
 /** The schedules a year has something to show in. */
 export function scheduleTables(
-  input: { accounts: AccountsResult; chart: ChartConfig; fds: FixedDeposit[]; rates?: RatesOfYear } & Heading,
+  input: {
+    accounts: AccountsResult;
+    chart: ChartConfig;
+    fds: FixedDeposit[];
+    /** interestAdded */
+    fdInterest?: Map<string, number>;
+    rates?: RatesOfYear;
+    costs?: AssetCosts | null;
+    members?: RegisterMember[];
+    /** Each bank account against its passbook on the last day; only those that were compared are printed. */
+    banks?: BankOnDay[];
+  } & Heading,
 ): ExcelTable[] {
-  const { accounts, chart, fds, rates, ...h } = input;
-  return [fundsTable(accounts, h), assetsTable(accounts, chart, h, rates), depositsTable(fds, accounts, h)].filter(
-    (t): t is ExcelTable => t !== null,
-  );
+  const { accounts, chart, fds, fdInterest, rates, costs, members = [], banks = [], ...h } = input;
+  return [
+    // Locked before its members were kept: the list as it was printed.
+    sharesTable(members, accounts, h, chart.defaults !== undefined && !chart.audited?.members),
+    fundsTable(accounts, h),
+    assetsTable(accounts, chart, h, rates, { costs, saysNone: !printsAsLocked(chart) }),
+    depositsTable(fds, accounts, h, printsAsLocked(chart) ? undefined : fdInterest),
+    ...banks.filter((b) => b.recon.statementBalance !== null).map((b) => reconciliationTable(b, h.society, banks.length > 1)),
+  ].filter((t): t is ExcelTable => t !== null);
 }
 
 /** Text for the foot of every printed page: nothing that could end a quoted CSS value. */
